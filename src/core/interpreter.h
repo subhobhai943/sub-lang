@@ -22,6 +22,7 @@ typedef struct SubArray {
     SubVal   *items;
     int       count;
     int       capacity;
+    int       refcount;
 } SubArray;
 
 /* ---------- Dynamic Object Value ---------- */
@@ -31,6 +32,7 @@ typedef struct SubObject {
     SubVal   *values;
     int       count;
     int       capacity;
+    int       refcount;
 } SubObject;
 
 /* ---------- Runtime Value ---------- */

@@ -377,4 +377,93 @@ const char* platform_to_string(Platform platform);
 bool platform_supports_cpp(Platform platform);
 const char* platform_get_compiler(Platform platform, bool use_cpp);
 
+/* Classify and parse SUB numeric literals (decimal int/float, 0x hex, 0b bin, 0o oct).
+   Returns 1 if `s` is a valid numeric literal, 0 otherwise. */
+static inline int sub_classify_number_literal(const char *s, bool *is_float_out, long long *int_val_out) {
+    if (!s || !*s) return 0;
+    const char *p = s;
+    bool neg = false;
+    if (*p == '-') { neg = true; p++; }
+    else if (*p == '+') { p++; }
+    if (!*p) return 0;
+
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        if (!isxdigit((unsigned char)*p)) return 0;
+        unsigned long long u = 0;
+        while (*p) {
+            unsigned char ch = (unsigned char)*p;
+            if (!isxdigit(ch)) return 0;
+            unsigned long long d = (ch >= '0' && ch <= '9') ? (unsigned long long)(ch - '0')
+                                 : (ch >= 'a' && ch <= 'f') ? (unsigned long long)(10 + ch - 'a')
+                                 : (unsigned long long)(10 + ch - 'A');
+            u = (u << 4) | d;
+            p++;
+        }
+        if (is_float_out) *is_float_out = false;
+        if (int_val_out) *int_val_out = neg ? -(long long)u : (long long)u;
+        return 1;
+    }
+
+    if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+        p += 2;
+        if (*p != '0' && *p != '1') return 0;
+        unsigned long long u = 0;
+        while (*p) {
+            if (*p != '0' && *p != '1') return 0;
+            u = (u << 1) | (unsigned long long)(*p - '0');
+            p++;
+        }
+        if (is_float_out) *is_float_out = false;
+        if (int_val_out) *int_val_out = neg ? -(long long)u : (long long)u;
+        return 1;
+    }
+
+    if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) {
+        p += 2;
+        if (*p < '0' || *p > '7') return 0;
+        unsigned long long u = 0;
+        while (*p) {
+            if (*p < '0' || *p > '7') return 0;
+            u = (u << 3) | (unsigned long long)(*p - '0');
+            p++;
+        }
+        if (is_float_out) *is_float_out = false;
+        if (int_val_out) *int_val_out = neg ? -(long long)u : (long long)u;
+        return 1;
+    }
+
+    bool saw_digit = false;
+    bool has_dot = false;
+    bool has_exp = false;
+    while (*p) {
+        unsigned char ch = (unsigned char)*p;
+        if (isdigit(ch)) {
+            saw_digit = true;
+        } else if (ch == '.' && !has_dot && !has_exp) {
+            has_dot = true;
+        } else if ((ch == 'e' || ch == 'E') && saw_digit && !has_exp) {
+            has_exp = true;
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (!isdigit((unsigned char)*p)) return 0;
+            continue;
+        } else {
+            return 0;
+        }
+        p++;
+    }
+    if (!saw_digit) return 0;
+    if (is_float_out) *is_float_out = (has_dot || has_exp);
+    if (int_val_out && !has_dot && !has_exp) *int_val_out = strtoll(s, NULL, 10);
+    return 1;
+}
+
+static inline long long sub_parse_int_literal(const char *s) {
+    long long v = 0;
+    bool is_f = false;
+    if (sub_classify_number_literal(s, &is_f, &v) && !is_f) return v;
+    return s ? strtoll(s, NULL, 10) : 0;
+}
+
 #endif /* SUB_COMPILER_H */

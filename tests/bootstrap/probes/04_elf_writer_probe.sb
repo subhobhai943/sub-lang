@@ -1,0 +1,77 @@
+# Probe 04: emit a minimal standalone 64-bit Linux x86-64 static ELF64 binary
+# exiting with status 19, using write_bytes() + chmod() + read_bytes().
+
+fn push_u16(buf, v) {
+    push(buf, v & 0xff)
+    push(buf, (v >> 8) & 0xff)
+}
+
+fn push_u32(buf, v) {
+    push_u16(buf, v & 0xffff)
+    push_u16(buf, (v >> 16) & 0xffff)
+}
+
+fn push_u64(buf, v) {
+    push_u32(buf, v & 0xffffffff)
+    push_u32(buf, (v >> 32) & 0xffffffff)
+}
+
+let argv = args()
+let out_path = len(argv) > 0 ? argv[0] : "elf_probe_out.bin"
+
+let elf = []
+# e_ident (16 bytes)
+push(elf, 0x7f)
+push(elf, 0x45)
+push(elf, 0x4c)
+push(elf, 0x46)
+push(elf, 2) # ELFCLASS64
+push(elf, 1) # ELFDATA2LSB
+push(elf, 1) # EV_CURRENT
+let z = 0
+while z < 9 {
+    push(elf, 0)
+    z++
+}
+
+# Elf64_Ehdr remainder (48 bytes)
+push_u16(elf, 2)        # e_type = ET_EXEC
+push_u16(elf, 62)       # e_machine = EM_X86_64
+push_u32(elf, 1)        # e_version = EV_CURRENT
+push_u64(elf, 0x400078) # e_entry
+push_u64(elf, 64)       # e_phoff
+push_u64(elf, 0)        # e_shoff
+push_u32(elf, 0)        # e_flags
+push_u16(elf, 64)       # e_ehsize
+push_u16(elf, 56)       # e_phentsize
+push_u16(elf, 1)        # e_phnum
+push_u16(elf, 0)        # e_shentsize
+push_u16(elf, 0)        # e_shnum
+push_u16(elf, 0)        # e_shstrndx
+
+# Elf64_Phdr (56 bytes)
+let total_size = 132
+push_u32(elf, 1)          # p_type = PT_LOAD
+push_u32(elf, 5)          # p_flags = PF_R | PF_X
+push_u64(elf, 0)          # p_offset
+push_u64(elf, 0x400000)   # p_vaddr
+push_u64(elf, 0x400000)   # p_paddr
+push_u64(elf, total_size) # p_filesz
+push_u64(elf, total_size) # p_memsz
+push_u64(elf, 0x1000)     # p_align
+
+# Code: mov eax, 60; mov edi, 19; syscall
+push(elf, 0xb8)
+push_u32(elf, 60)
+push(elf, 0xbf)
+push_u32(elf, 19)
+push(elf, 0x0f)
+push(elf, 0x05)
+
+let wrote = write_bytes(out_path, elf)
+chmod(out_path, 0o755)
+let back = read_bytes(out_path)
+println("wrote=" + wrote)
+println("read_len=" + len(back))
+println("magic=" + back[0] + "," + back[1] + "," + back[2] + "," + back[3])
+println("entry_lo=" + back[24])

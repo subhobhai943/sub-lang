@@ -261,7 +261,7 @@ static void print_usage_interp(const char *prog) {
     printf("  %s                 # Start the REPL\n", prog);
 }
 
-/* Trampoline for running interpretation on a big-stack thread; see
+/* Trampolines for running on a big-stack thread; see
    interp_run_on_big_stack. */
 static void *run_interpret_file_thread(void *arg) {
     static int rc;
@@ -269,10 +269,17 @@ static void *run_interpret_file_thread(void *arg) {
     return &rc;
 }
 
+static void *run_repl_thread(void *arg) {
+    static int rc;
+    (void)arg;
+    rc = run_repl();
+    return &rc;
+}
+
 int main(int argc, char *argv[]) {
     sub_console_init_utf8();
     if (argc < 2) {
-        return run_repl();
+        return interp_run_on_big_stack(run_repl_thread, NULL);
     }
     /* Without this, `subi --help` was treated as a filename and failed with
        "Cannot open: --help". Asking for help is not an error, so it exits 0. */

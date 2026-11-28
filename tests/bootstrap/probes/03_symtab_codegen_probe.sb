@@ -1,0 +1,61 @@
+# Probe 03: symbol table, dynamic object keys, keys()/has_key(),
+# >6 parameters, reference-passed emitter buffer, bitwise encoding, O(N) join.
+
+fn emit_u8(buf, b) {
+    push(buf.bytes, b & 0xff)
+}
+
+fn emit_u32_le(buf, v) {
+    emit_u8(buf, v & 0xff)
+    emit_u8(buf, (v >> 8) & 0xff)
+    emit_u8(buf, (v >> 16) & 0xff)
+    emit_u8(buf, (v >> 24) & 0xff)
+}
+
+fn sym_define(tbl, name, kind, slot, size, line, col, flag) {
+    let next_id = tbl.count
+    tbl.slots[name] = {
+        id: next_id,
+        kind: kind,
+        slot: slot,
+        size: size,
+        line: line,
+        col: col,
+        flag: flag
+    }
+    tbl.count = next_id + 1
+}
+
+let tbl = {count: 0, slots: {}}
+sym_define(tbl, "alpha", "int", 0, 8, 1, 5, 0)
+sym_define(tbl, "beta", "str", 1, 8, 2, 7, 1)
+sym_define(tbl, "gamma", "arr", 2, 8, 3, 9, 0)
+
+println(tbl.count)
+println(has_key(tbl.slots, "beta"))
+println(has_key(tbl.slots, "missing"))
+println(len(keys(tbl.slots)))
+
+let out = {bytes: []}
+emit_u32_le(out, 0x464c457f)
+emit_u8(out, 0b00000010)
+emit_u8(out, 0o377)
+println(out.bytes)
+
+let klist = keys(tbl.slots)
+let parts = []
+for k in klist {
+    let e = tbl.slots[k]
+    push(parts, k + "=" + e.id + ":" + e.kind + ":" + (e.slot * e.size))
+}
+println(join(parts, ";"))
+
+# Verify long O(N) string join (5000 lines)
+let big = []
+let idx = 0
+while idx < 5000 {
+    push(big, "L" + idx)
+    idx++
+}
+let joined = join(big, "|")
+println(len(joined))

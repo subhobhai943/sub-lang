@@ -21,12 +21,16 @@
 typedef enum {
     RT_ALLOC,      /* rdi=bytes                  -> rax=ptr        */
     RT_WRITE,      /* rdi=ptr, rsi=len                             */
+    RT_EWRITE,     /* rdi=ptr, rsi=len (stderr)                    */
     RT_STRLEN,     /* rdi=ptr                    -> rax=len        */
     RT_PUTSN,      /* rdi=ptr : write, no newline                  */
     RT_PUTS,       /* rdi=ptr : write + '\n'                       */
+    RT_EPUTSN,     /* rdi=ptr : write to stderr, no newline        */
+    RT_EPUTS,      /* rdi=ptr : write to stderr + '\n'             */
     RT_I2S,        /* rdi=i64                    -> rax=ptr        */
     RT_F2S,        /* rdi=f64 bits               -> rax=ptr        */
     RT_B2S,        /* rdi=0/1                    -> rax=ptr        */
+    RT_VAL_STR,    /* rdi=val, rsi=VK_*          -> rax=ptr        */
     RT_CONCAT,     /* rdi=a, rsi=b               -> rax=ptr        */
     RT_STRCMP,     /* rdi=a, rsi=b               -> rax=difference */
     RT_STRCASE,    /* rdi=ptr, rsi=1 upper/0 lower -> rax=ptr      */
@@ -42,6 +46,8 @@ typedef enum {
     RT_REPLACE,    /* rdi=ptr, rsi=old, rdx=new     -> rax=ptr         */
     RT_SPLIT,      /* rdi=ptr, rsi=sep              -> rax=array       */
     RT_JOIN,       /* rdi=array, rsi=sep            -> rax=ptr         */
+    RT_ORD,        /* rdi=str                       -> rax=byte 0..255 */
+    RT_CHR,        /* rdi=byte 0..255               -> rax=1-char str  */
     RT_DIE,        /* rdi=message : print "RuntimeError: ..." and exit 70 */
     RT_IDIV,       /* rdi, rsi                   -> rax            */
     RT_IMOD,       /* rdi, rsi                   -> rax            */
@@ -56,9 +62,10 @@ typedef enum {
        handed the same array. */
     RT_ARR_NEW,    /* rdi=capacity, rsi=elem kind -> rax=array      */
     RT_ARR_GET,    /* rdi=array, rsi=index        -> rax=element    */
-    RT_ARR_SET,    /* rdi=array, rsi=index, rdx=value               */
-    RT_ARR_PUSH,   /* rdi=array, rsi=value                          */
+    RT_ARR_SET,    /* rdi=array, rsi=index, rdx=value, rcx=VK_*     */
+    RT_ARR_PUSH,   /* rdi=array, rsi=value, rdx=VK_*                */
     RT_ARR_POP,    /* rdi=array                   -> rax=element    */
+    RT_ARR_FORMAT, /* rdi=array, rsi=sep, rdx=brackets -> rax=ptr   */
     RT_ARR_STR,    /* rdi=array                   -> rax=ptr        */
     RT_ARR_COPY,   /* rdi=array                   -> rax=new array  */
 
@@ -72,13 +79,31 @@ typedef enum {
 
     /* Objects: the same shape the C backend emits - a fixed header with
        count/capacity and a separate block of {key, val, kind} slots.
-       Values are tagged 64-bit slots like array elements. */
+       Values are tagged 64-bit slots with unified VK_* kinds. */
     RT_OBJ_NEW,    /* rdi=capacity                -> rax=object      */
+    RT_OBJ_FIND,   /* rdi=obj, rsi=key            -> rax=slot or 0   */
     RT_OBJ_SET,    /* rdi=obj, rsi=key, rdx=val, rcx=kind            */
     RT_OBJ_GET,    /* rdi=obj, rsi=key            -> rax=val (dies if unset) */
     RT_OBJ_GETS,   /* rdi=obj, rsi=key            -> rax=string rendering of val */
+    RT_OBJ_GET_KIND, /* rdi=obj, rsi=key          -> rax=VK_* (dies if unset) */
+    RT_OBJ_HAS,    /* rdi=obj, rsi=key            -> rax=0/1         */
+    RT_OBJ_KEYS,   /* rdi=obj                     -> rax=string[]    */
     RT_OBJ_LEN,    /* rdi=obj                     -> rax=count       */
     RT_OBJ_STR,    /* rdi=obj                     -> rax="{k: v, ...}" */
+
+    /* System / File / Process / Binary I/O via raw Linux x86-64 syscalls */
+    RT_ARGS,       /* -> rax=string[] (argv excluding prog name)     */
+    RT_ENV,        /* rdi=name                    -> rax=string      */
+    RT_READ_FILE,  /* rdi=path                    -> rax=string      */
+    RT_WRITE_FILE, /* rdi=path, rsi=str, rdx=append -> rax=bytes     */
+    RT_READ_BYTES, /* rdi=path                    -> rax=int[]       */
+    RT_WRITE_BYTES,/* rdi=path, rsi=int[]         -> rax=bytes       */
+    RT_FILE_EXISTS,/* rdi=path, rsi=is_dir_flag   -> rax=0/1         */
+    RT_MKDIR,      /* rdi=path                    -> rax=1           */
+    RT_LIST_DIR,   /* rdi=path                    -> rax=string[]    */
+    RT_REMOVE,     /* rdi=path                    -> rax=0/1         */
+    RT_RENAME,     /* rdi=from, rsi=to            -> rax=1           */
+    RT_CHMOD,      /* rdi=path, rsi=mode          -> rax=1           */
     RT_COUNT
 } RtId;
 
@@ -87,7 +112,8 @@ typedef enum {
 #define ARR_CAP    8
 #define ARR_KIND   16
 #define ARR_DATA   24
-#define ARR_HEADER 32
+#define ARR_KINDS  32
+#define ARR_HEADER 40
 
 /* Object header layout. A slot is three quads: key ptr, value, kind. */
 #define OBJ_COUNT   0
@@ -99,10 +125,26 @@ typedef enum {
 #define SLOT_KIND   16
 #define SLOT_SIZE   24
 
-/* What an array's elements are, so the runtime can print them. Codegen
-   knows the element type statically; the runtime needs it too because
-   printing an array is the one operation that has to format them. */
-enum { AK_INT = 0, AK_FLOAT = 1, AK_STRING = 2, AK_BOOL = 3 };
+/* Unified runtime value / array-element kinds shared across arrays & objects. */
+enum {
+    VK_INT     = 0,
+    VK_FLOAT   = 1,
+    VK_STRING  = 2,
+    VK_BOOL    = 3,
+    VK_NULL    = 4,
+    VK_ARRAY   = 5,
+    VK_OBJECT  = 6,
+    VK_DYNAMIC = 7,
+
+    AK_INT     = VK_INT,
+    AK_FLOAT   = VK_FLOAT,
+    AK_STRING  = VK_STRING,
+    AK_BOOL    = VK_BOOL,
+    AK_NULL    = VK_NULL,
+    AK_ARRAY   = VK_ARRAY,
+    AK_OBJECT  = VK_OBJECT,
+    AK_DYNAMIC = VK_DYNAMIC
+};
 
 typedef struct { size_t site; int id; }      RtFix;
 typedef struct { size_t site; char *name; }  FnFix;

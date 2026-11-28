@@ -192,9 +192,15 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"trim",      TYPE_STRING}, {"replace",   TYPE_STRING},
         {"substring", TYPE_STRING}, {"char_at",   TYPE_STRING},
         {"join",      TYPE_STRING}, {"type",      TYPE_STRING},
+        {"chr",       TYPE_STRING}, {"read_file", TYPE_STRING},
+        {"env",       TYPE_STRING}, {"sha256",    TYPE_STRING},
+        {"net_fetch", TYPE_STRING}, {"net_post",  TYPE_STRING},
 
         {"int",       TYPE_INT},    {"len",       TYPE_INT},
-        {"length",    TYPE_INT},
+        {"length",    TYPE_INT},    {"sizeof",    TYPE_INT},
+        {"ord",       TYPE_INT},    {"write_file", TYPE_INT},
+        {"append_file", TYPE_INT},  {"write_bytes", TYPE_INT},
+        {"net_download", TYPE_INT},
 
         {"float",     TYPE_FLOAT},  {"sqrt",      TYPE_FLOAT},
 
@@ -207,13 +213,22 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"ceil",      TYPE_INT},
 
         {"bool",      TYPE_BOOL},   {"contains",  TYPE_BOOL},
+        {"file_exists", TYPE_BOOL}, {"is_dir",    TYPE_BOOL},
+        {"mkdir",     TYPE_BOOL},   {"remove",    TYPE_BOOL},
+        {"rename",    TYPE_BOOL},   {"chmod",     TYPE_BOOL},
+        {"has_key",   TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
-        {"range",     TYPE_ARRAY},
+        {"range",     TYPE_ARRAY},  {"keys",      TYPE_ARRAY},
+        {"object_keys", TYPE_ARRAY}, {"args",     TYPE_ARRAY},
+        {"list_dir",  TYPE_ARRAY},  {"read_bytes", TYPE_ARRAY},
+
+        {"exec",      TYPE_OBJECT},
 
         {"print",     TYPE_VOID},   {"println",   TYPE_VOID},
-        {"show",      TYPE_VOID},   {"push",      TYPE_VOID},
-        {"append",    TYPE_VOID},
+        {"show",      TYPE_VOID},   {"eprint",    TYPE_VOID},
+        {"eprintln",  TYPE_VOID},   {"exit",      TYPE_VOID},
+        {"push",      TYPE_VOID},   {"append",    TYPE_VOID},
     };
 
     if (!name) return 0;
@@ -262,21 +277,23 @@ typedef struct {
 
 static VarTable g_vars, g_elems;
 
-/* Object property types, keyed by variable name and property name. An
-   object literal {"name": "x", "version": 2} and a class's field
-   declarations both say what each property holds; the use site says only
-   obj.name. The C backend needs the static type to read the 64-bit slot
-   correctly, and without this it guessed and printed 2 as a string. */
+/* Object property types, keyed by (var_name, prop_name), with var_name==NULL
+   acting as a merged program-wide property-name fallback for values returned
+   from functions, stored in arrays, or passed through parameters, and
+   prop_name=="*" tracking homogeneous map values written via obj[k] = v. */
 typedef struct {
-    const char *var_name;
-    const char *prop_name;
+    const char *var_name;   /* interned, or NULL for global property fallback */
+    const char *prop_name;  /* interned */
     DataType    type;
-#define MAX_TRACKED_VARS 1024
+    DataType    elem_type;  /* when property holds an array */
 } PropEntry;
 static struct {
-    PropEntry items[MAX_TRACKED_VARS];
-    int count;
+    PropEntry *items;
+    int count, cap;
 } g_props;
+
+/* Keep MAX_TRACKED_VARS only for local fixed-size stack scratch buffers. */
+#define MAX_TRACKED_VARS 1024
 
 static unsigned var_slot_hash(ASTNode *owner, const char *name) {
     return str_hash(name) ^ (unsigned)((uintptr_t)owner * 0x9E3779B9U);
@@ -397,32 +414,103 @@ static void ast_set_add(AstSet *set, ASTNode *n) {
     (seen).len = 0;                                           \
 } while (0)
 
-void prop_record(const char *var_name, const char *prop_name, DataType t) {
-    if (!var_name || !prop_name || t == TYPE_UNKNOWN || t == TYPE_VOID) return;
-    var_name = intern_name(var_name);
+static PropEntry *prop_get_or_add(const char *var_name, const char *prop_name) {
+    if (!prop_name) return NULL;
+    if (var_name) var_name = intern_name(var_name);
     prop_name = intern_name(prop_name);
-    for (int i = 0; i < g_props.count; i++)
+    for (int i = 0; i < g_props.count; i++) {
         if (g_props.items[i].var_name == var_name &&
-            g_props.items[i].prop_name == prop_name) {
-            if (g_props.items[i].type != t)
-                g_props.items[i].type = TYPE_GENERIC; /* conflicting: read as string */
-            return;
-        }
-    if (g_props.count >= MAX_TRACKED_VARS) return;
-    g_props.items[g_props.count].var_name  = var_name;
-    g_props.items[g_props.count].prop_name = prop_name;
-    g_props.items[g_props.count].type      = t;
-    g_props.count++;
+            g_props.items[i].prop_name == prop_name)
+            return &g_props.items[i];
+    }
+    if (g_props.count == g_props.cap) {
+        int ncap = g_props.cap ? g_props.cap * 2 : 128;
+        PropEntry *ni = realloc(g_props.items, (size_t)ncap * sizeof(PropEntry));
+        if (!ni) abort();
+        g_props.items = ni;
+        g_props.cap = ncap;
+    }
+    PropEntry *e = &g_props.items[g_props.count++];
+    e->var_name  = var_name;
+    e->prop_name = prop_name;
+    e->type      = TYPE_UNKNOWN;
+    e->elem_type = TYPE_UNKNOWN;
+    return e;
+}
+
+static PropEntry *prop_find(const char *var_name, const char *prop_name) {
+    if (!prop_name) return NULL;
+    if (var_name) var_name = intern_name(var_name);
+    prop_name = intern_name(prop_name);
+    for (int i = 0; i < g_props.count; i++) {
+        if (g_props.items[i].var_name == var_name &&
+            g_props.items[i].prop_name == prop_name)
+            return &g_props.items[i];
+    }
+    return NULL;
+}
+
+static int type_is_unresolved(DataType t);
+
+void prop_record(const char *var_name, const char *prop_name, DataType t) {
+    if (!prop_name || type_is_unresolved(t) || t == TYPE_VOID) return;
+    if (var_name) {
+        PropEntry *e = prop_get_or_add(var_name, prop_name);
+        if (e) e->type = type_merge(e->type, t);
+    }
+    if (strcmp(prop_name, "*") != 0) {
+        PropEntry *g = prop_get_or_add(NULL, prop_name);
+        if (g) g->type = type_merge(g->type, t);
+    }
+}
+
+void prop_elem_record(const char *var_name, const char *prop_name, DataType elem) {
+    if (!prop_name || type_is_unresolved(elem) || elem == TYPE_VOID || elem == TYPE_NULL) return;
+    if (var_name) {
+        PropEntry *e = prop_get_or_add(var_name, prop_name);
+        if (e) e->elem_type = type_merge(e->elem_type, elem);
+    }
+    if (strcmp(prop_name, "*") != 0) {
+        PropEntry *g = prop_get_or_add(NULL, prop_name);
+        if (g) g->elem_type = type_merge(g->elem_type, elem);
+    }
 }
 
 DataType obj_prop_type(const char *var_name, const char *prop_name) {
-    if (!var_name || !prop_name) return TYPE_UNKNOWN;
-    var_name = intern_name(var_name);
-    prop_name = intern_name(prop_name);
-    for (int i = 0; i < g_props.count; i++)
-        if (g_props.items[i].var_name == var_name &&
-            g_props.items[i].prop_name == prop_name)
-            return g_props.items[i].type;
+    if (var_name && prop_name) {
+        PropEntry *e = prop_find(var_name, prop_name);
+        if (e && !type_is_unresolved(e->type) && e->type != TYPE_NULL)
+            return e->type;
+    }
+    if (prop_name && strcmp(prop_name, "*") != 0) {
+        PropEntry *g = prop_find(NULL, prop_name);
+        if (g && !type_is_unresolved(g->type) && g->type != TYPE_NULL)
+            return g->type;
+    }
+    if (var_name) {
+        PropEntry *w = prop_find(var_name, "*");
+        if (w && !type_is_unresolved(w->type) && w->type != TYPE_NULL)
+            return w->type;
+    }
+    return TYPE_UNKNOWN;
+}
+
+DataType obj_prop_elem_type(const char *var_name, const char *prop_name) {
+    if (var_name && prop_name) {
+        PropEntry *e = prop_find(var_name, prop_name);
+        if (e && !type_is_unresolved(e->elem_type) && e->elem_type != TYPE_NULL)
+            return e->elem_type;
+    }
+    if (prop_name && strcmp(prop_name, "*") != 0) {
+        PropEntry *g = prop_find(NULL, prop_name);
+        if (g && !type_is_unresolved(g->elem_type) && g->elem_type != TYPE_NULL)
+            return g->elem_type;
+    }
+    if (var_name) {
+        PropEntry *w = prop_find(var_name, "*");
+        if (w && !type_is_unresolved(w->elem_type) && w->elem_type != TYPE_NULL)
+            return w->elem_type;
+    }
     return TYPE_UNKNOWN;
 }
 
@@ -432,13 +520,21 @@ void prop_reset(void) {
 
 /* Class declarations, so `let p = Point.new` can stamp p with Point's
    declared field types. Points into the program AST; rebuilt per pass. */
-#define MAX_INFER_CLASSES 64
-static ASTNode *g_iclasses[MAX_INFER_CLASSES];
-static int g_iclass_count;
+static ASTNode **g_iclasses;
+static int g_iclass_count, g_iclass_cap;
 
 static void iclasses_collect(ASTNode *n) {
-    if (!n || g_iclass_count >= MAX_INFER_CLASSES) return;
-    if (n->type == AST_CLASS_DECL) g_iclasses[g_iclass_count++] = n;
+    if (!n) return;
+    if (n->type == AST_CLASS_DECL) {
+        if (g_iclass_count == g_iclass_cap) {
+            int ncap = g_iclass_cap ? g_iclass_cap * 2 : 64;
+            ASTNode **ni = realloc(g_iclasses, (size_t)ncap * sizeof(ASTNode *));
+            if (!ni) abort();
+            g_iclasses = ni;
+            g_iclass_cap = ncap;
+        }
+        g_iclasses[g_iclass_count++] = n;
+    }
     iclasses_collect(n->body);
     iclasses_collect(n->left);
     iclasses_collect(n->right);
@@ -544,6 +640,15 @@ static int type_is_unresolved(DataType t) {
     return t == TYPE_UNKNOWN || t == TYPE_AUTO;
 }
 
+static int g_strict_elem_infer = 0;
+
+static const char *obj_target_name(ASTNode *obj_expr) {
+    if (!obj_expr) return NULL;
+    if (obj_expr->type == AST_IDENTIFIER) return obj_expr->value;
+    if (obj_expr->type == AST_MEMBER_ACCESS) return obj_expr->value;
+    return NULL;
+}
+
 DataType infer_elem_type(ASTNode *expr);
 
 ASTNode *infer_enter_function(ASTNode *fn) {
@@ -645,6 +750,8 @@ DataType infer_expr_type(ASTNode *expr) {
             if (expr->value && (strcmp(expr->value, "!") == 0 ||
                                 strcmp(expr->value, "not") == 0))
                 result = TYPE_BOOL;
+            else if (expr->value && strcmp(expr->value, "~") == 0)
+                result = TYPE_INT;
             else
                 result = infer_expr_type(expr->right ? expr->right : expr->left);
             break;
@@ -667,6 +774,11 @@ DataType infer_expr_type(ASTNode *expr) {
                 if (type_is_unresolved(result)) result = TYPE_INT;
                 break;
             }
+            if (expr->value && strcmp(expr->value, "pop") == 0 &&
+                expr->child_count > 0 && expr->children && expr->children[0]) {
+                result = infer_elem_type(expr->children[0]);
+                break;
+            }
             if (expr->value && builtin_return_type(expr->value, &bt)) {
                 result = bt;
                 break;
@@ -676,45 +788,37 @@ DataType infer_expr_type(ASTNode *expr) {
             break;
         }
 
-        case AST_ARRAY_ACCESS:
-            /* a[i] has the array's element type. Without this the C backend
-               picked its printf format from the node's stale annotation.
-               obj["k"] on an object is that property's value; without a
-               declared type per property it is typed as a string, which is
-               what the C backend reads out of the slot. */
-            if (infer_expr_type(expr->left) == TYPE_OBJECT) {
-                /* A property read: the variable name plus the key is the
-
-                   registry key. A key that is not a literal string, or a
-                   property never recorded, is typed as a string, which is
-                   how the C backend reads an untagged slot. */
-                if (expr->left->type == AST_IDENTIFIER &&
-                    expr->right && expr->right->type == AST_LITERAL &&
-                    expr->right->data_type == TYPE_STRING) {
-                    DataType pt = obj_prop_type(expr->left->value, expr->right->value);
-                    if (!type_is_unresolved(pt)) { result = pt; break; }
-                }
+        case AST_ARRAY_ACCESS: {
+            DataType lt = infer_expr_type(expr->left);
+            if (lt == TYPE_OBJECT) {
+                const char *vname = obj_target_name(expr->left);
+                const char *kname = (expr->right && expr->right->type == AST_LITERAL &&
+                                     expr->right->data_type == TYPE_STRING)
+                                        ? expr->right->value : "*";
+                DataType pt = obj_prop_type(vname, kname);
+                result = (!type_is_unresolved(pt)) ? pt : TYPE_GENERIC;
+                break;
+            }
+            if (lt == TYPE_STRING) {
                 result = TYPE_STRING;
                 break;
             }
             result = infer_elem_type(expr->left);
             break;
+        }
 
         case AST_MEMBER_ACCESS:
-            /* obj.field mirrors obj["field"]: without per-property types it
-               reads as a string. (.length is handled where it is emitted.) */
             if (expr->value && strcmp(expr->value, "length") == 0)
                 result = TYPE_INT;
             else if (expr->value && strcmp(expr->value, "new") == 0)
                 result = TYPE_OBJECT;
-            else if (expr->left && expr->left->type == AST_IDENTIFIER) {
-                DataType pt = obj_prop_type(expr->left->value, expr->value);
+            else {
+                const char *vname = obj_target_name(expr->left);
+                DataType pt = obj_prop_type(vname, expr->value);
                 if (!type_is_unresolved(pt)) result = pt;
-                else if (infer_expr_type(expr->left) == TYPE_OBJECT) result = TYPE_STRING;
+                else if (infer_expr_type(expr->left) == TYPE_OBJECT) result = TYPE_GENERIC;
                 else result = expr->data_type;
             }
-            else
-                result = expr->data_type;
             break;
 
         case AST_IDENTIFIER:
@@ -1102,19 +1206,90 @@ static void scan_param_usage(ASTNode *node, const char *pname, DataType *acc,
         strcmp(node->condition->value, pname) == 0)
         *acc = type_merge(*acc, TYPE_ARRAY);
 
+    if (node->type == AST_MEMBER_ACCESS && node->left &&
+        node->left->type == AST_IDENTIFIER && node->left->value &&
+        strcmp(node->left->value, pname) == 0 &&
+        (!node->value || (strcmp(node->value, "length") != 0 &&
+                          strcmp(node->value, "new") != 0)))
+        *acc = type_merge(*acc, TYPE_OBJECT);
+
     if (node->type == AST_ARRAY_ACCESS && node->left &&
         node->left->type == AST_IDENTIFIER && node->left->value &&
-        strcmp(node->left->value, pname) == 0)
-        *acc = type_merge(*acc, TYPE_ARRAY);
+        strcmp(node->left->value, pname) == 0) {
+        DataType kt = infer_expr_type(node->right);
+        if (kt == TYPE_STRING)
+            *acc = type_merge(*acc, TYPE_OBJECT);
+        else if (*acc != TYPE_STRING && *acc != TYPE_OBJECT)
+            *acc = type_merge(*acc, TYPE_ARRAY);
+    }
 
-    if (node->type == AST_CALL_EXPR && node->value &&
-        (strcmp(node->value, "push") == 0 || strcmp(node->value, "pop") == 0 ||
-         strcmp(node->value, "append") == 0) &&
-        node->child_count > 0 && node->children[0] &&
-        node->children[0]->type == AST_IDENTIFIER &&
-        node->children[0]->value &&
-        strcmp(node->children[0]->value, pname) == 0)
-        *acc = type_merge(*acc, TYPE_ARRAY);
+    if (node->type == AST_CALL_EXPR && node->value) {
+        if ((strcmp(node->value, "keys") == 0 ||
+             strcmp(node->value, "object_keys") == 0 ||
+             strcmp(node->value, "has_key") == 0) &&
+            node->child_count > 0 && node->children[0] &&
+            node->children[0]->type == AST_IDENTIFIER &&
+            node->children[0]->value &&
+            strcmp(node->children[0]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_OBJECT);
+
+        if (strcmp(node->value, "has_key") == 0 && node->child_count > 1 &&
+            node->children[1] && node->children[1]->type == AST_IDENTIFIER &&
+            node->children[1]->value && strcmp(node->children[1]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_STRING);
+
+        if (strcmp(node->value, "chr") == 0 && node->child_count > 0 &&
+            node->children[0] && node->children[0]->type == AST_IDENTIFIER &&
+            node->children[0]->value && strcmp(node->children[0]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_INT);
+
+        if ((strcmp(node->value, "ord") == 0 ||
+             strcmp(node->value, "read_file") == 0 ||
+             strcmp(node->value, "write_file") == 0 ||
+             strcmp(node->value, "append_file") == 0 ||
+             strcmp(node->value, "read_bytes") == 0 ||
+             strcmp(node->value, "write_bytes") == 0 ||
+             strcmp(node->value, "file_exists") == 0 ||
+             strcmp(node->value, "is_dir") == 0 ||
+             strcmp(node->value, "mkdir") == 0 ||
+             strcmp(node->value, "list_dir") == 0 ||
+             strcmp(node->value, "remove") == 0 ||
+             strcmp(node->value, "rename") == 0 ||
+             strcmp(node->value, "chmod") == 0 ||
+             strcmp(node->value, "env") == 0) &&
+            node->child_count > 0 && node->children[0] &&
+            node->children[0]->type == AST_IDENTIFIER &&
+            node->children[0]->value && strcmp(node->children[0]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_STRING);
+
+        if ((strcmp(node->value, "write_file") == 0 ||
+             strcmp(node->value, "append_file") == 0 ||
+             strcmp(node->value, "rename") == 0) &&
+            node->child_count > 1 && node->children[1] &&
+            node->children[1]->type == AST_IDENTIFIER &&
+            node->children[1]->value && strcmp(node->children[1]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_STRING);
+
+        if (strcmp(node->value, "write_bytes") == 0 &&
+            node->child_count > 1 && node->children[1] &&
+            node->children[1]->type == AST_IDENTIFIER &&
+            node->children[1]->value && strcmp(node->children[1]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_ARRAY);
+
+        if (strcmp(node->value, "chmod") == 0 &&
+            node->child_count > 1 && node->children[1] &&
+            node->children[1]->type == AST_IDENTIFIER &&
+            node->children[1]->value && strcmp(node->children[1]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_INT);
+
+        if ((strcmp(node->value, "push") == 0 || strcmp(node->value, "pop") == 0 ||
+             strcmp(node->value, "append") == 0) &&
+            node->child_count > 0 && node->children[0] &&
+            node->children[0]->type == AST_IDENTIFIER &&
+            node->children[0]->value &&
+            strcmp(node->children[0]->value, pname) == 0)
+            *acc = type_merge(*acc, TYPE_ARRAY);
+    }
 
     /* Passing the parameter straight through to another function tells us
        what that function expects. */
@@ -1160,11 +1335,94 @@ static void collect_functions(ASTNode *node, AstSet *seen) {
     collect_functions(node->next, seen);
 }
 
+static void record_props_at(ASTNode *node) {
+    if (!node) return;
+    if (node->type == AST_VAR_DECL && node->right &&
+        node->right->type == AST_OBJECT_LITERAL && node->value) {
+        for (int i = 0; i < node->right->child_count; i++) {
+            ASTNode *pair = node->right->children[i];
+            if (pair && pair->type == AST_VAR_DECL && pair->value && pair->right) {
+                DataType pt = infer_expr_type(pair->right);
+                prop_record(node->value, pair->value, pt);
+                prop_record(node->value, "*", pt);
+                if (pt == TYPE_ARRAY) {
+                    int empty_a = (pair->right->type == AST_ARRAY_LITERAL &&
+                                   pair->right->child_count == 0);
+                    if (!empty_a)
+                        prop_elem_record(node->value, pair->value, infer_elem_type(pair->right));
+                }
+            }
+        }
+    } else if (node->type == AST_OBJECT_LITERAL) {
+        for (int i = 0; i < node->child_count; i++) {
+            ASTNode *pair = node->children[i];
+            if (pair && pair->type == AST_VAR_DECL && pair->value && pair->right) {
+                DataType pt = infer_expr_type(pair->right);
+                prop_record(NULL, pair->value, pt);
+                if (pt == TYPE_ARRAY) {
+                    int empty_a = (pair->right->type == AST_ARRAY_LITERAL &&
+                                   pair->right->child_count == 0);
+                    if (!empty_a)
+                        prop_elem_record(NULL, pair->value, infer_elem_type(pair->right));
+                }
+            }
+        }
+    }
+    if (node->type == AST_CLASS_DECL && node->value) {
+        ASTNode *first = node->body ? node->body->body : NULL;
+        if (!first && node->body && node->body->child_count > 0 &&
+            node->body->children[0] &&
+            (node->body->children[0]->type == AST_VAR_DECL ||
+             node->body->children[0]->type == AST_CONST_DECL))
+            first = node->body->children[0];
+        for (ASTNode *f = first; f; f = f->next) {
+            if ((f->type == AST_VAR_DECL || f->type == AST_CONST_DECL) &&
+                f->value && f->right) {
+                DataType pt = infer_expr_type(f->right);
+                prop_record(node->value, f->value, pt);
+                if (pt == TYPE_ARRAY &&
+                    !(f->right->type == AST_ARRAY_LITERAL && f->right->child_count == 0))
+                    prop_elem_record(node->value, f->value, infer_elem_type(f->right));
+            }
+        }
+    }
+    if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
+        node->value && node->right) {
+        record_instance_props(node->value, node->right);
+    }
+    if (node->type == AST_ASSIGN_STMT && node->left && node->right) {
+        if (node->left->type == AST_MEMBER_ACCESS && node->left->value) {
+            const char *vn = obj_target_name(node->left->left);
+            DataType pt = infer_expr_type(node->right);
+            prop_record(vn, node->left->value, pt);
+            if (pt == TYPE_ARRAY &&
+                !(node->right->type == AST_ARRAY_LITERAL && node->right->child_count == 0))
+                prop_elem_record(vn, node->left->value, infer_elem_type(node->right));
+        }
+        if (node->left->type == AST_ARRAY_ACCESS) {
+            const char *vn = obj_target_name(node->left->left);
+            DataType pt = infer_expr_type(node->right);
+            if (node->left->right && node->left->right->type == AST_LITERAL &&
+                node->left->right->data_type == TYPE_STRING && node->left->right->value) {
+                prop_record(vn, node->left->right->value, pt);
+                if (vn) prop_record(vn, "*", pt);
+                if (pt == TYPE_ARRAY &&
+                    !(node->right->type == AST_ARRAY_LITERAL && node->right->child_count == 0))
+                    prop_elem_record(vn, node->left->right->value, infer_elem_type(node->right));
+            } else if (vn && infer_expr_type(node->left->left) == TYPE_OBJECT) {
+                prop_record(vn, "*", pt);
+                if (pt == TYPE_ARRAY &&
+                    !(node->right->type == AST_ARRAY_LITERAL && node->right->child_count == 0))
+                    prop_elem_record(vn, "*", infer_elem_type(node->right));
+            }
+        }
+    }
+}
+
 /* Variable declarations are typed from their initializer. Without this,
    `let r = safe_div(10.0, 4.0)` stayed untyped and the C backend fell back
-   to `long`, truncating 2.5 to 2. Runs after function signatures settle so
-   a call's return type is known. */
-static void infer_var_decls(ASTNode *node, AstSet *seen) {
+   to `long`, truncating 2.5 to 2. */
+static void infer_var_decls_pass(ASTNode *node, AstSet *seen, int allow_fallback) {
     WALK_ENTER(seen, node);
 
     if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
@@ -1175,11 +1433,16 @@ static void infer_var_decls(ASTNode *node, AstSet *seen) {
            NULL metadata means the source wrote no type, so the inferred type
            is the better answer and replaces the default. */
         DataType t = infer_expr_type(node->right);
-        if (!type_is_unresolved(t) && t != TYPE_VOID && t != TYPE_NULL)
+        if (!type_is_unresolved(t) && t != TYPE_VOID && t != TYPE_NULL) {
             node->data_type = t;
+            var_record(node->value, t);
+        } else if (allow_fallback) {
+            var_record(node->value, node->data_type);
+        }
+    } else if (node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) {
+        var_record(node->value, node->data_type);
     }
     if (node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) {
-        var_record(node->value, node->data_type);
         /* An empty literal is recorded as nothing rather than as int: the
            merge of int with a later push of a string is TYPE_GENERIC, which
            is worse than having said nothing at all. */
@@ -1187,8 +1450,27 @@ static void infer_var_decls(ASTNode *node, AstSet *seen) {
                              node->right->type == AST_ARRAY_LITERAL &&
                              node->right->child_count == 0);
         if (node->right && !empty_literal &&
-            infer_expr_type(node->right) == TYPE_ARRAY)
-            elem_record(node->value, infer_elem_type(node->right));
+            infer_expr_type(node->right) == TYPE_ARRAY) {
+            DataType et = infer_elem_type(node->right);
+            if (!type_is_unresolved(et))
+                elem_record(node->value, et);
+        }
+    }
+    if (node->type == AST_ASSIGN_STMT && node->left &&
+        node->left->type == AST_IDENTIFIER && node->left->value &&
+        node->right && (!node->value || strcmp(node->value, "=") == 0)) {
+        DataType cur = var_lookup(node->left->value);
+        if (cur == TYPE_NULL || type_is_unresolved(cur)) {
+            DataType rt = infer_expr_type(node->right);
+            if (!type_is_unresolved(rt) && rt != TYPE_VOID && rt != TYPE_NULL) {
+                var_record(node->left->value, rt);
+                if (rt == TYPE_ARRAY) {
+                    DataType et = infer_elem_type(node->right);
+                    if (!type_is_unresolved(et))
+                        elem_record(node->left->value, et);
+                }
+            }
+        }
     }
     /* `for w in <collection>` binds w to an element. Recorded before the body
        is walked, so a push(out, w) inside it can see what w is: without this
@@ -1203,27 +1485,43 @@ static void infer_var_decls(ASTNode *node, AstSet *seen) {
             if (!type_is_unresolved(et)) var_record(node->value, et);
         }
     }
-    /* push(a, x) tells us what a holds just as surely as the literal does,
-       and it is often the only thing that does - `let a = []` says nothing. */
+    /* push(a, x) / push(obj.field, x) tells us what the array holds. */
     if (node->type == AST_CALL_EXPR && node->value && node->child_count >= 2 &&
         (strcmp(node->value, "push") == 0 || strcmp(node->value, "append") == 0) &&
-        node->children[0] && node->children[0]->type == AST_IDENTIFIER)
-        elem_record(node->children[0]->value, infer_expr_type(node->children[1]));
+        node->children[0]) {
+        DataType vt = infer_expr_type(node->children[1]);
+        if (node->children[0]->type == AST_IDENTIFIER) {
+            elem_record(node->children[0]->value, vt);
+        } else if (node->children[0]->type == AST_MEMBER_ACCESS &&
+                   node->children[0]->value) {
+            const char *vn = obj_target_name(node->children[0]->left);
+            prop_elem_record(vn, node->children[0]->value, vt);
+        }
+    }
 
     /* Track the enclosing function so initializers that mention parameters
        resolve the same way return expressions do. */
     ASTNode *saved = g_current_fn;
     if (node->type == AST_FUNCTION_DECL) g_current_fn = node;
 
-    infer_var_decls(node->left, seen);
-    infer_var_decls(node->right, seen);
-    infer_var_decls(node->condition, seen);
-    infer_var_decls(node->body, seen);
-    for (int i = 0; i < node->child_count; i++)
-        infer_var_decls(node->children[i], seen);
+    record_props_at(node);
+
+    infer_var_decls_pass(node->left, seen, allow_fallback);
+    infer_var_decls_pass(node->right, seen, allow_fallback);
+    infer_var_decls_pass(node->condition, seen, allow_fallback);
+    if (node->type != AST_CLASS_DECL)
+        infer_var_decls_pass(node->body, seen, allow_fallback);
+    for (int i = 0; i < node->child_count; i++) {
+        ASTNode *ch = node->children[i];
+        if (node->type == AST_OBJECT_LITERAL && ch && ch->type == AST_VAR_DECL) {
+            infer_var_decls_pass(ch->right, seen, allow_fallback);
+            continue;
+        }
+        infer_var_decls_pass(ch, seen, allow_fallback);
+    }
 
     g_current_fn = saved;
-    infer_var_decls(node->next, seen);
+    infer_var_decls_pass(node->next, seen, allow_fallback);
 }
 
 /* `let out = []` is declared before anything is pushed into it, so its type
@@ -1240,6 +1538,31 @@ static void stamp_empty_array_elems(ASTNode *node, AstSet *seen) {
         DataType et = infer_elem_type_of_var(node->value);
         if (!type_is_unresolved(et) && et != TYPE_GENERIC)
             node->right->elem_type = et;
+    }
+    if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
+        node->value && node->right &&
+        node->right->type == AST_OBJECT_LITERAL) {
+        for (int i = 0; i < node->right->child_count; i++) {
+            ASTNode *pair = node->right->children[i];
+            if (pair && pair->type == AST_VAR_DECL && pair->value &&
+                pair->right && pair->right->type == AST_ARRAY_LITERAL &&
+                pair->right->child_count == 0) {
+                DataType et = obj_prop_elem_type(node->value, pair->value);
+                if (!type_is_unresolved(et) && et != TYPE_GENERIC)
+                    pair->right->elem_type = et;
+            }
+        }
+    } else if (node->type == AST_OBJECT_LITERAL) {
+        for (int i = 0; i < node->child_count; i++) {
+            ASTNode *pair = node->children[i];
+            if (pair && pair->type == AST_VAR_DECL && pair->value &&
+                pair->right && pair->right->type == AST_ARRAY_LITERAL &&
+                pair->right->child_count == 0) {
+                DataType et = obj_prop_elem_type(NULL, pair->value);
+                if (!type_is_unresolved(et) && et != TYPE_GENERIC)
+                    pair->right->elem_type = et;
+            }
+        }
     }
 
     ASTNode *saved = g_current_fn;
@@ -1263,6 +1586,12 @@ static void stamp_empty_array_elems(ASTNode *node, AstSet *seen) {
 static void propagate_var_types_to_identifiers(ASTNode *node, AstSet *seen) {
     WALK_ENTER(seen, node);
 
+    if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
+        node->value && !node->metadata && node->data_type == TYPE_NULL) {
+        DataType t = var_lookup(node->value);
+        if (!type_is_unresolved(t) && t != TYPE_NULL) node->data_type = t;
+    }
+
     if (node->type == AST_IDENTIFIER && node->value) {
         /* A parameter of the enclosing function is not the variable of the
            same name somewhere else. The registry is keyed by name and falls
@@ -1275,55 +1604,8 @@ static void propagate_var_types_to_identifiers(ASTNode *node, AstSet *seen) {
         }
     }
 
-    /* Record object property types where they are declared:
-         let obj = {"k": expr}       -> obj.k : type(expr)
-         obj.k = expr               -> obj.k : type(expr)
-         obj["k"] = expr           -> obj.k : type(expr)
-         class C { let k = expr }   -> C instances' k : type(expr)
-       The use sites (obj.k, obj["k"]) look these up through
-       obj_prop_type() so the statically typed backends can read the
-       tagged slot as the right type. */
-    if (node->type == AST_VAR_DECL && node->right &&
-        node->right->type == AST_OBJECT_LITERAL && node->value) {
-        for (int i = 0; i < node->right->child_count; i++) {
-            ASTNode *pair = node->right->children[i];
-            if (pair && pair->type == AST_VAR_DECL && pair->value && pair->right)
-                prop_record(node->value, pair->value, infer_expr_type(pair->right));
-        }
-    }
-    if (node->type == AST_CLASS_DECL && node->value) {
-        ASTNode *b = node->body;
-        if (b && b->child_count == 0) b = NULL; /* not the pair-array form */
-        ASTNode *first = node->body ? node->body->body : NULL;
-        if (!first && node->body && node->body->child_count > 0 &&
-            node->body->children[0] &&
-            (node->body->children[0]->type == AST_VAR_DECL ||
-             node->body->children[0]->type == AST_CONST_DECL))
-            first = node->body->children[0];
-        for (ASTNode *f = first; f; f = f->next) {
-            if ((f->type == AST_VAR_DECL || f->type == AST_CONST_DECL) &&
-                f->value && f->right)
-                prop_record(node->value, f->value, infer_expr_type(f->right));
-        }
-    }
-    if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
-        node->value && node->right) {
-        record_instance_props(node->value, node->right);
-    }
-    if (node->type == AST_ASSIGN_STMT && node->left && node->right) {
-        if (node->left->type == AST_MEMBER_ACCESS &&
-            node->left->left && node->left->left->type == AST_IDENTIFIER &&
-            node->left->left->value && node->left->value)
-            prop_record(node->left->left->value, node->left->value,
-                        infer_expr_type(node->right));
-        if (node->left->type == AST_ARRAY_ACCESS &&
-            node->left->left && node->left->left->type == AST_IDENTIFIER &&
-            node->left->left->value &&
-            node->left->right && node->left->right->type == AST_LITERAL &&
-            node->left->right->data_type == TYPE_STRING && node->left->right->value)
-            prop_record(node->left->left->value, node->left->right->value,
-                        infer_expr_type(node->right));
-    }
+    /* Record object property types via the shared helper. */
+    record_props_at(node);
 
     ASTNode *saved = g_current_fn;
     if (node->type == AST_FUNCTION_DECL) g_current_fn = node;
@@ -1355,8 +1637,8 @@ static void propagate_var_types_to_identifiers(ASTNode *node, AstSet *seen) {
    ---------------------------------------------------------------- */
 
 static struct {
-    const char *names[MAX_TRACKED_FUNCTIONS];
-    int count;
+    const char **names;
+    int count, cap;
 } g_nullable;
 
 DataType infer_elem_type_of_var(const char *name) {
@@ -1364,8 +1646,8 @@ DataType infer_elem_type_of_var(const char *name) {
     return t == TYPE_GENERIC ? TYPE_UNKNOWN : t;
 }
 
-DataType infer_elem_type(ASTNode *expr) {
-    if (!expr) return TYPE_INT;
+static DataType infer_elem_type_impl(ASTNode *expr, int strict) {
+    if (!expr) return strict ? TYPE_UNKNOWN : TYPE_INT;
 
     if (expr->type == AST_ARRAY_LITERAL) {
         /* `let out = []` says nothing about its elements; what the pushes
@@ -1379,7 +1661,7 @@ DataType infer_elem_type(ASTNode *expr) {
             if (e == TYPE_UNKNOWN || e == TYPE_NULL) continue;
             t = type_merge(t, e);
         }
-        return type_is_unresolved(t) ? TYPE_INT : t;
+        return type_is_unresolved(t) ? (strict ? TYPE_UNKNOWN : TYPE_INT) : t;
     }
 
     if (expr->type == AST_IDENTIFIER) {
@@ -1391,19 +1673,34 @@ DataType infer_elem_type(ASTNode *expr) {
         if (!type_is_unresolved(p)) return p;
         DataType t = elem_lookup(expr->value);
         if (!type_is_unresolved(t)) return t;
-        return TYPE_INT;
+        return strict ? TYPE_UNKNOWN : TYPE_INT;
     }
 
-    /* split() is the one builtin that builds an array of something other
-       than numbers. Without this a `let parts = split(s, ",")` was an array
-       of int as far as every typed backend was concerned, and parts[0] came
-       back as an integer that was really a char* -- which compiled, and
-       segfaulted at the first comparison. */
+    if (expr->type == AST_MEMBER_ACCESS && expr->value) {
+        const char *vn = obj_target_name(expr->left);
+        DataType et = obj_prop_elem_type(vn, expr->value);
+        if (!type_is_unresolved(et)) return et;
+    }
+
+    if (expr->type == AST_ARRAY_ACCESS && expr->left &&
+        infer_expr_type(expr->left) == TYPE_OBJECT) {
+        const char *vn = obj_target_name(expr->left);
+        const char *kn = (expr->right && expr->right->type == AST_LITERAL &&
+                          expr->right->data_type == TYPE_STRING)
+                             ? expr->right->value : "*";
+        DataType et = obj_prop_elem_type(vn, kn);
+        if (!type_is_unresolved(et)) return et;
+    }
+
     if (expr->type == AST_CALL_EXPR) {
         const char *fn = expr->value;
         if (!fn && expr->left && expr->left->type == AST_MEMBER_ACCESS)
             fn = expr->left->value;
-        if (fn && strcmp(fn, "split") == 0) return TYPE_STRING;
+        if (fn && (strcmp(fn, "split") == 0 || strcmp(fn, "keys") == 0 ||
+                   strcmp(fn, "object_keys") == 0 || strcmp(fn, "args") == 0 ||
+                   strcmp(fn, "list_dir") == 0)) return TYPE_STRING;
+        if (fn && (strcmp(fn, "read_bytes") == 0 || strcmp(fn, "range") == 0))
+            return TYPE_INT;
         if (fn) {
             ASTNode *decl = fn_lookup(fn);
             if (decl && !type_is_unresolved(decl->elem_type))
@@ -1413,7 +1710,11 @@ DataType infer_elem_type(ASTNode *expr) {
 
     /* pop(a) yields an element, so its element type is one level further in;
        nothing needs that yet, and int is the safe answer. */
-    return TYPE_INT;
+    return strict ? TYPE_UNKNOWN : TYPE_INT;
+}
+
+DataType infer_elem_type(ASTNode *expr) {
+    return infer_elem_type_impl(expr, g_strict_elem_infer);
 }
 
 int exponent_is_negative(ASTNode *expr) {
@@ -1478,8 +1779,14 @@ static void mark_nullable_functions(void) {
         ASTNode *fn = g_fns.items[i].decl;
         if (!body_returns_null(fn->body) || !body_returns_value(fn->body))
             continue;
-        if (g_nullable.count < MAX_TRACKED_FUNCTIONS)
-            g_nullable.names[g_nullable.count++] = g_fns.items[i].name;
+        if (g_nullable.count == g_nullable.cap) {
+            int ncap = g_nullable.cap ? g_nullable.cap * 2 : 64;
+            const char **nn = realloc(g_nullable.names, (size_t)ncap * sizeof(const char *));
+            if (!nn) abort();
+            g_nullable.names = nn;
+            g_nullable.cap = ncap;
+        }
+        g_nullable.names[g_nullable.count++] = g_fns.items[i].name;
         /* Widen so the NaN sentinel has somewhere to live. */
         if (fn->data_type == TYPE_INT) fn->data_type = TYPE_FLOAT;
     }
@@ -1545,6 +1852,14 @@ void infer_function_signatures(ASTNode *program) {
        round - identical merges in identical order to the old whole-program
        walks, but O(sites) per round instead of O(program). */
     collect_call_sites(program);
+    /* Seed top-level/literal variables and object property schemas before
+       inferring signatures so functions accessing known fields/arrays (like
+       `st.toks[st.pos]`) resolve accurately instead of hitting defaults. */
+    g_strict_elem_infer = 1;
+    for (int p = 0; p < 2; p++) {
+        WALK_RESET(seen);
+        infer_var_decls_pass(program, &seen, 0);
+    }
     for (int round = 0; round < 3; round++) {
         WALK_RESET(seen);
         propagate_call_sites_round();
@@ -1560,7 +1875,17 @@ void infer_function_signatures(ASTNode *program) {
                    once callee return types are known. */
                 if (!type_is_unresolved(rt) && rt != TYPE_GENERIC) fn->data_type = rt;
             }
+            if (fn->data_type == TYPE_ARRAY && type_is_unresolved(fn->elem_type)) {
+                g_current_fn = fn;
+                DataType et = TYPE_UNKNOWN;
+                WALK_RESET(seen);
+                collect_return_elem(fn->body, &et, &seen);
+                g_current_fn = NULL;
+                if (!type_is_unresolved(et) && et != TYPE_GENERIC) fn->elem_type = et;
+            }
         }
+        WALK_RESET(seen);
+        infer_var_decls_pass(program, &seen, 0);
     }
 
     /* Fill any parameter still unresolved from how the body uses it. */
@@ -1631,6 +1956,7 @@ void infer_function_signatures(ASTNode *program) {
 
     /* Anything still unknown is genuinely unconstrained - a numeric default
        matches SUB's most common use and what the C backend always assumed. */
+    g_strict_elem_infer = 0;
     for (int i = 0; i < g_fns.count; i++) {
         ASTNode *fn = g_fns.items[i].decl;
         for (int p = 0; p < fn->child_count; p++) {
@@ -1652,8 +1978,10 @@ void infer_function_signatures(ASTNode *program) {
         WALK_RESET(seen);
         propagate_param_types_to_identifiers(fn, fn->body, &seen);
     }
-    WALK_RESET(seen);
-    infer_var_decls(program, &seen);
+    for (int p = 0; p < 2; p++) {
+        WALK_RESET(seen);
+        infer_var_decls_pass(program, &seen, p == 1);
+    }
     WALK_RESET(seen);
     stamp_empty_array_elems(program, &seen);
     WALK_RESET(seen);

@@ -179,6 +179,9 @@ static DataType data_type_from_string(const char *name) {
     if (strcmp(name, "float") == 0) return TYPE_FLOAT;
     if (strcmp(name, "string") == 0) return TYPE_STRING;
     if (strcmp(name, "bool") == 0) return TYPE_BOOL;
+    if (strcmp(name, "array") == 0) return TYPE_ARRAY;
+    if (strcmp(name, "object") == 0) return TYPE_OBJECT;
+    if (strcmp(name, "null") == 0) return TYPE_NULL;
     if (strcmp(name, "void") == 0) return TYPE_VOID;
     if (strcmp(name, "auto") == 0) return TYPE_AUTO;
     return TYPE_UNKNOWN;
@@ -229,28 +232,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 return TYPE_NULL;
             }
             
-            // Check if numeric
-            bool has_dot = false;
-            bool is_number = true;
-            const char *p = node->value;
-            
-            if (*p == '-' || *p == '+') p++;
-            
-            if (!*p) is_number = false;
-            while (*p) {
-                if (isdigit((unsigned char)*p)) {
-                    // OK
-                } else if (*p == '.' && !has_dot) {
-                    has_dot = true;
-                } else {
-                    is_number = false;
-                    break;
-                }
-                p++;
-            }
-            
-            if (is_number && strlen(node->value) > 0) {
-                node->data_type = has_dot ? TYPE_FLOAT : TYPE_INT;
+            // Check if numeric (decimal int/float, 0x hex, 0b bin, 0o oct)
+            bool is_float = false;
+            if (sub_classify_number_literal(node->value, &is_float, NULL)) {
+                node->data_type = is_float ? TYPE_FLOAT : TYPE_INT;
                 return node->data_type;
             }
             
@@ -302,7 +287,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 // String concatenation
                 if (strcmp(op, "+") == 0) {
                     if (left_type == TYPE_STRING || right_type == TYPE_STRING) {
-                        if (left_type != TYPE_STRING && left_type != TYPE_INT && left_type != TYPE_FLOAT && left_type != TYPE_BOOL) {
+                        if (left_type != TYPE_STRING && left_type != TYPE_INT &&
+                            left_type != TYPE_FLOAT && left_type != TYPE_BOOL &&
+                            left_type != TYPE_AUTO && left_type != TYPE_UNKNOWN &&
+                            left_type != TYPE_NULL) {
                             char error_msg[512];
                             snprintf(error_msg, sizeof(error_msg),
                                      "Type error: Cannot convert %s to string for concatenation",
@@ -325,9 +313,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 // If either type is unknown/auto, allow the operation (dynamic typing)
                 if (left_type == TYPE_UNKNOWN || left_type == TYPE_AUTO ||
                     right_type == TYPE_UNKNOWN || right_type == TYPE_AUTO) {
-                    /* Cannot determine types at compile time, allow at runtime */
-                    node->data_type = TYPE_INT;
-                    return TYPE_INT;
+                    /* Cannot determine types at compile time; keep unresolved until inference */
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
                 }
                 
                 // Type mismatch for arithmetic
@@ -421,8 +409,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 if (left_type == TYPE_UNKNOWN || left_type == TYPE_AUTO ||
                     right_type == TYPE_UNKNOWN || right_type == TYPE_AUTO) {
-                    node->data_type = TYPE_INT;
-                    return TYPE_INT;
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
                 }
                 char error_msg[512];
                 snprintf(error_msg, sizeof(error_msg),
@@ -436,7 +424,11 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
             // Compound assignment operators (binary expression context)
             if (strcmp(op, "+=") == 0 || strcmp(op, "-=") == 0 ||
                 strcmp(op, "*=") == 0 || strcmp(op, "/=") == 0 ||
-                strcmp(op, "%=") == 0) {
+                strcmp(op, "%=") == 0 || strcmp(op, "**=") == 0) {
+                if (strcmp(op, "+=") == 0 && left_type == TYPE_STRING) {
+                    node->data_type = TYPE_STRING;
+                    return TYPE_STRING;
+                }
                 if (left_type == TYPE_INT || left_type == TYPE_FLOAT) {
                     if (right_type == TYPE_INT || right_type == TYPE_FLOAT) {
                         node->data_type = (left_type == TYPE_FLOAT || right_type == TYPE_FLOAT) ? TYPE_FLOAT : TYPE_INT;
@@ -445,12 +437,28 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 if (left_type == TYPE_UNKNOWN || left_type == TYPE_AUTO ||
                     right_type == TYPE_UNKNOWN || right_type == TYPE_AUTO) {
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
+                }
+                char error_msg[512];
+                snprintf(error_msg, sizeof(error_msg),
+                         "Type error: Cannot apply compound operator '%s' to %s and %s",
+                         op, data_type_to_string(left_type), data_type_to_string(right_type));
+                compile_error(error_msg, node->line);
+                node->data_type = TYPE_UNKNOWN;
+                return TYPE_UNKNOWN;
+            }
+            if (strcmp(op, "&=") == 0 || strcmp(op, "|=") == 0 ||
+                strcmp(op, "^=") == 0 || strcmp(op, "<<=") == 0 ||
+                strcmp(op, ">>=") == 0) {
+                if ((left_type == TYPE_INT || left_type == TYPE_UNKNOWN || left_type == TYPE_AUTO) &&
+                    (right_type == TYPE_INT || right_type == TYPE_UNKNOWN || right_type == TYPE_AUTO)) {
                     node->data_type = TYPE_INT;
                     return TYPE_INT;
                 }
                 char error_msg[512];
                 snprintf(error_msg, sizeof(error_msg),
-                         "Type error: Cannot apply compound operator '%s' to %s and %s",
+                         "Type error: Bitwise compound operator '%s' requires integer types, got %s and %s",
                          op, data_type_to_string(left_type), data_type_to_string(right_type));
                 compile_error(error_msg, node->line);
                 node->data_type = TYPE_UNKNOWN;
@@ -526,7 +534,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 
                 /* Handle builtin functions */
                 if (fn_name && (strcmp(fn_name, "print") == 0 || strcmp(fn_name, "println") == 0 ||
-                                 strcmp(fn_name, "show") == 0)) {
+                                 strcmp(fn_name, "show") == 0 || strcmp(fn_name, "eprint") == 0 ||
+                                 strcmp(fn_name, "eprintln") == 0)) {
                     /* print() is a builtin - type-check its arguments */
                     for (int i = 0; i < node->child_count; i++) {
                         check_expression_type(node->children[i], table);
@@ -534,15 +543,19 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     node->data_type = TYPE_VOID;
                     return TYPE_VOID;
                 }
-                if (fn_name && (strcmp(fn_name, "input") == 0)) {
+                if (fn_name && (strcmp(fn_name, "input") == 0 || strcmp(fn_name, "chr") == 0)) {
+                    for (int i = 0; i < node->child_count; i++)
+                        check_expression_type(node->children[i], table);
                     node->data_type = TYPE_STRING;
                     return TYPE_STRING;
                 }
                 if (fn_name && (strcmp(fn_name, "len") == 0 || strcmp(fn_name, "int") == 0 ||
                                 strcmp(fn_name, "sizeof") == 0 ||
+                                strcmp(fn_name, "ord") == 0 ||
                                 strcmp(fn_name, "net_download") == 0 ||
                                 strcmp(fn_name, "write_file") == 0 ||
-                                strcmp(fn_name, "append_file") == 0)) {
+                                strcmp(fn_name, "append_file") == 0 ||
+                                strcmp(fn_name, "write_bytes") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_INT;
@@ -570,13 +583,16 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "is_dir") == 0 ||
                                 strcmp(fn_name, "mkdir") == 0 ||
                                 strcmp(fn_name, "remove") == 0 ||
-                                strcmp(fn_name, "rename") == 0)) {
+                                strcmp(fn_name, "rename") == 0 ||
+                                strcmp(fn_name, "chmod") == 0 ||
+                                strcmp(fn_name, "has_key") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_BOOL;
                     return TYPE_BOOL;
                 }
-                if (fn_name && strcmp(fn_name, "list_dir") == 0) {
+                if (fn_name && (strcmp(fn_name, "list_dir") == 0 ||
+                                strcmp(fn_name, "read_bytes") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_ARRAY;
@@ -592,7 +608,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     node->data_type = TYPE_ARRAY;
                     return TYPE_ARRAY;
                 }
-                if (fn_name && strcmp(fn_name, "object_keys") == 0) {
+                if (fn_name && (strcmp(fn_name, "object_keys") == 0 ||
+                                strcmp(fn_name, "keys") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_ARRAY;
@@ -686,12 +703,17 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_ARRAY;
                 }
                 /* Array mutation built-ins */
-                if (fn_name && (strcmp(fn_name, "push") == 0 || strcmp(fn_name, "append") == 0 ||
-                                strcmp(fn_name, "pop") == 0)) {
+                if (fn_name && (strcmp(fn_name, "push") == 0 || strcmp(fn_name, "append") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_VOID;
                     return TYPE_VOID;
+                }
+                if (fn_name && strcmp(fn_name, "pop") == 0) {
+                    for (int i = 0; i < node->child_count; i++)
+                        check_expression_type(node->children[i], table);
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
                 }
                 
                 LocalSymbolEntry *entry = lookup_symbol(table, fn_name);
@@ -734,24 +756,15 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     }
                 }
 
-                node->data_type = entry->return_type != TYPE_UNKNOWN ? entry->return_type : TYPE_UNKNOWN;
+                node->data_type = entry->return_type != TYPE_UNKNOWN ? entry->return_type : TYPE_AUTO;
                 return node->data_type;
             }
             
         case AST_ARRAY_LITERAL:
             node->data_type = TYPE_ARRAY;
             if (node->child_count > 0 && node->children) {
-                DataType elem_type = check_expression_type(node->children[0], table);
-                for (int i = 1; i < node->child_count; i++) {
-                    DataType next_type = check_expression_type(node->children[i], table);
-                    if (!data_types_are_compatible(elem_type, next_type) &&
-                        elem_type != TYPE_UNKNOWN && next_type != TYPE_UNKNOWN) {
-                        char error_msg[512];
-                        snprintf(error_msg, sizeof(error_msg),
-                                 "Type error: Array literal contains incompatible types %s and %s",
-                                 data_type_to_string(elem_type), data_type_to_string(next_type));
-                        compile_error(error_msg, node->line);
-                    }
+                for (int i = 0; i < node->child_count; i++) {
+                    check_expression_type(node->children[i], table);
                 }
             }
             return TYPE_ARRAY;
@@ -803,9 +816,20 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
             return node->data_type;
             
         case AST_MEMBER_ACCESS:
+            if (node->left) {
+                check_expression_type(node->left, table);
+            }
+            if (node->value && strcmp(node->value, "length") == 0) {
+                node->data_type = TYPE_INT;
+                return TYPE_INT;
+            }
+            if (node->value && strcmp(node->value, "new") == 0) {
+                node->data_type = TYPE_OBJECT;
+                return TYPE_OBJECT;
+            }
             // Object property access
-            node->data_type = TYPE_UNKNOWN;
-            return TYPE_UNKNOWN;
+            node->data_type = TYPE_AUTO;
+            return TYPE_AUTO;
             
         case AST_TERNARY_EXPR:
             if (!node->condition) {
@@ -880,11 +904,66 @@ static DataType loop_element_type(ASTNode *collection) {
         const char *fn = collection->value;
         if (!fn && collection->left && collection->left->type == AST_MEMBER_ACCESS)
             fn = collection->left->value;
-        if (fn && strcmp(fn, "split") == 0) return TYPE_STRING;
-        if (fn && strcmp(fn, "range") == 0) return TYPE_INT;
+        if (fn && (strcmp(fn, "split") == 0 || strcmp(fn, "list_dir") == 0 ||
+                   strcmp(fn, "keys") == 0 || strcmp(fn, "object_keys") == 0 ||
+                   strcmp(fn, "args") == 0)) return TYPE_STRING;
+        if (fn && (strcmp(fn, "range") == 0 || strcmp(fn, "read_bytes") == 0)) return TYPE_INT;
     }
 
     return TYPE_AUTO;
+}
+
+/* Register top-level function/class signatures before bodies are checked so
+   mutually recursive functions and forward-referenced classes resolve. */
+static LocalSymbolEntry* register_function_symbol(LocalSymbolTable *table, ASTNode *node) {
+    if (!table || !node || !node->value) return NULL;
+    LocalSymbolEntry *func_entry = lookup_symbol_entry(table, node->value);
+    if (func_entry && func_entry->scope_level == table->current_scope && func_entry->is_function) {
+        return func_entry;
+    }
+    func_entry = add_symbol(table, node->value, "function", TYPE_FUNCTION);
+    if (!func_entry) return NULL;
+    func_entry->is_function = true;
+    DataType ret_t = node->data_type != TYPE_UNKNOWN ? node->data_type : TYPE_UNKNOWN;
+    if (ret_t == TYPE_UNKNOWN && node->metadata) {
+        ret_t = data_type_from_string(node->metadata);
+    }
+    func_entry->return_type = ret_t;
+    func_entry->param_count = node->child_count;
+    if (node->child_count > 0) {
+        func_entry->param_types = calloc(node->child_count, sizeof(DataType));
+        if (!func_entry->param_types) {
+            compile_error("Failed to allocate function parameter types", node->line);
+        }
+    }
+    for (int i = 0; i < node->child_count; i++) {
+        ASTNode *param = node->children[i];
+        DataType param_type = param ? param->data_type : TYPE_UNKNOWN;
+        if (param && param_type == TYPE_UNKNOWN && param->metadata) {
+            param_type = data_type_from_string(param->metadata);
+        }
+        if (func_entry->param_types) {
+            func_entry->param_types[i] = param_type;
+        }
+    }
+    return func_entry;
+}
+
+static void predeclare_program_symbols(ASTNode *program, LocalSymbolTable *table) {
+    if (!program || !table) return;
+    ASTNode *stmt = program->body ? program->body : (program->children ? program->children[0] : NULL);
+    while (stmt) {
+        if (stmt->type == AST_FUNCTION_DECL) {
+            register_function_symbol(table, stmt);
+        } else if (stmt->type == AST_CLASS_DECL && stmt->value) {
+            LocalSymbolEntry *cls = lookup_symbol_entry(table, stmt->value);
+            if (!cls || cls->scope_level != table->current_scope) {
+                cls = add_symbol(table, stmt->value, "class", TYPE_OBJECT);
+                if (cls) cls->is_initialized = true;
+            }
+        }
+        stmt = stmt->next;
+    }
 }
 
 static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSymbolEntry *current_function) {
@@ -912,22 +991,40 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
             }
             
             // Add symbol to table
-            {
-                DataType declared = node->data_type != TYPE_UNKNOWN ? node->data_type : TYPE_AUTO;
-                add_symbol(table, node->value, NULL, declared);
+            bool has_explicit = (node->metadata != NULL || node->explicit_type);
+            DataType declared = node->data_type != TYPE_UNKNOWN ? node->data_type : TYPE_AUTO;
+            if (declared == TYPE_AUTO && node->metadata) {
+                DataType meta_dt = data_type_from_string(node->metadata);
+                if (meta_dt != TYPE_UNKNOWN) declared = meta_dt;
             }
+            add_symbol(table, node->value, NULL, declared);
             
             // Check initializer if present
             if (node->right) {
                 expr_type = check_expression_type(node->right, table);
                 
-                // Update the symbol's type
+                // Update the symbol's type (unless explicitly annotated)
                 entry = lookup_symbol_entry(table, node->value);
                 if (entry) {
-                    entry->data_type = expr_type;
+                    if (has_explicit && declared != TYPE_AUTO) {
+                        if (!data_types_are_compatible(declared, expr_type) &&
+                            expr_type != TYPE_UNKNOWN) {
+                            char error_msg[512];
+                            snprintf(error_msg, sizeof(error_msg),
+                                     "Type error: Cannot initialize %s variable '%s' with %s",
+                                     data_type_to_string(declared), node->value,
+                                     data_type_to_string(expr_type));
+                            compile_error(error_msg, node->line);
+                        }
+                        entry->data_type = declared;
+                        node->data_type = declared;
+                    } else {
+                        DataType init_type = (expr_type == TYPE_UNKNOWN) ? TYPE_AUTO : expr_type;
+                        entry->data_type = init_type;
+                        node->data_type = init_type;
+                    }
                     entry->is_initialized = true;
                     entry->is_constant = (node->type == AST_CONST_DECL);
-                    node->data_type = expr_type;
                 }
             } else if (node->type == AST_CONST_DECL) {
                 compile_error("Const declaration requires initializer", node->line);
@@ -960,6 +1057,7 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
                     break;
                 }
             } else if (node->left->type == AST_MEMBER_ACCESS || node->left->type == AST_ARRAY_ACCESS) {
+                check_expression_type(node->left, table);
                 entry = NULL;
             } else {
                 compile_error("Assignment target must be identifier or member access", node->line);
@@ -979,8 +1077,12 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
             
             // Check type compatibility
             if (entry) {
-                if (!data_types_are_compatible(entry->data_type, expr_type) &&
-                    entry->data_type != TYPE_AUTO && expr_type != TYPE_UNKNOWN) {
+                bool is_str_concat_assign = (node->value && strcmp(node->value, "+=") == 0 &&
+                                             entry->data_type == TYPE_STRING);
+                if (!is_str_concat_assign &&
+                    !data_types_are_compatible(entry->data_type, expr_type) &&
+                    entry->data_type != TYPE_AUTO && entry->data_type != TYPE_UNKNOWN &&
+                    expr_type != TYPE_UNKNOWN) {
                     char error_msg[512];
                     snprintf(error_msg, sizeof(error_msg),
                              "Type error: Cannot assign %s to variable of type %s",
@@ -990,9 +1092,11 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
                 }
             }
             
-            // Update variable type if it was auto
+            // Update variable type if it was auto or null
             if (entry) {
-                if (entry->data_type == TYPE_AUTO) {
+                if ((entry->data_type == TYPE_AUTO || entry->data_type == TYPE_NULL ||
+                     entry->data_type == TYPE_UNKNOWN) &&
+                    expr_type != TYPE_NULL && expr_type != TYPE_UNKNOWN) {
                     entry->data_type = expr_type;
                 }
                 entry->is_initialized = true;
@@ -1084,37 +1188,19 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
             
         case AST_FUNCTION_DECL:
             if (node->value) {
-                LocalSymbolEntry *func_entry = add_symbol(table, node->value, "function", TYPE_FUNCTION);
-                if (func_entry) {
-                    func_entry->is_function = true;
-                    func_entry->return_type = node->data_type != TYPE_UNKNOWN ? node->data_type : TYPE_UNKNOWN;
-                    func_entry->param_count = node->child_count;
-                    if (node->child_count > 0) {
-                        func_entry->param_types = calloc(node->child_count, sizeof(DataType));
-                        if (!func_entry->param_types) {
-                            compile_error("Failed to allocate function parameter types", node->line);
-                        }
-                    }
-
-                    for (int i = 0; i < node->child_count; i++) {
-                        ASTNode *param = node->children[i];
-                        DataType param_type = param ? param->data_type : TYPE_UNKNOWN;
-                        if (param && param_type == TYPE_UNKNOWN && param->metadata) {
-                            param_type = data_type_from_string(param->metadata);
-                        }
-                        if (func_entry->param_types) {
-                            func_entry->param_types[i] = param_type;
-                        }
-                    }
-                }
+                LocalSymbolEntry *func_entry = register_function_symbol(table, node);
 
                 enter_scope(table);
                 if (node->children) {
                     for (int i = 0; i < node->child_count; i++) {
                         ASTNode *param = node->children[i];
                         if (param && param->value) {
-                            LocalSymbolEntry *param_entry = add_symbol(table, param->value, NULL,
-                                                                       param->data_type != TYPE_UNKNOWN ? param->data_type : TYPE_AUTO);
+                            DataType pt = param->data_type != TYPE_UNKNOWN ? param->data_type : TYPE_AUTO;
+                            if (pt == TYPE_AUTO && param->metadata) {
+                                DataType mdt = data_type_from_string(param->metadata);
+                                if (mdt != TYPE_UNKNOWN) pt = mdt;
+                            }
+                            LocalSymbolEntry *param_entry = add_symbol(table, param->value, NULL, pt);
                             if (param_entry) {
                                 param_entry->is_initialized = true;
                             }
@@ -1143,6 +1229,7 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
             
         case AST_PROGRAM:
             {
+                predeclare_program_symbols(node, table);
                 ASTNode *stmt = node->body ? node->body : (node->children ? node->children[0] : NULL);
                 while (stmt) {
                     check_statement_type(stmt, table, current_function);
@@ -1214,7 +1301,10 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
 
         case AST_CLASS_DECL:
             if (node->value) {
-                LocalSymbolEntry *cls_entry = add_symbol(table, node->value, "class", TYPE_OBJECT);
+                LocalSymbolEntry *cls_entry = lookup_symbol_entry(table, node->value);
+                if (!cls_entry || cls_entry->scope_level != table->current_scope) {
+                    cls_entry = add_symbol(table, node->value, "class", TYPE_OBJECT);
+                }
                 if (cls_entry) {
                     cls_entry->is_initialized = true;
                 }
@@ -1354,25 +1444,10 @@ DataType semantic_infer_type(ASTNode *node) {
             if (strcmp(node->value, "null") == 0 || strcmp(node->value, "nil") == 0) return TYPE_NULL;
             
             // Check if numeric
-            bool has_dot = false;
-            bool is_number = true;
-            const char *p = node->value;
-            
-            if (*p == '-' || *p == '+') p++;
-            
-            while (*p) {
-                if (isdigit(*p)) {
-                    // OK
-                } else if (*p == '.' && !has_dot) {
-                    has_dot = true;
-                } else {
-                    is_number = false;
-                    break;
-                }
-                p++;
+            bool is_float = false;
+            if (sub_classify_number_literal(node->value, &is_float, NULL)) {
+                return is_float ? TYPE_FLOAT : TYPE_INT;
             }
-            
-            if (is_number) return has_dot ? TYPE_FLOAT : TYPE_INT;
             return TYPE_UNKNOWN;
             
         case AST_ARRAY_LITERAL:

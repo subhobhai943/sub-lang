@@ -39,23 +39,26 @@
 #define X64_TEXT_BASE   0x400000UL
 #define X64_BSS_BASE    0x500000UL
 
-/* Fixed BSS slots. The heap pointer is the only mutable global the runtime
-   needs; the scratch buffer is where number formatting builds its digits. */
+/* Fixed BSS slots. The heap pointer, CLI argv/envp metadata, and scratch
+   formatting buffer all sit ahead of the top-level SUB globals and the heap. */
 #define X64_G_HEAPPTR   (X64_BSS_BASE + 0)
+#define X64_G_ARGC      (X64_BSS_BASE + 8)
+#define X64_G_ARGV      (X64_BSS_BASE + 16)
+#define X64_G_ENVP      (X64_BSS_BASE + 24)
 #define X64_G_SCRATCH   (X64_BSS_BASE + 64)      /* 256 bytes */
 /* One 8-byte cell per top-level SUB variable. A frame slot is gone when its
    function returns, so a variable a function both reads and outlives has to
    live somewhere fixed and writable; this is the room between the scratch
    buffer and the start of the heap. */
 #define X64_G_GLOBALS   (X64_BSS_BASE + 0x400)
-#define X64_G_GLOBAL_N  256                      /* 2 KB, ends well below the heap */
-#define X64_HEAP_START  (X64_BSS_BASE + 0x1000)
+#define X64_G_GLOBAL_N  4096                     /* 32 KB, ends well below 0x10000 */
+#define X64_HEAP_START  (X64_BSS_BASE + 0x10000)
 /* The bump heap never reclaims dead strings, so a program that churns string
    concatenations can touch far more than 64 MB cumulatively even though its
    live set is tiny. The segment is demand-zeroed, so a large virtual size
    costs nothing until it is touched: 2 GB covers the benchmarks (string_ops
    touches about 1 GB cumulatively) with room to spare. */
-#define X64_BSS_SIZE    (0x1000 + (2UL << 30))   /* 2 GB of bump heap */
+#define X64_BSS_SIZE    (0x10000 + (2UL << 30))   /* 2 GB of bump heap */
 
 /* ---------------- Byte buffer ---------------- */
 
@@ -100,6 +103,8 @@ void e_mov_r_r(Buf *b, int dst, int src);
 void e_mov_r_mem(Buf *b, int dst, int base, int32_t disp);
 void e_mov_mem_r(Buf *b, int base, int32_t disp, int src);
 void e_movzx_r_mem8(Buf *b, int dst, int base, int32_t disp);
+void e_movzx_r_mem16(Buf *b, int dst, int base, int32_t disp);
+void e_mov_r32_mem(Buf *b, int dst, int base, int32_t disp);
 void e_mov_mem8_r(Buf *b, int base, int32_t disp, int src);
 void e_movzx_r_r8(Buf *b, int dst, int src);
 
@@ -117,12 +122,16 @@ void e_imul_r_r(Buf *b, int dst, int src);
 
 void e_add_r_imm(Buf *b, int dst, int32_t imm);
 void e_sub_r_imm(Buf *b, int dst, int32_t imm);
+size_t e_sub_r_imm32_patch(Buf *b, int dst);
 void e_cmp_r_imm(Buf *b, int dst, int32_t imm);
 void e_and_r_imm(Buf *b, int dst, int32_t imm);
 
 void e_shl_r_imm8(Buf *b, int dst, uint8_t n);
 void e_sar_r_imm8(Buf *b, int dst, uint8_t n);
 void e_shr_r_imm8(Buf *b, int dst, uint8_t n);
+void e_shl_r_cl(Buf *b, int dst);
+void e_sar_r_cl(Buf *b, int dst);
+void e_shr_r_cl(Buf *b, int dst);
 
 void e_neg_r(Buf *b, int r);
 void e_not_r(Buf *b, int r);

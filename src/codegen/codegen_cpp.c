@@ -474,6 +474,43 @@ static void generate_expr_cpp(StringBuilder *sb, ASTNode *node) {
 
 static void generate_node_cpp(StringBuilder *sb, ASTNode *node, int indent);
 
+/* Shared helper for emitting a function prototype or definition header. */
+static int emit_cpp_fn_header(StringBuilder *sb, ASTNode *node, int decl_only) {
+    int ntemplate = 0;
+    if (node->children && node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++)
+            if (!cpp_known_type(node->children[i])) ntemplate++;
+    }
+    const char *ret = cpp_known_type(node);
+    if (decl_only && !ret) return 0; /* C++ forbids forward-declaring deduced `auto` */
+    if (ntemplate > 0) {
+        sb_append(sb, "\ntemplate<");
+        int emitted = 0;
+        for (int i = 0; i < node->child_count; i++) {
+            if (cpp_known_type(node->children[i])) continue;
+            if (emitted++) sb_append(sb, ", ");
+            sb_append(sb, "typename T%d", i);
+        }
+        sb_append(sb, ">\n");
+    } else {
+        sb_append(sb, "\n");
+    }
+    sb_append(sb, "%s %s(", ret ? ret : "auto",
+              node->value ? node->value : "func");
+    if (node->children && node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++) {
+            if (i > 0) sb_append(sb, ", ");
+            const char *pt = cpp_known_type(node->children[i]);
+            if (pt) sb_append(sb, "%s %s", pt,
+                              node->children[i]->value ? node->children[i]->value : "arg");
+            else sb_append(sb, "T%d %s", i,
+                           node->children[i]->value ? node->children[i]->value : "arg");
+        }
+    }
+    sb_append(sb, ")");
+    return 1;
+}
+
 /* See gen_clause_python. */
 static void gen_clause_cpp(StringBuilder *sb, ASTNode *clause, int indent) {
     int loop = switch_clause_breaks(clause);
@@ -521,48 +558,8 @@ static void generate_node_cpp(StringBuilder *sb, ASTNode *node, int indent) {
         }
 
         case AST_FUNCTION_DECL: {
-            /* `auto` parameter types require C++20 abbreviated function
-               templates, which callers don't reliably compile with
-               (no -std=c++20 in the documented/CI build commands). A
-               parameter whose type is known gets that type; only the ones
-               still unknown fall back to a template parameter, which works
-               under any C++11+ default.
-
-               The return type is named too when it is known. Deduced `auto`
-               needs every `return` in the body to agree exactly, and
-               `return 0` beside `return 0 - m` deduces int and then long long
-               -- which is an error, not a widening. */
-            int ntemplate = 0;
-            if (node->children && node->child_count > 0) {
-                for (int i = 0; i < node->child_count; i++)
-                    if (!cpp_known_type(node->children[i])) ntemplate++;
-            }
-            if (ntemplate > 0) {
-                sb_append(sb, "\ntemplate<");
-                int emitted = 0;
-                for (int i = 0; i < node->child_count; i++) {
-                    if (cpp_known_type(node->children[i])) continue;
-                    if (emitted++) sb_append(sb, ", ");
-                    sb_append(sb, "typename T%d", i);
-                }
-                sb_append(sb, ">\n");
-            } else {
-                sb_append(sb, "\n");
-            }
-            const char *ret = cpp_known_type(node);
-            sb_append(sb, "%s %s(", ret ? ret : "auto",
-                      node->value ? node->value : "func");
-            if (node->children && node->child_count > 0) {
-                for (int i = 0; i < node->child_count; i++) {
-                    if (i > 0) sb_append(sb, ", ");
-                    const char *pt = cpp_known_type(node->children[i]);
-                    if (pt) sb_append(sb, "%s %s", pt,
-                                      node->children[i]->value ? node->children[i]->value : "arg");
-                    else sb_append(sb, "T%d %s", i,
-                                   node->children[i]->value ? node->children[i]->value : "arg");
-                }
-            }
-            sb_append(sb, ") {\n");
+            if (!emit_cpp_fn_header(sb, node, 0)) break;
+            sb_append(sb, " {\n");
             if (node->body) {
                 generate_node_cpp(sb, node->body, indent + 1);
             }
@@ -1065,6 +1062,16 @@ char* codegen_cpp(ASTNode *ast, const char *source, CPPCodegenOptions *options) 
             sb_append(sb, "static %s %s;\n", cpp_decl_type(d), d->value);
         }
         if (g_globals.count > 0) sb_append(sb, "\n");
+
+        /* Pass 0.5: forward declarations so mutually recursive functions compile */
+        for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
+            if (stmt->type == AST_FUNCTION_DECL) {
+                ASTNode *prev_fn = infer_enter_function(stmt);
+                if (emit_cpp_fn_header(sb, stmt, 1))
+                    sb_append(sb, ";\n");
+                infer_enter_function(prev_fn);
+            }
+        }
 
         /* Pass 1: emit function declarations at file scope */
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {

@@ -1,0 +1,119 @@
+# Probe 01: compiler-style lexer exercising string indexing, ord/chr,
+# dynamic objects, hex/bin/oct literals, bitwise & compound assignments.
+
+fn is_alpha(ch) {
+    let c = ord(ch)
+    if c >= 65 && c <= 90 { return true }
+    if c >= 97 && c <= 122 { return true }
+    return ch == "_"
+}
+
+fn is_digit(ch) {
+    let c = ord(ch)
+    return c >= 48 && c <= 57
+}
+
+fn is_hex(ch) {
+    if is_digit(ch) { return true }
+    let c = ord(ch)
+    return (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn is_kw(word) {
+    switch word {
+        case "let", "const", "fn", "return", "if", "else", "while", "true", "false", "null":
+            return true
+    }
+    return false
+}
+
+fn lex_source(src) {
+    let tokens = []
+    let n = len(src)
+    let i = 0
+    let line = 1
+
+    while i < n {
+        let ch = src[i]
+        if ch == "\n" {
+            line++
+            i++
+            continue
+        }
+        if ch == " " || ch == "\t" || ch == "\r" {
+            i++
+            continue
+        }
+        if ch == "#" {
+            while i < n && src[i] != "\n" { i++ }
+            continue
+        }
+        if ch == "\"" {
+            i++
+            let buf = ""
+            while i < n && src[i] != "\"" {
+                if src[i] == "\\" && i + 1 < n {
+                    let nx = src[i + 1]
+                    if nx == "n" { buf += "\n" }
+                    elif nx == "t" { buf += "\t" }
+                    else { buf += nx }
+                    i += 2
+                } else {
+                    buf += src[i]
+                    i++
+                }
+            }
+            if i < n { i++ }
+            push(tokens, {kind: "STR", text: buf, line: line})
+            continue
+        }
+        if is_alpha(ch) {
+            let start = i
+            let w = ""
+            while i < n && (is_alpha(src[i]) || is_digit(src[i])) {
+                w += src[i]
+                i++
+            }
+            let kind = is_kw(w) ? "KW" : "IDENT"
+            push(tokens, {kind: kind, text: w, line: line, col: start})
+            continue
+        }
+        if is_digit(ch) {
+            let num = ""
+            if ch == "0" && i + 1 < n && (src[i + 1] == "x" || src[i + 1] == "X") {
+                num = "0x"
+                i += 2
+                while i < n && is_hex(src[i]) {
+                    num += src[i]
+                    i++
+                }
+            } else {
+                while i < n && is_digit(src[i]) {
+                    num += src[i]
+                    i++
+                }
+            }
+            push(tokens, {kind: "NUM", text: num, line: line})
+            continue
+        }
+        if i + 1 < n {
+            let two = ch + src[i + 1]
+            if two == "==" || two == "!=" || two == "<=" || two == ">=" ||
+               two == "+=" || two == "<<" || two == ">>" || two == "++" {
+                push(tokens, {kind: "OP", text: two, line: line})
+                i += 2
+                continue
+            }
+        }
+        push(tokens, {kind: "SYM", text: ch, line: line})
+        i++
+    }
+    return tokens
+}
+
+let sample = "# probe\nfn main(x) {\n  let mask = 0xFF\n  x += (mask << 2)\n  if x == 0 {\n    return \"zero\\n\"\n  }\n  return x\n}\n"
+let toks = lex_source(sample)
+println("count=" + len(toks))
+for t in toks {
+    println(t.line + ":" + t.kind + ":" + t.text)
+}

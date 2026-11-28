@@ -130,6 +130,50 @@ static void optimize_remove_dead_code(ASTNode *node);
 static bool is_node_pure(ASTNode *node);
 static void optimize_constant_folding(ASTNode *node);
 
+static ASTNode *g_program_ast = NULL;
+static int g_loop_seq = 0;
+
+static ASTNode *find_fn_decl(const char *name) {
+    if (!g_program_ast || !name) return NULL;
+    for (ASTNode *s = g_program_ast->body ? g_program_ast->body
+                      : (g_program_ast->children && g_program_ast->child_count > 0
+                         ? g_program_ast->children[0] : g_program_ast->left);
+         s; s = s->next) {
+        if (s->type == AST_FUNCTION_DECL && s->value && strcmp(s->value, name) == 0)
+            return s;
+    }
+    return NULL;
+}
+
+static int is_obj_slot_expr(ASTNode *e) {
+    if (!e) return 0;
+    if (e->type != AST_MEMBER_ACCESS && e->type != AST_ARRAY_ACCESS) return 0;
+    return infer_expr_type(e) == TYPE_GENERIC;
+}
+
+static int is_any_obj_slot_expr(ASTNode *e) {
+    if (!e || !e->left) return 0;
+    if (infer_expr_type(e->left) != TYPE_OBJECT) return 0;
+    if (e->type == AST_ARRAY_ACCESS) return 1;
+    if (e->type == AST_MEMBER_ACCESS && e->value &&
+        strcmp(e->value, "length") != 0 && strcmp(e->value, "new") != 0)
+        return 1;
+    return 0;
+}
+
+static DataType infer_var_type_by_name(const char *name, DataType fallback) {
+    if (!name) return fallback;
+    ASTNode probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.type = AST_IDENTIFIER;
+    probe.value = (char *)name;
+    probe.data_type = fallback;
+    DataType it = infer_expr_type(&probe);
+    if (it != TYPE_UNKNOWN && it != TYPE_AUTO && it != TYPE_GENERIC)
+        return it;
+    return fallback;
+}
+
 static int contains_why(ASTNode *node) {
     if (!node) return 0;
     if (node->type == AST_WHY_EXPR) return 1;
@@ -314,20 +358,75 @@ static const char* sanitize_c_identifier(const char *name, char *buf, size_t buf
     return name;
 }
 
-/* An array slot is 64 bits whatever it holds, so a value going in has to be
-   spelled as one: a double by its bit pattern, a string by its pointer. */
+/* Value kind tags shared across SubObject slots and SubArray elements. */
+enum {
+    GEN_VK_INT = 0,
+    GEN_VK_FLOAT = 1,
+    GEN_VK_STRING = 2,
+    GEN_VK_BOOL = 3,
+    GEN_VK_NULL = 4,
+    GEN_VK_ARRAY = 5,
+    GEN_VK_OBJECT = 6,
+    GEN_VK_DYNAMIC = 7
+};
+
+static int elem_kind_code(DataType elem) {
+    switch (elem) {
+    case TYPE_FLOAT:   return GEN_VK_FLOAT;
+    case TYPE_STRING:  return GEN_VK_STRING;
+    case TYPE_BOOL:    return GEN_VK_BOOL;
+    case TYPE_NULL:    return GEN_VK_NULL;
+    case TYPE_ARRAY:   return GEN_VK_ARRAY;
+    case TYPE_OBJECT:  return GEN_VK_OBJECT;
+    case TYPE_GENERIC:
+    case TYPE_UNKNOWN:
+    case TYPE_AUTO:    return GEN_VK_DYNAMIC;
+    default:           return GEN_VK_INT;
+    }
+}
+
+static int val_kind_code(ASTNode *expr, DataType fallback) {
+    if (expr_is_null_literal(expr)) return GEN_VK_NULL;
+    DataType t = expr ? infer_expr_type(expr) : fallback;
+    if (t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_GENERIC)
+        t = fallback;
+    int k = elem_kind_code(t);
+    return k == GEN_VK_DYNAMIC ? GEN_VK_INT : k;
+}
+
+/* An array/object slot is 64 bits whatever it holds, so a value going in has
+   to be spelled as one: a double by its bit pattern, a pointer by intptr_t. */
 static void gen_elem_in(StringBuilder *sb, ASTNode *value, DataType elem) {
-    if (elem == TYPE_FLOAT)       sb_append(sb, "sub_bits((double)(");
-    else if (elem == TYPE_STRING) sb_append(sb, "(long long)(intptr_t)(");
-    else                          sb_append(sb, "(long long)(");
-    generate_expression(sb, value);
-    sb_append(sb, elem == TYPE_FLOAT ? "))" : ")");
+    if (expr_is_null_literal(value)) {
+        sb_append(sb, "0LL");
+        return;
+    }
+    if (elem == TYPE_GENERIC || elem == TYPE_UNKNOWN || elem == TYPE_AUTO) {
+        DataType vt = value ? infer_expr_type(value) : TYPE_INT;
+        if (vt != TYPE_GENERIC && vt != TYPE_UNKNOWN && vt != TYPE_AUTO)
+            elem = vt;
+    }
+    if (elem == TYPE_FLOAT) {
+        sb_append(sb, "sub_bits((double)(");
+        generate_expression(sb, value);
+        sb_append(sb, "))");
+    } else if (elem == TYPE_STRING || elem == TYPE_ARRAY || elem == TYPE_OBJECT) {
+        sb_append(sb, "(long long)(intptr_t)(");
+        generate_expression(sb, value);
+        sb_append(sb, ")");
+    } else {
+        sb_append(sb, "(long long)(");
+        generate_expression(sb, value);
+        sb_append(sb, ")");
+    }
 }
 
 /* ... and coming back out, spelled as whatever it actually is. */
 static void gen_elem_out_open(StringBuilder *sb, DataType elem) {
     if (elem == TYPE_FLOAT)       sb_append(sb, "sub_dbl(");
     else if (elem == TYPE_STRING) sb_append(sb, "(char*)(intptr_t)(");
+    else if (elem == TYPE_ARRAY)  sb_append(sb, "(SubArray*)(intptr_t)(");
+    else if (elem == TYPE_OBJECT) sb_append(sb, "(SubObject*)(intptr_t)(");
     else                          sb_append(sb, "(");
 }
 
@@ -337,17 +436,225 @@ static const char *elem_c_type(DataType elem) {
     case TYPE_FLOAT:  return "double";
     case TYPE_STRING: return "char *";
     case TYPE_BOOL:   return "bool";
+    case TYPE_ARRAY:  return "SubArray *";
+    case TYPE_OBJECT: return "SubObject *";
     default:          return "long long";
     }
 }
 
-static int elem_kind_code(DataType elem) {
-    switch (elem) {
-    case TYPE_FLOAT:  return 1;
-    case TYPE_STRING: return 2;
-    case TYPE_BOOL:   return 3;
-    default:          return 0;
+static DataType find_return_type_recursive(ASTNode *node);
+
+static const char *c_type_from_dt(DataType t, int for_param, int for_ret) {
+    switch (t) {
+    case TYPE_FLOAT:  return "double";
+    case TYPE_STRING: return for_param ? "const char*" : "char*";
+    case TYPE_BOOL:   return for_param ? "int" : "bool";
+    case TYPE_ARRAY:  return "SubArray*";
+    case TYPE_OBJECT: return "SubObject*";
+    case TYPE_VOID:   return for_ret ? "void" : "long long";
+    default:          return "long long";
     }
+}
+
+static const char *c_param_type(ASTNode *param) {
+    if (!param) return "long long";
+    DataType pt = param->data_type;
+    if (pt == TYPE_UNKNOWN || pt == TYPE_AUTO || pt == TYPE_NULL)
+        pt = infer_var_type_by_name(param->value, pt);
+    return c_type_from_dt(pt, 1, 0);
+}
+
+static const char *c_fn_ret_type(ASTNode *fn) {
+    if (!fn) return "void";
+    DataType ft = fn->data_type;
+    if (ft == TYPE_UNKNOWN || ft == TYPE_AUTO || ft == TYPE_NULL) {
+        ASTNode *prev_fn = infer_enter_function(fn);
+        DataType found = find_return_type_recursive(fn->body);
+        infer_enter_function(prev_fn);
+        if (found != TYPE_UNKNOWN && found != TYPE_AUTO)
+            ft = found;
+        else if (ft == TYPE_UNKNOWN)
+            ft = TYPE_VOID;
+        else
+            ft = TYPE_INT;
+    }
+    return c_type_from_dt(ft, 0, 1);
+}
+
+static void emit_c_fn_signature(StringBuilder *sb, ASTNode *node) {
+    char fn_buf[128];
+    const char *fn_name = sanitize_c_identifier(node->value, fn_buf, sizeof(fn_buf));
+    sb_append(sb, "%s %s(", c_fn_ret_type(node), fn_name);
+    if (node->child_count == 0) {
+        sb_append(sb, "void");
+    } else {
+        for (int i = 0; i < node->child_count; i++) {
+            if (i > 0) sb_append(sb, ", ");
+            char pbuf[128];
+            const char *pname = node->children[i]->value
+                ? sanitize_c_identifier(node->children[i]->value, pbuf, sizeof(pbuf))
+                : "arg";
+            sb_append(sb, "%s %s", c_param_type(node->children[i]), pname);
+        }
+    }
+    sb_append(sb, ")");
+}
+
+static void emit_obj_base_and_key(StringBuilder *sb, ASTNode *slot) {
+    sb_append(sb, "(SubObject*)(");
+    generate_expression(sb, slot->left);
+    sb_append(sb, "), ");
+    if (slot->type == AST_MEMBER_ACCESS) {
+        char *esc = escape_c_string_literal(slot->value ? slot->value : "");
+        sb_append(sb, "\"%s\"", esc);
+        free(esc);
+    } else if (slot->right && slot->right->type == AST_LITERAL &&
+               slot->right->data_type == TYPE_STRING && slot->right->value) {
+        char *esc = escape_c_string_literal(slot->right->value);
+        sb_append(sb, "\"%s\"", esc);
+        free(esc);
+    } else {
+        sb_append(sb, "(const char*)(");
+        generate_expression(sb, slot->right);
+        sb_append(sb, ")");
+    }
+}
+
+static void gen_truth(StringBuilder *sb, ASTNode *expr) {
+    if (!expr) { sb_append(sb, "0"); return; }
+    if (is_obj_slot_expr(expr)) {
+        sb_append(sb, "sub_obj_truth(");
+        emit_obj_base_and_key(sb, expr);
+        sb_append(sb, ")");
+        return;
+    }
+    DataType t = infer_expr_type(expr);
+    if (t == TYPE_STRING) {
+        sb_append(sb, "sub_str_truth((const char*)(");
+        generate_expression(sb, expr);
+        sb_append(sb, "))");
+    } else {
+        sb_append(sb, "(");
+        generate_expression(sb, expr);
+        sb_append(sb, ")");
+    }
+}
+
+static void gen_as_cstr(StringBuilder *sb, ASTNode *expr) {
+    if (!expr || expr_is_null_literal(expr)) {
+        sb_append(sb, "sub_strdup(\"null\")");
+        return;
+    }
+    if (is_obj_slot_expr(expr)) {
+        sb_append(sb, "sub_obj_gets(");
+        emit_obj_base_and_key(sb, expr);
+        sb_append(sb, ")");
+        return;
+    }
+    DataType t = infer_expr_type(expr);
+    if (t == TYPE_UNKNOWN || t == TYPE_AUTO) t = expr->data_type;
+    if (t == TYPE_STRING) {
+        sb_append(sb, "sub_strdup(sub_cstr((const char*)(");
+        generate_expression(sb, expr);
+        sb_append(sb, ")))");
+    } else if (t == TYPE_FLOAT) {
+        sb_append(sb, "sub_str_from_double((double)(");
+        generate_expression(sb, expr);
+        sb_append(sb, "))");
+    } else if (t == TYPE_BOOL) {
+        sb_append(sb, "sub_strdup((");
+        generate_expression(sb, expr);
+        sb_append(sb, ") ? \"true\" : \"false\")");
+    } else if (t == TYPE_ARRAY) {
+        sb_append(sb, "sub_array_str((SubArray*)(");
+        generate_expression(sb, expr);
+        sb_append(sb, "))");
+    } else if (t == TYPE_OBJECT) {
+        sb_append(sb, "sub_obj_str((SubObject*)(");
+        generate_expression(sb, expr);
+        sb_append(sb, "))");
+    } else if (t == TYPE_NULL) {
+        sb_append(sb, "sub_strdup(\"null\")");
+    } else {
+        sb_append(sb, "sub_str_from_long((long long)(");
+        generate_expression(sb, expr);
+        sb_append(sb, "))");
+    }
+}
+
+static void emit_c_converted_expr(StringBuilder *sb, ASTNode *expr, const char *want_ctype) {
+    if (!expr) { sb_append(sb, "0"); return; }
+    if (expr_is_null_literal(expr)) {
+        sb_append(sb, "(%s)0", want_ctype);
+        return;
+    }
+    if (strcmp(want_ctype, "SubObject*") == 0 || strcmp(want_ctype, "SubObject *") == 0) {
+        if (is_obj_slot_expr(expr) || infer_expr_type(expr) == TYPE_GENERIC ||
+            infer_expr_type(expr) == TYPE_UNKNOWN || infer_expr_type(expr) == TYPE_INT) {
+            sb_append(sb, "(SubObject*)(intptr_t)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        } else {
+            sb_append(sb, "(SubObject*)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        }
+        return;
+    }
+    if (strcmp(want_ctype, "SubArray*") == 0 || strcmp(want_ctype, "SubArray *") == 0) {
+        if (is_obj_slot_expr(expr) || infer_expr_type(expr) == TYPE_GENERIC ||
+            infer_expr_type(expr) == TYPE_UNKNOWN || infer_expr_type(expr) == TYPE_INT) {
+            sb_append(sb, "(SubArray*)(intptr_t)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        } else {
+            sb_append(sb, "(SubArray*)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        }
+        return;
+    }
+    if (strcmp(want_ctype, "const char*") == 0 || strcmp(want_ctype, "char*") == 0 ||
+        strcmp(want_ctype, "char *") == 0) {
+        if (is_obj_slot_expr(expr)) {
+            sb_append(sb, "sub_obj_gets(");
+            emit_obj_base_and_key(sb, expr);
+            sb_append(sb, ")");
+        } else if (infer_expr_type(expr) == TYPE_STRING) {
+            generate_expression(sb, expr);
+        } else {
+            sb_append(sb, "(char*)(intptr_t)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        }
+        return;
+    }
+    if (strcmp(want_ctype, "double") == 0 || strcmp(want_ctype, "double ") == 0) {
+        if (is_obj_slot_expr(expr)) {
+            sb_append(sb, "sub_dbl(sub_obj_get(");
+            emit_obj_base_and_key(sb, expr);
+            sb_append(sb, "))");
+        } else {
+            sb_append(sb, "(double)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        }
+        return;
+    }
+    if (strcmp(want_ctype, "long long") == 0 || strcmp(want_ctype, "long long ") == 0) {
+        DataType et = infer_expr_type(expr);
+        if (et == TYPE_STRING || et == TYPE_ARRAY || et == TYPE_OBJECT) {
+            sb_append(sb, "(long long)(intptr_t)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        } else {
+            sb_append(sb, "(long long)(");
+            generate_expression(sb, expr);
+            sb_append(sb, ")");
+        }
+        return;
+    }
+    generate_expression(sb, expr);
 }
 
 static ASTNode* class_lookup(const char *name);
@@ -373,6 +680,17 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                            strcmp(node->value, "null") == 0 ||
                            strcmp(node->value, "nil") == 0) {
                     sb_append(sb, "NULL");
+                } else if (node->value[0] == '0' &&
+                           (node->value[1] == 'b' || node->value[1] == 'B' ||
+                            node->value[1] == 'o' || node->value[1] == 'O' ||
+                            node->value[1] == 'x' || node->value[1] == 'X')) {
+                    bool is_f = false;
+                    long long iv = 0;
+                    if (sub_classify_number_literal(node->value, &is_f, &iv) && !is_f) {
+                        sb_append(sb, "((long long)0x%llxULL)", (unsigned long long)iv);
+                    } else {
+                        sb_append(sb, "%s", node->value);
+                    }
                 } else {
                     sb_append(sb, "%s", node->value);
                 }
@@ -388,78 +706,100 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
             
         case AST_BINARY_EXPR:
             if (node->left) {
-                /* String concatenation: "str" + expr or expr + "str" */
+                DataType lt = infer_expr_type(node->left);
+                DataType rt = node->right ? infer_expr_type(node->right) : TYPE_UNKNOWN;
+                int l_str = (node->left->data_type == TYPE_STRING || lt == TYPE_STRING);
+                int r_str = (node->right && (node->right->data_type == TYPE_STRING || rt == TYPE_STRING));
+                int l_slot = is_obj_slot_expr(node->left);
+                int r_slot = node->right ? is_obj_slot_expr(node->right) : 0;
+
                 if (node->value && strcmp(node->value, "+") == 0 &&
-                    (node->data_type == TYPE_STRING ||
-                     (node->left && node->left->data_type == TYPE_STRING) ||
-                     (node->right && node->right->data_type == TYPE_STRING))) {
-                    /* Generate runtime string concat via snprintf with larger buffer */
-                    sb_append(sb, "({char _buf[4096]; snprintf(_buf, sizeof(_buf), \"");
-                    /* Build format string */
-                    if (node->left->data_type == TYPE_STRING) sb_append(sb, "%%s");
-                    else if (node->left->data_type == TYPE_INT) sb_append(sb, "%%lld");
-                    else if (node->left->data_type == TYPE_FLOAT) sb_append(sb, "%%g");
-                    else sb_append(sb, "%%s");
-                    if (node->right->data_type == TYPE_STRING) sb_append(sb, "%%s");
-                    else if (node->right->data_type == TYPE_INT) sb_append(sb, "%%lld");
-                    else if (node->right->data_type == TYPE_FLOAT) sb_append(sb, "%%g");
-                    else sb_append(sb, "%%s");
-                    sb_append(sb, "\", ");
-                    generate_expression(sb, node->left);
+                    (node->data_type == TYPE_STRING || l_str || r_str)) {
+                    sb_append(sb, "sub_str_concat(");
+                    gen_as_cstr(sb, node->left);
                     sb_append(sb, ", ");
-                    generate_expression(sb, node->right);
-                    sb_append(sb, "); sub_strdup(_buf);})");
-                } else if (node->value &&
-                           ((node->left && node->left->data_type == TYPE_STRING) ||
-                            (node->right && node->right->data_type == TYPE_STRING)) &&
+                    gen_as_cstr(sb, node->right);
+                    sb_append(sb, ")");
+                } else if (node->value && (strcmp(node->value, "==") == 0 || strcmp(node->value, "!=") == 0) &&
+                           (expr_is_null_literal(node->right) || expr_is_null_literal(node->left))) {
+                    ASTNode *val_node = expr_is_null_literal(node->right) ? node->left : node->right;
+                    int is_eq = (strcmp(node->value, "==") == 0);
+                    if (is_any_obj_slot_expr(val_node)) {
+                        sb_append(sb, "(sub_obj_is_null(");
+                        emit_obj_base_and_key(sb, val_node);
+                        sb_append(sb, ") %s 1)", is_eq ? "==" : "!=");
+                    } else {
+                        sb_append(sb, "((");
+                        generate_expression(sb, val_node);
+                        sb_append(sb, ") %s 0)", node->value);
+                    }
+                } else if (node->value && (strcmp(node->value, "==") == 0 || strcmp(node->value, "!=") == 0) &&
+                           ((l_slot && r_str) || (r_slot && l_str))) {
+                    ASTNode *slot_node = l_slot ? node->left : node->right;
+                    ASTNode *str_node  = l_slot ? node->right : node->left;
+                    int is_eq = (strcmp(node->value, "==") == 0);
+                    sb_append(sb, "(sub_obj_eq_str(");
+                    emit_obj_base_and_key(sb, slot_node);
+                    sb_append(sb, ", (const char*)(");
+                    generate_expression(sb, str_node);
+                    sb_append(sb, ")) %s 1)", is_eq ? "==" : "!=");
+                } else if (node->value && (l_str || r_str) &&
                            (strcmp(node->value, "==") == 0 || strcmp(node->value, "!=") == 0 ||
                             strcmp(node->value, "<") == 0  || strcmp(node->value, ">") == 0 ||
                             strcmp(node->value, "<=") == 0 || strcmp(node->value, ">=") == 0)) {
-                    /* String comparison: compare contents via strcmp, not pointers */
                     const char *cop = strcmp(node->value, "==") == 0 ? "== 0" :
                                        strcmp(node->value, "!=") == 0 ? "!= 0" :
                                        strcmp(node->value, "<")  == 0 ? "< 0"  :
                                        strcmp(node->value, ">")  == 0 ? "> 0"  :
                                        strcmp(node->value, "<=") == 0 ? "<= 0" : ">= 0";
-                    sb_append(sb, "(strcmp(");
-                    generate_expression(sb, node->left);
-                    sb_append(sb, ", ");
-                    generate_expression(sb, node->right);
-                    sb_append(sb, ") %s)", cop);
+                    sb_append(sb, "(sub_strcmp((const char*)(");
+                    if (l_slot) gen_as_cstr(sb, node->left);
+                    else generate_expression(sb, node->left);
+                    sb_append(sb, "), (const char*)(");
+                    if (r_slot) gen_as_cstr(sb, node->right);
+                    else generate_expression(sb, node->right);
+                    sb_append(sb, ")) %s)", cop);
                 } else if (node->value && strcmp(node->value, "**") == 0) {
-                    /* Power operator: a ** b -> pow(a, b). pow() returns a
-                       double, so an integer power has to be cast back or the
-                       %ld used to print it reads the double's bit pattern. */
-                    int as_int = (infer_expr_type(node->left)  == TYPE_INT &&
-                                  infer_expr_type(node->right) == TYPE_INT &&
+                    int as_int = (lt == TYPE_INT && rt == TYPE_INT &&
                                   !exponent_is_negative(node->right));
-                    sb_append(sb, as_int ? "(long long)pow(" : "pow(");
+                    sb_append(sb, as_int ? "sub_ipow((long long)(" : "pow((double)(");
                     generate_expression(sb, node->left);
-                    sb_append(sb, ", ");
+                    sb_append(sb, "), ");
+                    sb_append(sb, as_int ? "(long long)(" : "(double)(");
                     generate_expression(sb, node->right);
-                    sb_append(sb, ")");
+                    sb_append(sb, "))");
                 } else if (node->value &&
                            (strcmp(node->value, "/") == 0 || strcmp(node->value, "%") == 0)) {
-                    /* Division and remainder go through helpers so that
-                       integer division truncates, float remainder follows
-                       fmod, and dividing by zero reports the interpreter's
-                       runtime error instead of raising SIGFPE. */
                     int is_div = (strcmp(node->value, "/") == 0);
-                    int is_flt = (infer_expr_type(node->left)  == TYPE_FLOAT ||
-                                  infer_expr_type(node->right) == TYPE_FLOAT);
+                    int is_flt = (lt == TYPE_FLOAT || rt == TYPE_FLOAT);
                     sb_append(sb, "%s(", is_flt ? (is_div ? "sub_fdiv" : "sub_fmod")
                                                 : (is_div ? "sub_idiv" : "sub_mod"));
                     generate_expression(sb, node->left);
                     sb_append(sb, ", ");
                     generate_expression(sb, node->right);
                     sb_append(sb, ")");
-                } else if (node->value && (strcmp(node->value, "==") == 0 || strcmp(node->value, "!=") == 0) &&
-                           ((node->right && (node->right->data_type == TYPE_NULL || (node->right->value && (strcmp(node->right->value, "null") == 0 || strcmp(node->right->value, "nil") == 0)))) ||
-                            (node->left && (node->left->data_type == TYPE_NULL || (node->left->value && (strcmp(node->left->value, "null") == 0 || strcmp(node->left->value, "nil") == 0)))))) {
-                    ASTNode *val_node = (node->right && (node->right->data_type == TYPE_NULL || (node->right->value && (strcmp(node->right->value, "null") == 0 || strcmp(node->right->value, "nil") == 0)))) ? node->left : node->right;
-                    sb_append(sb, "((");
-                    generate_expression(sb, val_node);
-                    sb_append(sb, ") %s 0)", node->value);
+                } else if (node->value && (strcmp(node->value, "<<") == 0 || strcmp(node->value, ">>") == 0)) {
+                    sb_append(sb, "%s((long long)(",
+                              strcmp(node->value, "<<") == 0 ? "sub_shl" : "sub_shr");
+                    generate_expression(sb, node->left);
+                    sb_append(sb, "), (long long)(");
+                    generate_expression(sb, node->right);
+                    sb_append(sb, "))");
+                } else if (node->value &&
+                           (strcmp(node->value, "&") == 0 || strcmp(node->value, "|") == 0 ||
+                            strcmp(node->value, "^") == 0)) {
+                    sb_append(sb, "((long long)(");
+                    generate_expression(sb, node->left);
+                    sb_append(sb, ") %s (long long)(", node->value);
+                    generate_expression(sb, node->right);
+                    sb_append(sb, "))");
+                } else if (node->value &&
+                           (strcmp(node->value, "&&") == 0 || strcmp(node->value, "||") == 0)) {
+                    sb_append(sb, "(");
+                    gen_truth(sb, node->left);
+                    sb_append(sb, " %s ", node->value);
+                    gen_truth(sb, node->right);
+                    sb_append(sb, ")");
                 } else {
                     sb_append(sb, "(");
                     generate_expression(sb, node->left);
@@ -472,22 +812,64 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
             
         case AST_UNARY_EXPR:
             if (node->value) {
-                if (strcmp(node->value, "++") == 0) {
-                    sb_append(sb, "(++(");
+                if (strcmp(node->value, "++") == 0 || strcmp(node->value, "--") == 0) {
+                    int is_post = (node->left != NULL && node->right == NULL);
+                    int delta = (node->value[0] == '+') ? 1 : -1;
+                    ASTNode *target = is_post ? node->left : node->right;
+                    if (target && target->type == AST_ARRAY_ACCESS) {
+                        if (infer_expr_type(target->left) == TYPE_OBJECT) {
+                            sb_append(sb, "({ SubObject *_o = (SubObject*)(");
+                            generate_expression(sb, target->left);
+                            sb_append(sb, "); const char *_k = (const char*)(");
+                            if (target->right && target->right->type == AST_LITERAL &&
+                                target->right->data_type == TYPE_STRING && target->right->value) {
+                                char *esc = escape_c_string_literal(target->right->value);
+                                sb_append(sb, "\"%s\"", esc);
+                                free(esc);
+                            } else {
+                                generate_expression(sb, target->right);
+                            }
+                            sb_append(sb, "); long long _old = sub_obj_get(_o, _k); "
+                                      "long long _nv = _old + (%d); "
+                                      "sub_obj_set(_o, _k, GEN_VK_INT, _nv); %s; })",
+                                      delta, is_post ? "_old" : "_nv");
+                        } else {
+                            sb_append(sb, "({ SubArray *_a = (SubArray*)(");
+                            generate_expression(sb, target->left);
+                            sb_append(sb, "); long long _i = (long long)(");
+                            generate_expression(sb, target->right);
+                            sb_append(sb, "); long long _old = sub_array_get(_a, _i); "
+                                      "long long _nv = _old + (%d); "
+                                      "sub_array_set_k(_a, _i, GEN_VK_INT, _nv); %s; })",
+                                      delta, is_post ? "_old" : "_nv");
+                        }
+                    } else if (target && target->type == AST_MEMBER_ACCESS && target->value) {
+                        char *esc = escape_c_string_literal(target->value);
+                        sb_append(sb, "({ SubObject *_o = (SubObject*)(");
+                        generate_expression(sb, target->left);
+                        sb_append(sb, "); long long _old = sub_obj_get(_o, \"%s\"); "
+                                  "long long _nv = _old + (%d); "
+                                  "sub_obj_set(_o, \"%s\", GEN_VK_INT, _nv); %s; })",
+                                  esc, delta, esc, is_post ? "_old" : "_nv");
+                        free(esc);
+                    } else if (is_post) {
+                        sb_append(sb, "((");
+                        generate_expression(sb, target);
+                        sb_append(sb, ")%s)", node->value);
+                    } else {
+                        sb_append(sb, "(%s(", node->value);
+                        generate_expression(sb, target);
+                        sb_append(sb, "))");
+                    }
+                } else if (strcmp(node->value, "!") == 0) {
+                    ASTNode *op = node->right ? node->right : node->left;
+                    sb_append(sb, "(!");
+                    gen_truth(sb, op);
+                    sb_append(sb, ")");
+                } else if (strcmp(node->value, "~") == 0) {
+                    sb_append(sb, "(~(long long)(");
                     generate_expression(sb, node->right ? node->right : node->left);
                     sb_append(sb, "))");
-                } else if (strcmp(node->value, "--") == 0) {
-                    sb_append(sb, "(--(");
-                    generate_expression(sb, node->right ? node->right : node->left);
-                    sb_append(sb, "))");
-                } else if (strcmp(node->value, "post++") == 0) {
-                    sb_append(sb, "(((");
-                    generate_expression(sb, node->right ? node->right : node->left);
-                    sb_append(sb, ")++)");
-                } else if (strcmp(node->value, "post--") == 0) {
-                    sb_append(sb, "(((");
-                    generate_expression(sb, node->right ? node->right : node->left);
-                    sb_append(sb, ")--)");
                 } else {
                     sb_append(sb, "(%s(", node->value);
                     generate_expression(sb, node->right ? node->right : node->left);
@@ -499,69 +881,91 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
         case AST_ARRAY_LITERAL:
             {
                 DataType elem = infer_elem_type(node);
-                sb_append(sb, "sub_array_of(%d, %lld", elem_kind_code(elem),
-                          (long long)node->child_count);
-                for (int i = 0; i < node->child_count; i++) {
-                    sb_append(sb, ", ");
-                    gen_elem_in(sb, node->children[i], elem);
+                int k = elem_kind_code(elem);
+                if (k == GEN_VK_DYNAMIC) {
+                    sb_append(sb, "sub_array_of_mixed(%lld", (long long)node->child_count);
+                    for (int i = 0; i < node->child_count; i++) {
+                        ASTNode *el = node->children[i];
+                        if (is_obj_slot_expr(el)) {
+                            sb_append(sb, ", (int)sub_obj_get_kind(");
+                            emit_obj_base_and_key(sb, el);
+                            sb_append(sb, "), sub_obj_get(");
+                            emit_obj_base_and_key(sb, el);
+                            sb_append(sb, ")");
+                        } else {
+                            DataType vt = el ? infer_expr_type(el) : TYPE_INT;
+                            sb_append(sb, ", %d, ", val_kind_code(el, TYPE_INT));
+                            gen_elem_in(sb, el, vt);
+                        }
+                    }
+                    sb_append(sb, ")");
+                } else {
+                    sb_append(sb, "sub_array_of(%d, %lld", k,
+                              (long long)node->child_count);
+                    for (int i = 0; i < node->child_count; i++) {
+                        sb_append(sb, ", ");
+                        gen_elem_in(sb, node->children[i], elem);
+                    }
+                    sb_append(sb, ")");
                 }
-                sb_append(sb, ")");
             }
             break;
 
         case AST_OBJECT_LITERAL:
-            /* Build the object at runtime, one set per pair, so the C
-               program means what the interpreter means: the old emission
-               was literally (void*)0, and obj["k"] then went through
-               sub_array_get on NULL and segfaulted. Pairs arrive from the
-               parser as AST_VAR_DECL (value=key, right=expr). */
             sb_append(sb, "({ SubObject *_o = sub_object_new(); ");
             for (int i = 0; i < node->child_count; i++) {
                 ASTNode *pair = node->children[i];
                 if (!pair || !pair->value) continue;
-                DataType vt = pair->right ? infer_expr_type(pair->right) : TYPE_INT;
-                sb_append(sb, "sub_obj_set(_o, \"%s\", %d, ",
-                          pair->value,
-                          vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : 0);
-                if (pair->right) gen_elem_in(sb, pair->right, vt);
-                else sb_append(sb, "0");
-                sb_append(sb, "); ");
+                char *esc = escape_c_string_literal(pair->value);
+                if (pair->right && is_obj_slot_expr(pair->right)) {
+                    sb_append(sb, "sub_obj_copy_slot(_o, \"%s\", ", esc);
+                    emit_obj_base_and_key(sb, pair->right);
+                    sb_append(sb, "); ");
+                } else {
+                    int vk = pair->right ? val_kind_code(pair->right, TYPE_INT) : GEN_VK_INT;
+                    DataType vt = pair->right ? infer_expr_type(pair->right) : TYPE_INT;
+                    sb_append(sb, "sub_obj_set(_o, \"%s\", %d, ", esc, vk);
+                    if (pair->right) gen_elem_in(sb, pair->right, vt);
+                    else sb_append(sb, "0LL");
+                    sb_append(sb, "); ");
+                }
+                free(esc);
             }
             sb_append(sb, "_o; })");
             break;
 
-        case AST_ARRAY_ACCESS:
-            if (infer_expr_type(node->left) == TYPE_OBJECT) {
-                /* obj["key"] reads an object slot. A property with a
-                   recorded type is read as that type; anything else goes
-                   through sub_obj_gets, which renders whatever the slot
-                   actually holds - the static type of a chained read like
-                   deep["a"]["b"] is unknowable, and guessing made the C
-                   backend print a pointer or dereference an int. */
+        case AST_ARRAY_ACCESS: {
+            DataType lt = infer_expr_type(node->left);
+            if (lt == TYPE_OBJECT) {
                 DataType vt = infer_expr_type(node);
-                if (vt == TYPE_UNKNOWN || vt == TYPE_STRING)
-                    sb_append(sb, "sub_obj_gets((SubObject*)(");
-                else if (vt == TYPE_FLOAT)
-                    sb_append(sb, "sub_dbl(sub_obj_get((SubObject*)(");
-                else
-                    sb_append(sb, "(sub_obj_get((SubObject*)(");
-                generate_expression(sb, node->left);
-                sb_append(sb, "), (const char*)(");
-                if (node->right && node->right->type == AST_LITERAL &&
-                    node->right->data_type == TYPE_STRING && node->right->value) {
-                    char *esc = escape_c_string_literal(node->right->value);
-                    sb_append(sb, "\"%s\"", esc);
-                    free(esc);
+                if (vt == TYPE_STRING) {
+                    sb_append(sb, "sub_obj_gets(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                } else if (vt == TYPE_FLOAT) {
+                    sb_append(sb, "sub_dbl(sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, "))");
+                } else if (vt == TYPE_ARRAY) {
+                    sb_append(sb, "(SubArray*)(intptr_t)sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                } else if (vt == TYPE_OBJECT) {
+                    sb_append(sb, "(SubObject*)(intptr_t)sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
                 } else {
-                    generate_expression(sb, node->right);
+                    sb_append(sb, "sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
                 }
-                /* close: key arg, then the object cast, then the call.
-                   sub_obj_gets has no wrapping cast, so it needs one fewer
-                   than sub_obj_get's explicit paren. */
-                if (vt == TYPE_FLOAT) sb_append(sb, "))))");
-                else if (vt == TYPE_UNKNOWN || vt == TYPE_STRING) sb_append(sb, "))");
-                else sb_append(sb, ")))");
-            } else if (1) {
+            } else if (lt == TYPE_STRING) {
+                sb_append(sb, "sub_str_char_at((const char*)(");
+                generate_expression(sb, node->left);
+                sb_append(sb, "), (long long)(");
+                generate_expression(sb, node->right);
+                sb_append(sb, "))");
+            } else {
                 DataType elem = infer_elem_type(node->left);
                 gen_elem_out_open(sb, elem);
                 sb_append(sb, "sub_array_get((SubArray*)(");
@@ -569,25 +973,19 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                 sb_append(sb, "), (long long)(");
                 generate_expression(sb, node->right);
                 sb_append(sb, ")))");
-            } else {
-                sb_append(sb, "sub_array_get((SubArray*)(");
-                generate_expression(sb, node->left);
-                sb_append(sb, "), (long long)(");
-                generate_expression(sb, node->right);
-                sb_append(sb, "))");
             }
             break;
+        }
 
         case AST_MEMBER_ACCESS:
             if (node->value && strcmp(node->value, "length") == 0) {
-                if (node->left && infer_expr_type(node->left) == TYPE_OBJECT) {
-                    /* o.length is the property count */
+                DataType lt = node->left ? infer_expr_type(node->left) : TYPE_UNKNOWN;
+                if (lt == TYPE_OBJECT) {
                     sb_append(sb, "sub_obj_len((SubObject*)(");
                     generate_expression(sb, node->left);
                     sb_append(sb, "))");
-                } else if (node->left && (node->left->data_type == TYPE_STRING ||
-                                   (node->left->value && (strcmp(node->left->value, "s") == 0 || strcmp(node->left->value, "str") == 0 || strcmp(node->left->value, "chars") == 0 || strcmp(node->left->value, "greeting") == 0 || strcmp(node->left->value, "name") == 0)) ||
-                                   (node->left->type == AST_LITERAL && node->left->value && !isdigit((unsigned char)node->left->value[0])))) {
+                } else if (lt == TYPE_STRING ||
+                           (node->left && node->left->data_type == TYPE_STRING)) {
                     sb_append(sb, "sub_str_len((const char*)(");
                     generate_expression(sb, node->left);
                     sb_append(sb, "))");
@@ -597,48 +995,53 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                     sb_append(sb, "))");
                 }
             } else if (node->value && strcmp(node->value, "new") == 0) {
-                /* ClassName.new: a fresh object with the class's declared
-                   field defaults already set, matching the interpreter.
-                   The class table (below) was built from AST_CLASS_DECL. */
                 ASTNode *cls = class_lookup(node->left ? node->left->value : NULL);
                 sb_append(sb, "({ SubObject *_o = sub_object_new(); ");
-                /* cls->body is the class's BLOCK node; block_first on that
-                   yields the first field declaration. */
                 for (ASTNode *f = cls ? block_first(cls->body) : NULL; f; f = f->next) {
                     if (f->type != AST_VAR_DECL && f->type != AST_CONST_DECL) continue;
                     if (!f->value) continue;
+                    char *esc = escape_c_string_literal(f->value);
+                    int vk = f->right ? val_kind_code(f->right, TYPE_INT) : GEN_VK_INT;
                     DataType vt = f->right ? infer_expr_type(f->right) : TYPE_INT;
-                    sb_append(sb, "sub_obj_set(_o, \"%s\", %d, ",
-                              f->value, vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : 0);
+                    sb_append(sb, "sub_obj_set(_o, \"%s\", %d, ", esc, vk);
+                    free(esc);
                     if (f->right) gen_elem_in(sb, f->right, vt);
-                    else sb_append(sb, "0");
+                    else sb_append(sb, "0LL");
                     sb_append(sb, "); ");
                 }
                 sb_append(sb, "_o; })");
             } else if (node->left) {
-                /* obj.field: read the object slot. Unrecorded properties
-                   render by their runtime kind (see the index read above). */
                 DataType vt = infer_expr_type(node);
-                if (vt == TYPE_UNKNOWN || vt == TYPE_STRING)
-                    sb_append(sb, "sub_obj_gets((SubObject*)(");
-                else if (vt == TYPE_FLOAT)
-                    sb_append(sb, "sub_dbl(sub_obj_get((SubObject*)(");
-                else
-                    sb_append(sb, "(sub_obj_get((SubObject*)(");
-                generate_expression(sb, node->left);
-                sb_append(sb, "), \"%s\"", node->value ? node->value : "");
-                if (vt == TYPE_FLOAT) sb_append(sb, "))");
-                else if (vt == TYPE_UNKNOWN || vt == TYPE_STRING) sb_append(sb, ")");
-                else sb_append(sb, "))");
+                if (vt == TYPE_STRING) {
+                    sb_append(sb, "sub_obj_gets(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                } else if (vt == TYPE_FLOAT) {
+                    sb_append(sb, "sub_dbl(sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, "))");
+                } else if (vt == TYPE_ARRAY) {
+                    sb_append(sb, "(SubArray*)(intptr_t)sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                } else if (vt == TYPE_OBJECT) {
+                    sb_append(sb, "(SubObject*)(intptr_t)sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                } else {
+                    sb_append(sb, "sub_obj_get(");
+                    emit_obj_base_and_key(sb, node);
+                    sb_append(sb, ")");
+                }
             } else {
                 sb_append(sb, "%s", node->value ? node->value : "0");
             }
             break;
 
         case AST_TERNARY_EXPR:
-            sb_append(sb, "((");
-            generate_expression(sb, node->condition);
-            sb_append(sb, ") ? (");
+            sb_append(sb, "(");
+            gen_truth(sb, node->condition);
+            sb_append(sb, " ? (");
             generate_expression(sb, node->left);
             sb_append(sb, ") : (");
             generate_expression(sb, node->right);
@@ -654,18 +1057,31 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                 }
                 const char *method = node->left->value;
                 if (method && strcmp(method, "push") == 0) {
-                    sb_append(sb, "sub_array_push((SubArray*)(");
-                    generate_expression(sb, node->left->left);
-                    sb_append(sb, "), ");
-                    if (node->child_count > 0)
-                        gen_elem_in(sb, node->children[0],
-                                    infer_elem_type(node->left->left));
-                    else sb_append(sb, "0");
-                    sb_append(sb, ")");
+                    if (node->child_count > 0 && is_obj_slot_expr(node->children[0])) {
+                        sb_append(sb, "sub_array_push_from_obj((SubArray*)(");
+                        generate_expression(sb, node->left->left);
+                        sb_append(sb, "), ");
+                        emit_obj_base_and_key(sb, node->children[0]);
+                        sb_append(sb, ")");
+                    } else {
+                        DataType arr_el = infer_elem_type(node->left->left);
+                        int vk = (node->child_count > 0)
+                            ? val_kind_code(node->children[0], arr_el)
+                            : GEN_VK_INT;
+                        sb_append(sb, "sub_array_push_k((SubArray*)(");
+                        generate_expression(sb, node->left->left);
+                        sb_append(sb, "), %d, ", vk);
+                        if (node->child_count > 0)
+                            gen_elem_in(sb, node->children[0], arr_el);
+                        else sb_append(sb, "0LL");
+                        sb_append(sb, ")");
+                    }
                 } else if (method && strcmp(method, "pop") == 0) {
+                    DataType arr_el = infer_elem_type(node->left->left);
+                    gen_elem_out_open(sb, arr_el);
                     sb_append(sb, "sub_array_pop((SubArray*)(");
                     generate_expression(sb, node->left->left);
-                    sb_append(sb, "))");
+                    sb_append(sb, ")))");
                 } else if (method && strcmp(method, "join") == 0) {
                     sb_append(sb, "sub_array_join((SubArray*)(");
                     generate_expression(sb, node->left->left);
@@ -729,332 +1145,411 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                     sb_append(sb, ")");
                 }
             } else if (node->value) {
-                /* Map SUB print()/println()/show() to C printf() */
-                if (is_print_builtin(node->value)) {
-                    if (node->child_count > 0) {
-                        sb_append(sb, "printf(\"");
-                        for (int i = 0; i < node->child_count; i++) {
-                            ASTNode *arg = node->children[i];
-                            const char *fmt = "%lld";
-                            if (arg->data_type == TYPE_INT) fmt = "%lld";
-                            else if (arg->data_type == TYPE_FLOAT) fmt = "%g";
-                            else if (arg->data_type == TYPE_BOOL) fmt = "%d";
-                            else if (arg->data_type == TYPE_STRING) fmt = "%s";
-                            else if (arg->type == AST_CALL_EXPR) {
-                                if (arg->left && arg->left->type == AST_MEMBER_ACCESS) {
-                                    const char *m = arg->left->value;
-                                    if (m && (strcmp(m, "upper") == 0 || strcmp(m, "lower") == 0 ||
-                                              strcmp(m, "substring") == 0 || strcmp(m, "replace") == 0 ||
-                                              strcmp(m, "trim") == 0 || strcmp(m, "join") == 0 ||
-                                              strcmp(m, "char_at") == 0)) fmt = "%s";
-                                    else if (m && strcmp(m, "contains") == 0) fmt = "%lld";
-                                } else if (arg->value) {
-                                    const char *f = arg->value;
-                                    if (f && (strcmp(f, "str") == 0 || strcmp(f, "to_string") == 0 ||
-                                              strcmp(f, "trim") == 0 || strcmp(f, "join") == 0 ||
-                                              strcmp(f, "char_at") == 0 || strcmp(f, "type") == 0 ||
-                                              strcmp(f, "input") == 0 || strcmp(f, "upper") == 0 ||
-                                              strcmp(f, "lower") == 0 || strcmp(f, "substring") == 0 ||
-                                              strcmp(f, "replace") == 0)) fmt = "%s";
-                                }
-                            } else if (arg->type == AST_ARRAY_ACCESS) {
-                                if (arg->left && arg->left->type == AST_IDENTIFIER &&
-                                    (strcmp(arg->left->value, "parts") == 0 || arg->left->data_type == TYPE_STRING)) {
-                                    fmt = "%s";
-                                }
-                            } else if (arg->type == AST_LITERAL && arg->value) {
-                                char *end;
-                                (void)strtol(arg->value, &end, 10);
-                                if (*end == '\0') fmt = "%lld";
-                                else {
-                                    (void)strtod(arg->value, &end);
-                                    if (*end == '\0') fmt = "%g";
-                                    else fmt = "%s";
-                                }
-                            } else if (arg->type == AST_BINARY_EXPR) {
-                                if (arg->data_type == TYPE_INT) fmt = "%lld";
-                                else if (arg->data_type == TYPE_FLOAT) fmt = "%g";
-                                else if (arg->data_type == TYPE_STRING) fmt = "%s";
-                            }
-                            /* The ad-hoc rules above predate shared
-                               inference. Where inference has a concrete
-                               answer it wins: the argument is cast to the
-                               type inference reports, so choosing the format
-                               any other way lets the two disagree - which is
-                               how min(3, 9) came out as 1.03365e-317. */
-                            {
-                                DataType it = infer_expr_type(arg);
-                                if (it == TYPE_STRING)      fmt = "%s";
-                                else if (it == TYPE_FLOAT)  fmt = "%g";
-                                else if (it == TYPE_BOOL)   fmt = "%s";
-                                else if (it == TYPE_ARRAY)  fmt = "%s";
-                                else if (it == TYPE_OBJECT) fmt = "%s";
-                                else if (it == TYPE_INT)    fmt = "%lld";
-                            }
-                            /* SUB spells booleans true/false, so C must print
-                               the words rather than 1/0 - otherwise the same
-                               program prints differently per backend. */
-                            if (arg->data_type == TYPE_BOOL ||
-                                infer_expr_type(arg) == TYPE_BOOL) fmt = "%s";
-                            sb_append(sb, "%s%s", fmt, i + 1 < node->child_count ? " " : "\\n");
+                const char *fn = node->value;
+                int is_err_print = (strcmp(fn, "eprint") == 0 || strcmp(fn, "eprintln") == 0);
+                if (is_print_builtin(fn) || is_err_print) {
+                    const char *sep_str = (strcmp(fn, "eprint") == 0) ? "\\n" : " ";
+                    const char *stream = is_err_print ? "stderr" : "stdout";
+                    if (node->child_count == 0) {
+                        if (strcmp(fn, "eprint") == 0) sb_append(sb, "(void)0");
+                        else sb_append(sb, "fprintf(%s, \"\\n\")", stream);
+                    } else if (node->child_count == 1) {
+                        ASTNode *arg = node->children[0];
+                        DataType it = infer_expr_type(arg);
+                        if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = arg->data_type;
+                        const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
+                                        : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) ||
+                                           it == TYPE_STRING || it == TYPE_BOOL || it == TYPE_ARRAY ||
+                                           it == TYPE_OBJECT || it == TYPE_NULL) ? "%s" : "%lld";
+                        sb_append(sb, "fprintf(%s, \"%s\\n\", ", stream, fmt);
+                        if (expr_is_null_literal(arg) || it == TYPE_NULL) {
+                            sb_append(sb, "\"null\"");
+                        } else if (is_obj_slot_expr(arg)) {
+                            sb_append(sb, "sub_obj_gets(");
+                            emit_obj_base_and_key(sb, arg);
+                            sb_append(sb, ")");
+                        } else if (it == TYPE_BOOL) {
+                            sb_append(sb, "(("); generate_expression(sb, arg); sb_append(sb, ") ? \"true\" : \"false\")");
+                        } else if (it == TYPE_FLOAT) {
+                            sb_append(sb, "(double)("); generate_expression(sb, arg); sb_append(sb, ")");
+                        } else if (it == TYPE_STRING) {
+                            sb_append(sb, "sub_cstr((const char*)("); generate_expression(sb, arg); sb_append(sb, "))");
+                        } else if (it == TYPE_ARRAY) {
+                            sb_append(sb, "sub_array_str((SubArray*)("); generate_expression(sb, arg); sb_append(sb, "))");
+                        } else if (it == TYPE_OBJECT) {
+                            sb_append(sb, "sub_obj_str((SubObject*)("); generate_expression(sb, arg); sb_append(sb, "))");
+                        } else {
+                            sb_append(sb, "(long long)("); generate_expression(sb, arg); sb_append(sb, ")");
                         }
-                        sb_append(sb, "\", ");
-                        for (int i = 0; i < node->child_count; i++) {
-                            ASTNode *arg = node->children[i];
-                            int is_bool = (arg->data_type == TYPE_BOOL ||
-                                           infer_expr_type(arg) == TYPE_BOOL);
-                            DataType at = infer_expr_type(arg);
-                            /* printf is variadic: an `int` expression passed
-                               where %ld expects a `long` leaves the upper
-                               word undefined, which is why -7 %% 3 printed
-                               4294967295. Cast to the format's exact type. */
-                            int cast_long   = !is_bool && (at == TYPE_INT);
-                            int cast_double = !is_bool && (at == TYPE_FLOAT);
-                            int as_array    = !is_bool && (at == TYPE_ARRAY);
-                            int as_object   = !is_bool && (at == TYPE_OBJECT);
-                            if (is_bool)          sb_append(sb, "((");
-                            else if (cast_long)   sb_append(sb, "(long long)(");
-                            else if (cast_double) sb_append(sb, "(double)(");
-                            else if (as_array)    sb_append(sb, "sub_array_str((SubArray*)(");
-                            else if (as_object)   sb_append(sb, "sub_obj_str((SubObject*)(");
-                            generate_expression(sb, arg);
-                            if (is_bool) sb_append(sb, ") ? \"true\" : \"false\")");
-                            else if (as_array || as_object) sb_append(sb, "))");
-                            else if (cast_long || cast_double) sb_append(sb, ")");
-                            if (i + 1 < node->child_count) {
-                                sb_append(sb, ", ");
-                            }
-                        }
+                        sb_append(sb, ")");
                     } else {
-                        sb_append(sb, "printf(\"\\n\"");
+                        /* Evaluate arguments strictly left-to-right into temporaries. */
+                        int seq = g_loop_seq++;
+                        sb_append(sb, "({ ");
+                        for (int i = 0; i < node->child_count; i++) {
+                            ASTNode *arg = node->children[i];
+                            DataType it = infer_expr_type(arg);
+                            if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = arg->data_type;
+                            if (expr_is_null_literal(arg) || it == TYPE_NULL) {
+                                sb_append(sb, "const char *_p%d_%d = \"null\"; ", seq, i);
+                            } else if (is_obj_slot_expr(arg)) {
+                                sb_append(sb, "char *_p%d_%d = sub_obj_gets(", seq, i);
+                                emit_obj_base_and_key(sb, arg);
+                                sb_append(sb, "); ");
+                            } else if (it == TYPE_BOOL) {
+                                sb_append(sb, "const char *_p%d_%d = ((", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, ") ? \"true\" : \"false\"); ");
+                            } else if (it == TYPE_FLOAT) {
+                                sb_append(sb, "double _p%d_%d = (double)(", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, "); ");
+                            } else if (it == TYPE_STRING) {
+                                sb_append(sb, "const char *_p%d_%d = sub_cstr((const char*)(", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, ")); ");
+                            } else if (it == TYPE_ARRAY) {
+                                sb_append(sb, "char *_p%d_%d = sub_array_str((SubArray*)(", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, ")); ");
+                            } else if (it == TYPE_OBJECT) {
+                                sb_append(sb, "char *_p%d_%d = sub_obj_str((SubObject*)(", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, ")); ");
+                            } else {
+                                sb_append(sb, "long long _p%d_%d = (long long)(", seq, i);
+                                generate_expression(sb, arg);
+                                sb_append(sb, "); ");
+                            }
+                        }
+                        sb_append(sb, "fprintf(%s, \"", stream);
+                        for (int i = 0; i < node->child_count; i++) {
+                            ASTNode *arg = node->children[i];
+                            DataType it = infer_expr_type(arg);
+                            if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = arg->data_type;
+                            const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
+                                            : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) ||
+                                               it == TYPE_STRING || it == TYPE_BOOL || it == TYPE_ARRAY ||
+                                               it == TYPE_OBJECT || it == TYPE_NULL) ? "%s" : "%lld";
+                            sb_append(sb, "%s%s", fmt, i + 1 < node->child_count ? sep_str : "\\n");
+                        }
+                        sb_append(sb, "\"");
+                        for (int i = 0; i < node->child_count; i++)
+                            sb_append(sb, ", _p%d_%d", seq, i);
+                        sb_append(sb, "); })");
+                    }
+                } else if (strcmp(fn, "float") == 0) {
+                    ASTNode *a0 = node->child_count > 0 ? node->children[0] : NULL;
+                    DataType at = a0 ? infer_expr_type(a0) : TYPE_UNKNOWN;
+                    if (a0 && (at == TYPE_UNKNOWN || at == TYPE_AUTO)) at = a0->data_type;
+                    if (a0 && at == TYPE_STRING) sb_append(sb, "sub_float_from_str((const char*)(");
+                    else if (a0 && is_obj_slot_expr(a0)) {
+                        sb_append(sb, "sub_obj_to_float(");
+                        emit_obj_base_and_key(sb, a0);
+                        sb_append(sb, ")");
+                        a0 = NULL;
+                    } else sb_append(sb, "(double)(");
+                    if (a0) {
+                        generate_expression(sb, a0);
+                        sb_append(sb, at == TYPE_STRING ? "))" : ")");
+                    } else if (node->child_count == 0) {
+                        sb_append(sb, "0.0)");
+                    }
+                } else if (strcmp(fn, "int") == 0) {
+                    ASTNode *a0 = node->child_count > 0 ? node->children[0] : NULL;
+                    DataType at = a0 ? infer_expr_type(a0) : TYPE_UNKNOWN;
+                    if (a0 && (at == TYPE_UNKNOWN || at == TYPE_AUTO)) at = a0->data_type;
+                    if (a0 && at == TYPE_STRING) {
+                        sb_append(sb, "sub_int_from_str((const char*)(");
+                        generate_expression(sb, a0);
+                        sb_append(sb, "))");
+                    } else if (a0 && is_obj_slot_expr(a0)) {
+                        sb_append(sb, "sub_obj_to_int(");
+                        emit_obj_base_and_key(sb, a0);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "(long long)(");
+                        if (a0) generate_expression(sb, a0); else sb_append(sb, "0");
+                        sb_append(sb, ")");
+                    }
+                } else if (strcmp(fn, "str") == 0 || strcmp(fn, "to_string") == 0) {
+                    if (node->child_count > 0)
+                        gen_as_cstr(sb, node->children[0]);
+                    else
+                        sb_append(sb, "sub_strdup(\"\")");
+                } else if (strcmp(fn, "type") == 0) {
+                    if (node->child_count == 0 || expr_is_null_literal(node->children[0])) {
+                        sb_append(sb, "\"null\"");
+                    } else if (is_obj_slot_expr(node->children[0])) {
+                        sb_append(sb, "sub_obj_typeof(");
+                        emit_obj_base_and_key(sb, node->children[0]);
+                        sb_append(sb, ")");
+                    } else {
+                        DataType it = infer_expr_type(node->children[0]);
+                        if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = node->children[0]->data_type;
+                        if (it == TYPE_FLOAT) sb_append(sb, "\"float\"");
+                        else if (it == TYPE_STRING) sb_append(sb, "\"string\"");
+                        else if (it == TYPE_BOOL) sb_append(sb, "\"bool\"");
+                        else if (it == TYPE_ARRAY || node->children[0]->type == AST_ARRAY_LITERAL) sb_append(sb, "\"array\"");
+                        else if (it == TYPE_OBJECT || node->children[0]->type == AST_OBJECT_LITERAL) sb_append(sb, "\"object\"");
+                        else if (it == TYPE_NULL) sb_append(sb, "\"null\"");
+                        else sb_append(sb, "\"int\"");
+                    }
+                } else if (strcmp(fn, "len") == 0 || strcmp(fn, "length") == 0) {
+                    DataType lt = node->child_count > 0 ? infer_expr_type(node->children[0]) : TYPE_STRING;
+                    if (lt == TYPE_OBJECT) sb_append(sb, "sub_obj_len((SubObject*)(");
+                    else if (lt == TYPE_ARRAY) sb_append(sb, "sub_array_len((SubArray*)(");
+                    else sb_append(sb, "sub_str_len((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "upper") == 0 || strcmp(fn, "lower") == 0) {
+                    sb_append(sb, "%s((const char*)(",
+                              strcmp(fn, "upper") == 0 ? "sub_str_upper" : "sub_str_lower");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "trim") == 0) {
+                    sb_append(sb, "sub_str_trim((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "char_at") == 0) {
+                    sb_append(sb, "sub_str_char_at((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "substring") == 0) {
+                    sb_append(sb, node->child_count > 2 ? "sub_str_substring((const char*)("
+                                                        : "sub_str_substring_from((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "0");
+                    if (node->child_count > 2) {
+                        sb_append(sb, "), (long long)(");
+                        generate_expression(sb, node->children[2]);
+                    }
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "split") == 0) {
+                    sb_append(sb, "sub_str_split((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "\" \"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "contains") == 0) {
+                    sb_append(sb, "sub_str_contains((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "replace") == 0) {
+                    sb_append(sb, "sub_str_replace((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "push") == 0 || strcmp(fn, "append") == 0) {
+                    if (node->child_count > 1 && is_obj_slot_expr(node->children[1])) {
+                        sb_append(sb, "sub_array_push_from_obj((SubArray*)(");
+                        generate_expression(sb, node->children[0]);
+                        sb_append(sb, "), ");
+                        emit_obj_base_and_key(sb, node->children[1]);
+                        sb_append(sb, ")");
+                    } else {
+                        DataType arr_el = node->child_count > 0 ? infer_elem_type(node->children[0]) : TYPE_INT;
+                        int vk = (node->child_count > 1) ? val_kind_code(node->children[1], arr_el) : GEN_VK_INT;
+                        sb_append(sb, "sub_array_push_k((SubArray*)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                        else sb_append(sb, "NULL");
+                        sb_append(sb, "), %d, ", vk);
+                        if (node->child_count > 1) gen_elem_in(sb, node->children[1], arr_el);
+                        else sb_append(sb, "0LL");
+                        sb_append(sb, ")");
+                    }
+                } else if (strcmp(fn, "pop") == 0) {
+                    DataType arr_el = node->child_count > 0 ? infer_elem_type(node->children[0]) : TYPE_INT;
+                    gen_elem_out_open(sb, arr_el);
+                    sb_append(sb, "sub_array_pop((SubArray*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "NULL");
+                    sb_append(sb, ")))");
+                } else if (strcmp(fn, "join") == 0) {
+                    sb_append(sb, "sub_array_join((SubArray*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]);
+                    else sb_append(sb, "\"\"");
+                    sb_append(sb, "), %d)", node->child_count > 0 ? join_elem_kind(node->children[0]) : GEN_VK_INT);
+                } else if (strcmp(fn, "ord") == 0) {
+                    sb_append(sb, "sub_ord((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "chr") == 0) {
+                    sb_append(sb, "sub_chr((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "keys") == 0 || strcmp(fn, "object_keys") == 0) {
+                    sb_append(sb, "sub_obj_keys((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "has_key") == 0) {
+                    sb_append(sb, "sub_obj_has((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "args") == 0) {
+                    sb_append(sb, "sub_args()");
+                } else if (strcmp(fn, "env") == 0) {
+                    sb_append(sb, "sub_env((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "exit") == 0) {
+                    sb_append(sb, "({ exit((int)(long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, ")); 0LL; })");
+                } else if (strcmp(fn, "read_file") == 0) {
+                    sb_append(sb, "sub_read_file((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "write_file") == 0 || strcmp(fn, "append_file") == 0) {
+                    sb_append(sb, "sub_write_file((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), %d)", strcmp(fn, "append_file") == 0 ? 1 : 0);
+                } else if (strcmp(fn, "read_bytes") == 0) {
+                    sb_append(sb, "sub_read_bytes((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "write_bytes") == 0) {
+                    sb_append(sb, "sub_write_bytes((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (SubArray*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "NULL");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "file_exists") == 0 || strcmp(fn, "is_dir") == 0) {
+                    sb_append(sb, "sub_file_exists((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), %d)", strcmp(fn, "is_dir") == 0 ? 1 : 0);
+                } else if (strcmp(fn, "mkdir") == 0) {
+                    sb_append(sb, "sub_mkdir((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "list_dir") == 0) {
+                    sb_append(sb, "sub_list_dir((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\".\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "remove") == 0) {
+                    sb_append(sb, "sub_remove((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "rename") == 0) {
+                    sb_append(sb, "sub_rename((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "chmod") == 0) {
+                    sb_append(sb, "sub_chmod((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "sqrt") == 0) {
+                    sb_append(sb, "sqrt((double)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "abs") == 0) {
+                    sb_append(sb, "fabs((double)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "floor") == 0 || strcmp(fn, "ceil") == 0 || strcmp(fn, "round") == 0) {
+                    sb_append(sb, "(long long)%s((double)(", fn);
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "min") == 0 || strcmp(fn, "max") == 0) {
+                    int both_int = (node->child_count >= 2 &&
+                        infer_expr_type(node->children[0]) == TYPE_INT &&
+                        infer_expr_type(node->children[1]) == TYPE_INT);
+                    sb_append(sb, "%s(", both_int ? (fn[1] == 'i' ? "sub_min_i" : "sub_max_i")
+                                                  : (fn[1] == 'i' ? "fmin" : "fmax"));
+                    for (int i = 0; i < node->child_count; i++) {
+                        if (i > 0) sb_append(sb, ", ");
+                        generate_expression(sb, node->children[i]);
                     }
                     sb_append(sb, ")");
+                } else if (strcmp(fn, "input") == 0) {
+                    sb_append(sb, "sub_input(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]);
+                    else sb_append(sb, "NULL");
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "sha256") == 0) {
+                    sb_append(sb, "sub_sha256((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "net_fetch") == 0) {
+                    sb_append(sb, "sub_net_fetch((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "net_post") == 0) {
+                    sb_append(sb, "sub_net_post((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "net_download") == 0) {
+                    sb_append(sb, "sub_net_download((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
                 } else {
-                    const char *fn = node->value;
-                    if (strcmp(fn, "float") == 0) {
-                        DataType at = node->child_count > 0 ? infer_expr_type(node->children[0]) : TYPE_UNKNOWN;
-                        if (node->child_count > 0 && (at == TYPE_UNKNOWN || at == TYPE_AUTO))
-                            at = node->children[0]->data_type;
-                        if (node->child_count > 0 && at == TYPE_STRING) sb_append(sb, "sub_float_from_str(");
-                        else sb_append(sb, "(double)(");
-                    }
-                    else if (strcmp(fn, "int") == 0) {
-                        DataType at = node->child_count > 0 ? infer_expr_type(node->children[0]) : TYPE_UNKNOWN;
-                        if (node->child_count > 0 && (at == TYPE_UNKNOWN || at == TYPE_AUTO))
-                            at = node->children[0]->data_type;
-                        if (node->child_count > 0 && at == TYPE_STRING) sb_append(sb, "sub_int_from_str(");
-                        else sb_append(sb, "(long long)(");
-                    }
-                    else if (strcmp(fn, "str") == 0) {
-                        if (node->child_count > 0) {
-                            DataType at = infer_expr_type(node->children[0]);
-                            if (at == TYPE_UNKNOWN || at == TYPE_AUTO)
-                                at = node->children[0]->data_type;
-                            if (at == TYPE_FLOAT) sb_append(sb, "sub_str_from_double(");
-                            else if (at == TYPE_STRING) sb_append(sb, "sub_strdup(");
-                            else sb_append(sb, "sub_str_from_long(");
-                        } else {
-                            sb_append(sb, "sub_strdup(\"\")");
-                        }
-                    }
-                    else if (strcmp(fn, "type") == 0) {
-                        if (node->child_count > 0) {
-                            if (node->children[0]->data_type == TYPE_FLOAT) sb_append(sb, "\"float\"");
-                            else if (node->children[0]->data_type == TYPE_STRING) sb_append(sb, "\"string\"");
-                            else if (node->children[0]->data_type == TYPE_BOOL) sb_append(sb, "\"bool\"");
-                            else if (node->children[0]->data_type == TYPE_ARRAY || (node->children[0]->type == AST_ARRAY_LITERAL)) sb_append(sb, "\"array\"");
-                            else if (node->children[0]->data_type == TYPE_NULL) sb_append(sb, "\"null\"");
-                            else sb_append(sb, "\"int\"");
-                        } else {
-                            sb_append(sb, "\"null\"");
-                        }
-                    }
-                    /* Function forms of the string/collection builtins. Only
-                       the method forms (s.upper()) were wired up, so calling
-                       upper(s) or len(s) emitted an undeclared function.
-                       These emit the whole call, closing parens included. */
-                    else if (strcmp(fn, "upper") == 0 || strcmp(fn, "lower") == 0) {
-                        sb_append(sb, "%s((const char*)(",
-                                  strcmp(fn, "upper") == 0 ? "sub_str_upper" : "sub_str_lower");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "len") == 0 || strcmp(fn, "length") == 0) {
-                        int is_arr = (node->child_count > 0 &&
-                                      infer_expr_type(node->children[0]) == TYPE_ARRAY);
-                        sb_append(sb, is_arr ? "sub_array_len((SubArray*)("
-                                             : "(long long)strlen((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "input") == 0) sb_append(sb, "sub_input(");
-                    else if (strcmp(fn, "sha256") == 0) {
-                        sb_append(sb, "sub_sha256((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "net_fetch") == 0) {
-                        sb_append(sb, "sub_net_fetch((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "net_post") == 0) {
-                        sb_append(sb, "sub_net_post((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), (const char*)(");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "net_download") == 0) {
-                        sb_append(sb, "sub_net_download((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), (const char*)(");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "sqrt") == 0) sb_append(sb, "sqrt(");
-                    else if (strcmp(fn, "abs") == 0) sb_append(sb, "fabs(");
-                    else if (strcmp(fn, "floor") == 0) sb_append(sb, "(long long)floor(");
-                    else if (strcmp(fn, "ceil") == 0) sb_append(sb, "(long long)ceil(");
-                    else if (strcmp(fn, "round") == 0) sb_append(sb, "(long long)round(");
-                    else if (strcmp(fn, "min") == 0 || strcmp(fn, "max") == 0) {
-                        /* fmin/fmax are double-only: using them for two
-                           integers rounds anything past 2^53 and makes the
-                           result a double, which is not what SUB returns. */
-                        int both_int = (node->child_count >= 2 &&
-                            infer_expr_type(node->children[0]) == TYPE_INT &&
-                            infer_expr_type(node->children[1]) == TYPE_INT);
-                        if (both_int)
-                            sb_append(sb, fn[1] == 'i' ? "sub_min_i(" : "sub_max_i(");
-                        else
-                            sb_append(sb, fn[1] == 'i' ? "fmin(" : "fmax(");
-                    }
-                    else if (strcmp(fn, "to_string") == 0) {
-                        if (node->child_count > 0) {
-                            DataType at = infer_expr_type(node->children[0]);
-                            if (at == TYPE_UNKNOWN || at == TYPE_AUTO)
-                                at = node->children[0]->data_type;
-                            if (at == TYPE_FLOAT) sb_append(sb, "sub_str_from_double(");
-                            else if (at == TYPE_STRING) sb_append(sb, "sub_strdup(");
-                            else sb_append(sb, "sub_str_from_long(");
-                        } else sb_append(sb, "sub_strdup(\"\")");
-                    }
-                    else if (strcmp(fn, "push") == 0) {
-                        sb_append(sb, "sub_array_push((SubArray*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        sb_append(sb, "), ");
-                        if (node->child_count > 1)
-                            gen_elem_in(sb, node->children[1],
-                                        node->child_count > 0
-                                          ? infer_elem_type(node->children[0])
-                                          : TYPE_INT);
-                        else sb_append(sb, "0");
-                        sb_append(sb, ")");
-                    }
-                    else if (strcmp(fn, "pop") == 0) {
-                        sb_append(sb, "sub_array_pop((SubArray*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "join") == 0) {
-                        sb_append(sb, "sub_array_join((SubArray*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        sb_append(sb, "), ");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, ", %d)",
-                                  node->child_count > 0 ? join_elem_kind(node->children[0]) : 0);
-                    }
-                    else if (strcmp(fn, "trim") == 0) {
-                        sb_append(sb, "sub_str_trim((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "char_at") == 0) {
-                        sb_append(sb, "sub_str_char_at((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        sb_append(sb, "), (long long)(");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "0");
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "substring") == 0) {
-                        /* The two-argument form runs to the end of the string.
-                           The helper cannot be told that with a sentinel: the
-                           interpreter clamps a negative end to 0, so -1 has to
-                           mean the empty string rather than "the rest". */
-                        sb_append(sb, node->child_count > 2 ? "sub_str_substring((const char*)("
-                                                            : "sub_str_substring_from((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), (long long)(");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "0");
-                        if (node->child_count > 2) {
-                            sb_append(sb, "), (long long)(");
-                            generate_expression(sb, node->children[2]);
-                        }
-                        sb_append(sb, "))");
-                    }
-                    else if (strcmp(fn, "split") == 0) {
-                        sb_append(sb, "sub_str_split((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), ");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\" \"");
-                        sb_append(sb, ")");
-                    }
-                    else if (strcmp(fn, "contains") == 0) {
-                        sb_append(sb, "sub_str_contains((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), ");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, ")");
-                    }
-                    else if (strcmp(fn, "replace") == 0) {
-                        sb_append(sb, "sub_str_replace((const char*)(");
-                        if (node->child_count > 0) generate_expression(sb, node->children[0]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, "), ");
-                        if (node->child_count > 1) generate_expression(sb, node->children[1]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, ", ");
-                        if (node->child_count > 2) generate_expression(sb, node->children[2]);
-                        else sb_append(sb, "\"\"");
-                        sb_append(sb, ")");
-                    }
-                    else {
-                        char fn_buf[128];
-                        sb_append(sb, "%s(", sanitize_c_identifier(fn, fn_buf, sizeof(fn_buf)));
-                    }
-                    
-                    if (strcmp(fn, "type") != 0 && strcmp(fn, "push") != 0 && strcmp(fn, "pop") != 0 &&
-                        strcmp(fn, "join") != 0 && strcmp(fn, "trim") != 0 && strcmp(fn, "char_at") != 0 &&
-                        strcmp(fn, "upper") != 0 && strcmp(fn, "lower") != 0 &&
-                        strcmp(fn, "substring") != 0 && strcmp(fn, "split") != 0 &&
-                        strcmp(fn, "contains") != 0 && strcmp(fn, "replace") != 0 &&
-                        strcmp(fn, "sha256") != 0 &&
-                        strcmp(fn, "net_fetch") != 0 && strcmp(fn, "net_post") != 0 &&
-                        strcmp(fn, "net_download") != 0 &&
-                        strcmp(fn, "len") != 0 && strcmp(fn, "length") != 0 &&
-                        (strcmp(fn, "str") != 0 || node->child_count > 0) &&
-                        (strcmp(fn, "to_string") != 0 || node->child_count > 0)) {
+                    char fn_buf[128];
+                    ASTNode *fdecl = find_fn_decl(fn);
+                    const char *cname = sanitize_c_identifier(fn, fn_buf, sizeof(fn_buf));
+                    if (fdecl && node->child_count > 1) {
+                        int seq = g_loop_seq++;
+                        sb_append(sb, "({ ");
                         for (int i = 0; i < node->child_count; i++) {
-                            generate_expression(sb, node->children[i]);
-                            if (i + 1 < node->child_count) {
-                                sb_append(sb, ", ");
-                            }
+                            const char *pt = (i < fdecl->child_count)
+                                ? c_param_type(fdecl->children[i]) : "long long";
+                            sb_append(sb, "%s _ca%d_%d = ", pt, seq, i);
+                            if (i < fdecl->child_count)
+                                emit_c_converted_expr(sb, node->children[i], pt);
+                            else
+                                generate_expression(sb, node->children[i]);
+                            sb_append(sb, "; ");
+                        }
+                        sb_append(sb, "%s(", cname);
+                        for (int i = 0; i < node->child_count; i++) {
+                            if (i > 0) sb_append(sb, ", ");
+                            sb_append(sb, "_ca%d_%d", seq, i);
+                        }
+                        sb_append(sb, "); })");
+                    } else {
+                        sb_append(sb, "%s(", cname);
+                        for (int i = 0; i < node->child_count; i++) {
+                            if (i > 0) sb_append(sb, ", ");
+                            if (fdecl && i < fdecl->child_count)
+                                emit_c_converted_expr(sb, node->children[i], c_param_type(fdecl->children[i]));
+                            else
+                                generate_expression(sb, node->children[i]);
                         }
                         sb_append(sb, ")");
                     }
@@ -1071,14 +1566,14 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
 static DataType find_return_type_recursive(ASTNode *node) {
     if (!node) return TYPE_UNKNOWN;
     if (node->type == AST_RETURN_STMT) {
-        if (node->right) {
-            if (node->right->data_type == TYPE_NULL || (node->right->value && strcmp(node->right->value, "null") == 0)) {
+        ASTNode *val = node->right ? node->right : node->left;
+        if (val) {
+            if (expr_is_null_literal(val)) return TYPE_UNKNOWN;
+            DataType t = infer_expr_type(val);
+            if (t == TYPE_UNKNOWN || t == TYPE_AUTO) t = val->data_type;
+            if (t == TYPE_NULL || t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_GENERIC)
                 return TYPE_UNKNOWN;
-            }
-            if (node->right->type == AST_BINARY_EXPR && node->right->value && strcmp(node->right->value, "/") == 0) {
-                return TYPE_FLOAT;
-            }
-            return node->right->data_type != TYPE_UNKNOWN ? node->right->data_type : TYPE_FLOAT;
+            return t;
         }
         return TYPE_VOID;
     }
@@ -1100,44 +1595,26 @@ static DataType find_return_type_recursive(ASTNode *node) {
     return TYPE_UNKNOWN;
 }
 
-/* Which construct a `break` belongs to at the point being generated.
-   -1 means the nearest enclosing breakable is a loop, so `break;` is right.
-   Anything else is the id of an enclosing switch, whose cases are an if/else
-   chain that `break;` would either escape wrongly or fail to compile in. */
-/* Distinguishes the temps of one `for x in ...` from another's. */
-static int g_loop_seq = 0;
-
 static int g_break_switch = -1;
-/* Set when a `break` actually emitted a jump, so an unused label -- which
-   compilers warn about -- is never written. */
 static int g_break_used = 0;
-
-/* The top-level variables of the program being generated. Their declarations
-   are lifted to file scope so that functions can name them; see
-   codegen_globals.h. */
 static Globals g_globals;
+static const char *g_cur_fn_ret = "long long";
 
-/* How sub_array_join should read an element of this array: 0 int, 1 string,
-   2 float, 3 bool. The generator knows; the runtime cannot tell a char* from
-   a small integer once both are stored as long long. */
 static int join_elem_kind(ASTNode *arr) {
-    switch (infer_elem_type(arr)) {
-        case TYPE_STRING: return 1;
-        case TYPE_FLOAT:  return 2;
-        case TYPE_BOOL:   return 3;
-        default:          return 0;
-    }
+    return elem_kind_code(infer_elem_type(arr));
 }
 
-/* The C type a declaration needs, as a prefix to the name. Split out from
-   the declaration itself because a global is declared in one place and
-   initialized in another, and both have to spell the type the same way. */
-static const char* c_decl_type(ASTNode *node) {
-    if (!node) return "long long ";
-    if (node->data_type == TYPE_STRING) return "char *";
-    if (node->data_type == TYPE_BOOL)   return "bool ";
-    if (node->data_type == TYPE_FLOAT)  return "double ";
-    if (node->data_type == TYPE_ARRAY ||
+static DataType resolved_decl_dt(ASTNode *node) {
+    if (!node) return TYPE_INT;
+    DataType dt = node->data_type;
+    if (dt == TYPE_UNKNOWN || dt == TYPE_AUTO || dt == TYPE_NULL) {
+        dt = infer_var_type_by_name(node->value, dt);
+        if ((dt == TYPE_UNKNOWN || dt == TYPE_AUTO || dt == TYPE_NULL) && node->right) {
+            DataType rt = infer_expr_type(node->right);
+            if (rt != TYPE_UNKNOWN && rt != TYPE_AUTO && rt != TYPE_NULL) dt = rt;
+        }
+    }
+    if (dt == TYPE_ARRAY ||
         (node->right && (node->right->type == AST_ARRAY_LITERAL ||
          (node->right->type == AST_CALL_EXPR && node->right->left &&
           node->right->left->type == AST_MEMBER_ACCESS &&
@@ -1145,43 +1622,150 @@ static const char* c_decl_type(ASTNode *node) {
           strcmp(node->right->left->value, "split") == 0) ||
          (node->right->type == AST_CALL_EXPR && node->right->value &&
           strcmp(node->right->value, "split") == 0))))
-        return "SubArray *";
-    if (node->data_type == TYPE_OBJECT ||
+        return TYPE_ARRAY;
+    if (dt == TYPE_OBJECT ||
         (node->right && node->right->type == AST_OBJECT_LITERAL))
-        return "void *";
-    if (node->data_type == TYPE_NULL ||
-        (node->right && node->right->type == AST_LITERAL && node->right->value &&
-         (strcmp(node->right->value, "null") == 0 ||
-          strcmp(node->right->value, "nil") == 0)))
-        return "double ";
-    return "long long ";
+        return TYPE_OBJECT;
+    return dt;
 }
 
-/* The ` = <initializer>` half, or nothing when there is no initializer. */
+static const char* c_decl_type(ASTNode *node) {
+    switch (resolved_decl_dt(node)) {
+    case TYPE_STRING: return "char *";
+    case TYPE_BOOL:   return "bool ";
+    case TYPE_FLOAT:  return "double ";
+    case TYPE_ARRAY:  return "SubArray *";
+    case TYPE_OBJECT: return "SubObject *";
+    default:          return "long long ";
+    }
+}
+
 static void c_decl_init(StringBuilder *sb, ASTNode *node) {
     const char *type = c_decl_type(node);
-
-    if (node->data_type == TYPE_NULL ||
-        (node->right && node->right->type == AST_LITERAL && node->right->value &&
-         (strcmp(node->right->value, "null") == 0 ||
-          strcmp(node->right->value, "nil") == 0))) {
-        sb_append(sb, " = 0");
+    if (!node->right || expr_is_null_literal(node->right)) {
+        if (node->right) sb_append(sb, " = 0");
         return;
     }
-    if (!node->right) return;
-
     if (strcmp(type, "char *") == 0) {
-        sb_append(sb, " = sub_strdup(");
-        generate_expression(sb, node->right);
-        sb_append(sb, ")");
-    } else if (strcmp(type, "long long ") == 0) {
-        sb_append(sb, " = (long long)(");
-        generate_expression(sb, node->right);
-        sb_append(sb, ")");
+        if (is_obj_slot_expr(node->right)) {
+            sb_append(sb, " = sub_obj_gets(");
+            emit_obj_base_and_key(sb, node->right);
+            sb_append(sb, ")");
+        } else {
+            sb_append(sb, " = sub_strdup((const char*)(");
+            generate_expression(sb, node->right);
+            sb_append(sb, "))");
+        }
     } else {
         sb_append(sb, " = ");
-        generate_expression(sb, node->right);
+        emit_c_converted_expr(sb, node->right, type);
     }
+}
+
+static void gen_c_numeric_compound(StringBuilder *sb, const char *op,
+                                   const char *old_expr, DataType lhs_t,
+                                   ASTNode *rhs, DataType *out_t) {
+    DataType rt = rhs ? infer_expr_type(rhs) : TYPE_INT;
+    if (strcmp(op, "&=") == 0 || strcmp(op, "|=") == 0 || strcmp(op, "^=") == 0 ||
+        strcmp(op, "<<=") == 0 || strcmp(op, ">>=") == 0) {
+        *out_t = TYPE_INT;
+        if (strcmp(op, "<<=") == 0 || strcmp(op, ">>=") == 0) {
+            sb_append(sb, "%s((long long)(%s), (long long)(",
+                      strcmp(op, "<<=") == 0 ? "sub_shl" : "sub_shr", old_expr);
+            generate_expression(sb, rhs);
+            sb_append(sb, "))");
+        } else {
+            sb_append(sb, "((long long)(%s) %c (long long)(", old_expr, op[0]);
+            generate_expression(sb, rhs);
+            sb_append(sb, "))");
+        }
+        return;
+    }
+    if (strcmp(op, "**=") == 0) {
+        int as_int = (lhs_t == TYPE_INT && rt == TYPE_INT && !exponent_is_negative(rhs));
+        *out_t = as_int ? TYPE_INT : TYPE_FLOAT;
+        sb_append(sb, as_int ? "sub_ipow((long long)(%s), (long long)("
+                             : "pow((double)(%s), (double)(", old_expr);
+        generate_expression(sb, rhs);
+        sb_append(sb, "))");
+        return;
+    }
+    int is_flt = (lhs_t == TYPE_FLOAT || rt == TYPE_FLOAT);
+    *out_t = is_flt ? TYPE_FLOAT : TYPE_INT;
+    const char *cast = is_flt ? "(double)" : "(long long)";
+    if (strcmp(op, "/=") == 0 || strcmp(op, "%=") == 0) {
+        int is_div = (op[0] == '/');
+        sb_append(sb, "%s(%s(%s), %s(",
+                  is_flt ? (is_div ? "sub_fdiv" : "sub_fmod")
+                         : (is_div ? "sub_idiv" : "sub_mod"),
+                  cast, old_expr, cast);
+        generate_expression(sb, rhs);
+        sb_append(sb, "))");
+    } else {
+        sb_append(sb, "(%s(%s) %c %s(", cast, old_expr, op[0], cast);
+        generate_expression(sb, rhs);
+        sb_append(sb, "))");
+    }
+}
+
+static void gen_c_obj_assign(StringBuilder *sb, int indent, ASTNode *slot,
+                             const char *op, ASTNode *rhs) {
+    int is_plain = (!op || strcmp(op, "=") == 0);
+    int is_member = (slot->type == AST_MEMBER_ACCESS);
+    indent_code(sb, indent);
+    sb_append(sb, "do { SubObject *_o = (SubObject*)(");
+    generate_expression(sb, slot->left);
+    sb_append(sb, "); const char *_k = ");
+    if (is_member) {
+        char *esc = escape_c_string_literal(slot->value ? slot->value : "");
+        sb_append(sb, "\"%s\"", esc);
+        free(esc);
+    } else if (slot->right && slot->right->type == AST_LITERAL &&
+               slot->right->data_type == TYPE_STRING && slot->right->value) {
+        char *esc = escape_c_string_literal(slot->right->value);
+        sb_append(sb, "\"%s\"", esc);
+        free(esc);
+    } else {
+        sb_append(sb, "(const char*)(");
+        generate_expression(sb, slot->right);
+        sb_append(sb, ")");
+    }
+    sb_append(sb, "; ");
+    if (is_plain) {
+        if (is_obj_slot_expr(rhs)) {
+            sb_append(sb, "sub_obj_copy_slot(_o, _k, ");
+            emit_obj_base_and_key(sb, rhs);
+            sb_append(sb, "); ");
+        } else {
+            DataType vt = rhs ? infer_expr_type(rhs) : TYPE_INT;
+            sb_append(sb, "sub_obj_set(_o, _k, %d, ", val_kind_code(rhs, TYPE_INT));
+            gen_elem_in(sb, rhs, vt);
+            sb_append(sb, "); ");
+        }
+    } else {
+        DataType lt = infer_expr_type(slot);
+        DataType rt = rhs ? infer_expr_type(rhs) : TYPE_INT;
+        if (strcmp(op, "+=") == 0 && (lt == TYPE_STRING || rt == TYPE_STRING)) {
+            sb_append(sb, "char *_nv = sub_str_concat(sub_obj_gets(_o, _k), ");
+            gen_as_cstr(sb, rhs);
+            sb_append(sb, "); sub_obj_set(_o, _k, GEN_VK_STRING, (long long)(intptr_t)_nv); ");
+        } else if (strcmp(op, "+=") == 0 && lt == TYPE_GENERIC) {
+            sb_append(sb, "sub_obj_compound_add(_o, _k, %d, ", val_kind_code(rhs, TYPE_INT));
+            gen_elem_in(sb, rhs, rt);
+            sb_append(sb, "); ");
+        } else {
+            DataType out_t = TYPE_INT;
+            const char *old_expr = (lt == TYPE_FLOAT) ? "sub_dbl(sub_obj_get(_o, _k))" : "sub_obj_get(_o, _k)";
+            sb_append(sb, "%s _nv = ", (lt == TYPE_FLOAT || rt == TYPE_FLOAT) ? "double" : "long long");
+            gen_c_numeric_compound(sb, op, old_expr,
+                                   (lt == TYPE_FLOAT) ? TYPE_FLOAT : TYPE_INT, rhs, &out_t);
+            if (out_t == TYPE_FLOAT)
+                sb_append(sb, "; sub_obj_set(_o, _k, GEN_VK_FLOAT, sub_bits((double)_nv)); ");
+            else
+                sb_append(sb, "; sub_obj_set(_o, _k, GEN_VK_INT, (long long)_nv); ");
+        }
+    }
+    sb_append(sb, "} while (0);\n");
 }
 
 static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
@@ -1196,68 +1780,45 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
             break;
             
         case AST_CLASS_DECL:
-            /* Class declaration in C */
             sb_append(sb, "/* class %s */\n", node->value ? node->value : "Class");
             break;
 
         case AST_VAR_DECL:
-        case AST_CONST_DECL:
+        case AST_CONST_DECL: {
             indent_code(sb, indent);
-            /* A top-level declaration was already written at file scope, so
-               here only its initializer is left, as an assignment. */
+            char id_buf[128];
+            const char *vname = node->value
+                ? sanitize_c_identifier(node->value, id_buf, sizeof(id_buf))
+                : "var";
             if (!globals_is_decl(&g_globals, node))
-                sb_append(sb, "%s%s", c_decl_type(node), node->value
-                          ? node->value : "var");
+                sb_append(sb, "%s%s", c_decl_type(node), vname);
             else
-                sb_append(sb, "%s", node->value);
+                sb_append(sb, "%s", vname);
             c_decl_init(sb, node);
             sb_append(sb, ";\n");
             break;
+        }
 
         case AST_FUNCTION_DECL: {
-            /* Determine return type from AST */
-            const char *ret_type = "void";
-            DataType found_ret = find_return_type_recursive(node->body);
-            DataType fn_type = node->data_type != TYPE_UNKNOWN ? node->data_type : found_ret;
-            
-            if (fn_type == TYPE_INT || fn_type == TYPE_AUTO) ret_type = "long long";
-            else if (fn_type == TYPE_FLOAT) ret_type = "double";
-            else if (fn_type == TYPE_STRING) ret_type = "char*";
-            else if (fn_type == TYPE_BOOL) ret_type = "bool";
-            else if (fn_type == TYPE_ARRAY) ret_type = "SubArray*";
-            else if (fn_type == TYPE_VOID) ret_type = "void";
-
-            char fn_buf[128];
-            const char *fn_name = sanitize_c_identifier(node->value, fn_buf, sizeof(fn_buf));
-            sb_append(sb, "\n%s %s(", ret_type, fn_name);
-            for (int i = 0; i < node->child_count; i++) {
-                if (i > 0) sb_append(sb, ", ");
-                {
-                    const char *ptype = "long long";
-                    if (node->children[i]->data_type == TYPE_FLOAT) ptype = "double";
-                    else if (node->children[i]->data_type == TYPE_STRING) ptype = "const char*";
-                    else if (node->children[i]->data_type == TYPE_BOOL) ptype = "int";
-                    else if (node->children[i]->data_type == TYPE_ARRAY) ptype = "SubArray*";
-                    sb_append(sb, "%s %s", ptype, node->children[i]->value ? node->children[i]->value : "arg");
-                }
-            }
-            sb_append(sb, ") {\n");
+            ASTNode *prev_fn = infer_enter_function(node);
+            const char *prev_ret = g_cur_fn_ret;
+            g_cur_fn_ret = c_fn_ret_type(node);
+            sb_append(sb, "\n");
+            emit_c_fn_signature(sb, node);
+            sb_append(sb, " {\n");
             if (node->body) {
-                /* Resolve bare identifiers in the body against this
-                   function's parameters: without it an array parameter is
-                   invisible and len(a) comes out as strlen(). */
-                ASTNode *prev_fn = infer_enter_function(node);
                 generate_node(sb, node->body, indent + 1);
-                infer_enter_function(prev_fn);
             }
             sb_append(sb, "}\n\n");
+            g_cur_fn_ret = prev_ret;
+            infer_enter_function(prev_fn);
             break;
         }
             
         case AST_IF_STMT:
             indent_code(sb, indent);
             sb_append(sb, "if (");
-            generate_expression(sb, node->condition);
+            gen_truth(sb, node->condition);
             sb_append(sb, ") {\n");
             generate_node(sb, node->body, indent + 1);
             indent_code(sb, indent);
@@ -1286,13 +1847,11 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
                     ASTNode *range = node->children[0];
                     sb_append(sb, "for (long long %s = ", var);
                     if (range->right) {
-                        /* range(start, end) */
                         if (range->left) generate_expression(sb, range->left);
                         else sb_append(sb, "0");
                         sb_append(sb, "; %s < ", var);
                         generate_expression(sb, range->right);
                     } else if (range->left) {
-                        /* range(n) → 0..n */
                         sb_append(sb, "0; %s < ", var);
                         generate_expression(sb, range->left);
                     } else {
@@ -1300,33 +1859,28 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
                     }
                     sb_append(sb, "; %s++) {\n", var);
                 } else if (node->condition) {
-                    /* for item in collection */
-                    const char *var = node->value ? node->value : "item";
-                    /* The array and index temps are declared in the enclosing
-                       block, not inside the loop, so naming them after the
-                       loop variable alone made two `for v in ...` loops in one
-                       function redeclare _arr_v. */
+                    const char *lvar = node->value ? node->value : "item";
                     int seq = g_loop_seq++;
-                    if (node->condition->data_type == TYPE_STRING ||
-                        (node->condition->type == AST_LITERAL && node->condition->value && !isdigit((unsigned char)node->condition->value[0]))) {
-                        sb_append(sb, "const char *_str_%d = (const char*)(", seq);
+                    DataType ct = infer_expr_type(node->condition);
+                    if (ct == TYPE_STRING || node->condition->data_type == TYPE_STRING) {
+                        sb_append(sb, "const char *_str_%d = sub_cstr((const char*)(", seq);
                         generate_expression(sb, node->condition);
-                        sb_append(sb, ");\n");
+                        sb_append(sb, "));\n");
                         indent_code(sb, indent);
-                        sb_append(sb, "for (long long _idx_%d = 0; _str_%d && _str_%d[_idx_%d]; _idx_%d++) {\n", seq, seq, seq, seq, seq);
+                        sb_append(sb, "for (long long _idx_%d = 0; _str_%d && _str_%d[_idx_%d]; _idx_%d++) {\n",
+                                  seq, seq, seq, seq, seq);
                         indent_code(sb, indent + 1);
-                        sb_append(sb, "char _buf_%d[2] = {_str_%d[_idx_%d], '\\0'};\n", seq, seq, seq);
-                        indent_code(sb, indent + 1);
-                        sb_append(sb, "char *%s = _buf_%d;\n", var, seq);
+                        sb_append(sb, "char *%s = sub_str_char_at(_str_%d, _idx_%d);\n", lvar, seq, seq);
                     } else {
                         sb_append(sb, "SubArray *_arr_%d = (SubArray*)(", seq);
                         generate_expression(sb, node->condition);
                         sb_append(sb, ");\n");
                         indent_code(sb, indent);
-                        sb_append(sb, "for (long long _idx_%d = 0; _arr_%d && _idx_%d < _arr_%d->count; _idx_%d++) {\n", seq, seq, seq, seq, seq);
+                        sb_append(sb, "for (long long _idx_%d = 0; _arr_%d && _idx_%d < _arr_%d->count; _idx_%d++) {\n",
+                                  seq, seq, seq, seq, seq);
                         indent_code(sb, indent + 1);
                         DataType el = infer_elem_type(node->condition);
-                        sb_append(sb, "%s %s = ", elem_c_type(el), var);
+                        sb_append(sb, "%s %s = ", elem_c_type(el), lvar);
                         gen_elem_out_open(sb, el);
                         sb_append(sb, "_arr_%d->items[_idx_%d]);\n", seq, seq);
                     }
@@ -1344,7 +1898,7 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
         case AST_WHILE_STMT:
             indent_code(sb, indent);
             sb_append(sb, "while (");
-            generate_expression(sb, node->condition);
+            gen_truth(sb, node->condition);
             sb_append(sb, ") {\n");
             { int sv = g_break_switch; g_break_switch = -1;
               generate_node(sb, node->body, indent + 1);
@@ -1355,73 +1909,113 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
             
         case AST_RETURN_STMT:
             indent_code(sb, indent);
-            sb_append(sb, "return");
-            if (node->right) {
-                if (node->right->data_type == TYPE_NULL || (node->right->value && (strcmp(node->right->value, "null") == 0 || strcmp(node->right->value, "nil") == 0))) {
-                    sb_append(sb, " 0");
-                } else {
-                    sb_append(sb, " ");
-                    generate_expression(sb, node->right);
-                }
+            if (!node->right || strcmp(g_cur_fn_ret, "void") == 0) {
+                sb_append(sb, "return;\n");
+            } else {
+                sb_append(sb, "return ");
+                emit_c_converted_expr(sb, node->right, g_cur_fn_ret);
+                sb_append(sb, ";\n");
             }
-            sb_append(sb, ";\n");
             break;
             
         case AST_CALL_EXPR:
+        case AST_UNARY_EXPR:
+        case AST_BINARY_EXPR:
+        case AST_ARRAY_ACCESS:
+        case AST_MEMBER_ACCESS:
+        case AST_IDENTIFIER:
             indent_code(sb, indent);
             generate_expression(sb, node);
             sb_append(sb, ";\n");
             break;
             
-        case AST_ASSIGN_STMT:
-            indent_code(sb, indent);
+        case AST_ASSIGN_STMT: {
+            const char *op = node->value ? node->value : "=";
+            int is_plain = (strcmp(op, "=") == 0);
             if (node->left && node->left->type == AST_ARRAY_ACCESS) {
                 if (infer_expr_type(node->left->left) == TYPE_OBJECT) {
-                    /* obj["key"] = v */
-                    DataType vt = node->right ? infer_expr_type(node->right) : TYPE_INT;
-                    sb_append(sb, "sub_obj_set((SubObject*)(");
-                    generate_expression(sb, node->left->left);
-                    sb_append(sb, "), (const char*)(");
-                    if (node->left->right && node->left->right->type == AST_LITERAL &&
-                        node->left->right->data_type == TYPE_STRING && node->left->right->value) {
-                        char *esc = escape_c_string_literal(node->left->right->value);
-                        sb_append(sb, "\"%s\"", esc);
-                        free(esc);
-                    } else {
-                        generate_expression(sb, node->left->right);
-                    }
-                    sb_append(sb, "), %d, ",
-                              vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : 0);
-                    gen_elem_in(sb, node->right, vt == TYPE_UNKNOWN ? TYPE_INT : vt);
-                    sb_append(sb, ");\n");
+                    gen_c_obj_assign(sb, indent, node->left, op, node->right);
                 } else {
-                sb_append(sb, "sub_array_set((SubArray*)(");
-                generate_expression(sb, node->left->left);
-                sb_append(sb, "), (long long)(");
-                generate_expression(sb, node->left->right);
-                sb_append(sb, "), ");
-                gen_elem_in(sb, node->right, infer_elem_type(node->left->left));
-                sb_append(sb, ");\n");
+                    DataType elem = infer_elem_type(node->left->left);
+                    indent_code(sb, indent);
+                    sb_append(sb, "do { SubArray *_a = (SubArray*)(");
+                    generate_expression(sb, node->left->left);
+                    sb_append(sb, "); long long _i = (long long)(");
+                    generate_expression(sb, node->left->right);
+                    sb_append(sb, "); ");
+                    if (is_plain) {
+                        if (is_obj_slot_expr(node->right)) {
+                            sb_append(sb, "sub_array_set_from_obj(_a, _i, ");
+                            emit_obj_base_and_key(sb, node->right);
+                            sb_append(sb, "); ");
+                        } else {
+                            sb_append(sb, "sub_array_set_k(_a, _i, %d, ",
+                                      val_kind_code(node->right, elem));
+                            gen_elem_in(sb, node->right, elem);
+                            sb_append(sb, "); ");
+                        }
+                    } else {
+                        DataType rt = node->right ? infer_expr_type(node->right) : TYPE_INT;
+                        if (strcmp(op, "+=") == 0 && (elem == TYPE_STRING || rt == TYPE_STRING)) {
+                            sb_append(sb, "char *_nv = sub_str_concat(sub_cstr((const char*)(intptr_t)sub_array_get(_a, _i)), ");
+                            gen_as_cstr(sb, node->right);
+                            sb_append(sb, "); sub_array_set_k(_a, _i, GEN_VK_STRING, (long long)(intptr_t)_nv); ");
+                        } else {
+                            DataType out_t = TYPE_INT;
+                            const char *old_expr = (elem == TYPE_FLOAT) ? "sub_dbl(sub_array_get(_a, _i))" : "sub_array_get(_a, _i)";
+                            sb_append(sb, "%s _nv = ", (elem == TYPE_FLOAT || rt == TYPE_FLOAT) ? "double" : "long long");
+                            gen_c_numeric_compound(sb, op, old_expr,
+                                                   (elem == TYPE_FLOAT) ? TYPE_FLOAT : TYPE_INT, node->right, &out_t);
+                            if (out_t == TYPE_FLOAT)
+                                sb_append(sb, "; sub_array_set_k(_a, _i, GEN_VK_FLOAT, sub_bits((double)_nv)); ");
+                            else
+                                sb_append(sb, "; sub_array_set_k(_a, _i, GEN_VK_INT, (long long)_nv); ");
+                        }
+                    }
+                    sb_append(sb, "} while (0);\n");
                 }
             } else if (node->left && node->left->type == AST_MEMBER_ACCESS &&
                        node->left->value) {
-                /* obj.field = v: write the object slot, kinded by the
-                   assigned value's type. */
-                DataType vt = node->right ? infer_expr_type(node->right) : TYPE_INT;
-                sb_append(sb, "sub_obj_set((SubObject*)(");
-                generate_expression(sb, node->left->left);
-                sb_append(sb, "), \"%s\", %d, ",
-                          node->left->value,
-                          vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : 0);
-                gen_elem_in(sb, node->right, vt == TYPE_UNKNOWN ? TYPE_INT : vt);
-                sb_append(sb, ");\n");
+                gen_c_obj_assign(sb, indent, node->left, op, node->right);
             } else {
-                generate_expression(sb, node->left);
-                sb_append(sb, " %s ", node->value ? node->value : "=");
-                generate_expression(sb, node->right);
-                sb_append(sb, ";\n");
+                const char *vname = (node->left && node->left->value) ? node->left->value : "var";
+                DataType lt = infer_var_type_by_name(vname, node->left ? node->left->data_type : TYPE_INT);
+                DataType rt = node->right ? infer_expr_type(node->right) : TYPE_INT;
+                const char *want_ct = c_type_from_dt(lt, 0, 0);
+                indent_code(sb, indent);
+                if (is_plain) {
+                    generate_expression(sb, node->left);
+                    sb_append(sb, " = ");
+                    emit_c_converted_expr(sb, node->right, want_ct);
+                    sb_append(sb, ";\n");
+                } else if (strcmp(op, "+=") == 0 && (lt == TYPE_STRING || rt == TYPE_STRING)) {
+                    generate_expression(sb, node->left);
+                    sb_append(sb, " = sub_str_concat(sub_cstr((const char*)(");
+                    generate_expression(sb, node->left);
+                    sb_append(sb, ")), ");
+                    gen_as_cstr(sb, node->right);
+                    sb_append(sb, ");\n");
+                } else if (strcmp(op, "**=") == 0 || strcmp(op, "/=") == 0 ||
+                           strcmp(op, "%=") == 0 || strcmp(op, "<<=") == 0 ||
+                           strcmp(op, ">>=") == 0 || strcmp(op, "&=") == 0 ||
+                           strcmp(op, "|=") == 0 || strcmp(op, "^=") == 0) {
+                    DataType out_t = TYPE_INT;
+                    char lhs_buf[160];
+                    char id_buf[128];
+                    const char *sn = sanitize_c_identifier(vname, id_buf, sizeof(id_buf));
+                    snprintf(lhs_buf, sizeof(lhs_buf), "%s", sn);
+                    sb_append(sb, "%s = ", sn);
+                    gen_c_numeric_compound(sb, op, lhs_buf, lt, node->right, &out_t);
+                    sb_append(sb, ";\n");
+                } else {
+                    generate_expression(sb, node->left);
+                    sb_append(sb, " %s ", op);
+                    generate_expression(sb, node->right);
+                    sb_append(sb, ";\n");
+                }
             }
             break;
+        }
 
         case AST_DO_WHILE_STMT:
             indent_code(sb, indent);
@@ -1431,7 +2025,7 @@ static void generate_node(StringBuilder *sb, ASTNode *node, int indent) {
               g_break_switch = sv; }
             indent_code(sb, indent);
             sb_append(sb, "} while (");
-            generate_expression(sb, node->condition);
+            gen_truth(sb, node->condition);
             sb_append(sb, ");\n");
             break;
 
@@ -1589,24 +2183,51 @@ static bool ast_uses_net_builtin(ASTNode *n) {
     return false;
 }
 
+/* True when the program calls system/filesystem builtins that need
+   <sys/stat.h>/<dirent.h>/<unistd.h> (avoiding <unistd.h> truncate() collisions
+   on simple numeric/stdlib programs such as conformance case 19). */
+static bool ast_uses_sys_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "read_file") || !strcmp(n->value, "write_file") ||
+         !strcmp(n->value, "append_file") || !strcmp(n->value, "read_bytes") ||
+         !strcmp(n->value, "write_bytes") || !strcmp(n->value, "file_exists") ||
+         !strcmp(n->value, "is_dir") || !strcmp(n->value, "mkdir") ||
+         !strcmp(n->value, "list_dir") || !strcmp(n->value, "remove") ||
+         !strcmp(n->value, "rename") || !strcmp(n->value, "chmod")))
+        return true;
+    if (ast_uses_sys_builtin(n->body) || ast_uses_sys_builtin(n->left) ||
+        ast_uses_sys_builtin(n->right) || ast_uses_sys_builtin(n->condition) ||
+        ast_uses_sys_builtin(n->next))
+        return true;
+    for (int i = 0; i < n->child_count; i++)
+        if (ast_uses_sys_builtin(n->children[i]))
+            return true;
+    return false;
+}
+
 /* Generate C code from AST */
-/* Class registry: every AST_CLASS_DECL in the program, so `Point.new`
-   can find the class's declared field defaults no matter where the class
-   was declared relative to the use. Rebuilt per program; the registry owns
-   nothing, it just points into the program AST. */
-#define MAX_CLASSES 64
-static ASTNode *g_classes[MAX_CLASSES];
-static int g_class_count;
+/* Class registry: growable table of AST_CLASS_DECL nodes. */
+static ASTNode **g_classes = NULL;
+static int g_class_count = 0;
+static int g_class_cap = 0;
 
 static void classes_collect(ASTNode *node) {
     if (!node) return;
     if (node->type == AST_CLASS_DECL) {
-        if (g_class_count < MAX_CLASSES) g_classes[g_class_count++] = node;
+        if (g_class_count >= g_class_cap) {
+            int ncap = g_class_cap ? g_class_cap * 2 : 64;
+            ASTNode **nc = realloc(g_classes, sizeof(ASTNode*) * (size_t)ncap);
+            if (!nc) abort();
+            g_classes = nc;
+            g_class_cap = ncap;
+        }
+        g_classes[g_class_count++] = node;
     }
-    /* classes are top-level, but walk everything cheaply anyway */
     classes_collect(node->body);
     classes_collect(node->left);
     classes_collect(node->right);
+    classes_collect(node->next);
     for (int i = 0; i < node->child_count; i++)
         classes_collect(node->children[i]);
 }
@@ -1621,9 +2242,7 @@ static ASTNode* class_lookup(const char *name) {
 
 static const char *c_backend_unsupported_builtin(const char *name) {
     static const char *const names[] = {
-        "read_file", "write_file", "append_file", "file_exists", "is_dir",
-        "mkdir", "list_dir", "remove", "rename", "env", "args", "exit",
-        "exec", "object_keys", "json_parse", "json_stringify",
+        "exec", "json_parse", "json_stringify",
         "semver_parse", "semver_compare", "semver_satisfies",
         "read_lines", "write_lines", "copy_file", "remove_tree",
         "ensure_dir", "walk", NULL
@@ -1669,34 +2288,34 @@ static char* generate_c_code(ASTNode *ast) {
 
     StringBuilder *sb = sb_create();
     if (!sb) return NULL;
-    
-    // Apply optimizations before code generation
+
     optimize_c_output(ast);
-    
-    // Generate standard headers (C99 compliant)
-    sb_append(sb, "/*\n");
-    sb_append(sb, " * Generated by SUB Language Compiler\n");
-    sb_append(sb, " * C99 Compliant Output\n");
-    sb_append(sb, " */\n\n");
-    
+    g_program_ast = ast;
+
+    sb_append(sb, "/*\n * Generated by SUB Language Compiler\n * C99 Compliant Output\n */\n\n");
     sb_append(sb, "/* Standard Library Headers */\n");
     sb_append(sb, "#include <stdio.h>\n");
     sb_append(sb, "#include <stdlib.h>\n");
     sb_append(sb, "#include <string.h>\n");
     sb_append(sb, "#include <stdbool.h>\n");
     sb_append(sb, "#include <stddef.h>\n");
-    sb_append(sb, "#include <stdint.h>\n");   /* intptr_t: see gen_elem_in */
+    sb_append(sb, "#include <stdint.h>\n");
     sb_append(sb, "#include <math.h>\n");
     sb_append(sb, "#include <ctype.h>\n");
     sb_append(sb, "#include <stdarg.h>\n");
-    sb_append(sb, "#include <stdint.h>\n\n");
-    /* Forward declarations: the array helpers are emitted before these are
-       defined, and both report a runtime error the interpreter also
-       reports. */
+    sb_append(sb, "#include <errno.h>\n\n");
+    int uses_sys = ast_uses_sys_builtin(ast);
+    if (uses_sys) {
+        sb_append(sb, "#include <sys/stat.h>\n");
+        sb_append(sb, "#ifdef _WIN32\n#include <direct.h>\n#include <io.h>\n"
+                      "#else\n#include <dirent.h>\n#include <unistd.h>\n#endif\n\n");
+    }
+    sb_append(sb, "static int g_sub_argc = 0;\n");
+    sb_append(sb, "static char **g_sub_argv = NULL;\n\n");
     sb_append(sb, "static void sub_die(const char *msg);\n");
     sb_append(sb, "static void sub_die_index(long long idx, long long count);\n");
     sb_append(sb, "static inline char* sub_strdup(const char *s);\n\n");
-    
+
     sb_append(sb, "/* Memory Management Helpers */\n");
     sb_append(sb, "#ifndef SUB_STRSAFE\n");
     sb_append(sb, "#define SUB_STRSAFE\n");
@@ -1709,34 +2328,123 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "}\n");
     sb_append(sb, "#define SUB_FREE(p) do { if (p) { free(p); (p) = NULL; } } while(0)\n");
     sb_append(sb, "#endif /* SUB_STRSAFE */\n\n");
-    
-    sb_append(sb, "/* Generic Object Structure */\n");
-    /* A real key/value object rather than a fixed bag of named fields: the
-       old struct had x/y/z/width/height/name/title and nothing else, so
-       obj[\"anything\"] either read a field that did not exist or, worse,
-       went through sub_array_get on a NULL pointer and segfaulted.
-       Values are 64-bit slots like array elements: kind 0 int/bool,
-       1 string (pointer), 2 float (bit pattern). */
+
+    sb_append(sb, "enum { GEN_VK_INT = 0, GEN_VK_FLOAT = 1, GEN_VK_STRING = 2, "
+                  "GEN_VK_BOOL = 3, GEN_VK_NULL = 4, GEN_VK_ARRAY = 5, "
+                  "GEN_VK_OBJECT = 6, GEN_VK_DYNAMIC = 7 };\n\n");
+
+    sb_append(sb, "static inline long long sub_bits(double d) "
+                  "{ long long v; memcpy(&v, &d, sizeof v); return v; }\n");
+    sb_append(sb, "static inline double sub_dbl(long long v) "
+                  "{ double d; memcpy(&d, &v, sizeof d); return d; }\n");
+    sb_append(sb, "static inline const char* sub_cstr(const char *s) "
+                  "{ return s ? s : \"null\"; }\n");
+    sb_append(sb, "static inline int sub_str_truth(const char *s) "
+                  "{ return s && *s != '\\0'; }\n");
+    sb_append(sb, "static inline int sub_strcmp(const char *a, const char *b) "
+                  "{ if (a == b) return 0; if (!a) return -1; if (!b) return 1; return strcmp(a, b); }\n");
+    sb_append(sb, "static inline char* sub_str_concat(const char *a, const char *b) {\n");
+    sb_append(sb, "    if (!a) a = \"\";\n    if (!b) b = \"\";\n");
+    sb_append(sb, "    size_t la = strlen(a), lb = strlen(b);\n");
+    sb_append(sb, "    char *out = (char*)malloc(la + lb + 1);\n");
+    sb_append(sb, "    if (!out) sub_die(\"out of memory\");\n");
+    sb_append(sb, "    memcpy(out, a, la); memcpy(out + la, b, lb); out[la + lb] = 0;\n");
+    sb_append(sb, "    return out;\n}\n\n");
+
     sb_append(sb, "typedef struct SubObjKV {\n");
     sb_append(sb, "    char *key;\n");
     sb_append(sb, "    long long val;\n");
-    sb_append(sb, "    int kind; /* 0 int/bool, 1 string, 2 float */\n");
+    sb_append(sb, "    int kind;\n");
     sb_append(sb, "} SubObjKV;\n");
     sb_append(sb, "typedef struct SubObject {\n");
     sb_append(sb, "    long long count;\n");
     sb_append(sb, "    long long capacity;\n");
     sb_append(sb, "    SubObjKV *slots;\n");
     sb_append(sb, "} SubObject;\n\n");
+    sb_append(sb, "typedef struct SubArray {\n");
+    sb_append(sb, "    long long count;\n");
+    sb_append(sb, "    long long capacity;\n");
+    sb_append(sb, "    int kind;\n");
+    sb_append(sb, "    long long *items;\n");
+    sb_append(sb, "    int *kinds;\n");
+    sb_append(sb, "} SubArray;\n\n");
+
+    sb_append(sb, "static char* sub_array_str(SubArray *a);\n");
+    sb_append(sb, "static char* sub_obj_str(SubObject *o);\n\n");
+
+    sb_append(sb, "static inline SubArray* sub_array_create(void) {\n");
+    sb_append(sb, "    SubArray *a = (SubArray*)malloc(sizeof(SubArray));\n");
+    sb_append(sb, "    if (!a) sub_die(\"out of memory\");\n");
+    sb_append(sb, "    a->count = 0; a->capacity = 8; a->kind = GEN_VK_INT;\n");
+    sb_append(sb, "    a->items = (long long*)calloc((size_t)a->capacity, sizeof(long long));\n");
+    sb_append(sb, "    a->kinds = (int*)calloc((size_t)a->capacity, sizeof(int));\n");
+    sb_append(sb, "    return a;\n}\n");
+    sb_append(sb, "static inline void sub_array_push_k(SubArray *a, int vk, long long val) {\n");
+    sb_append(sb, "    if (!a) return;\n");
+    sb_append(sb, "    if (a->count >= a->capacity) {\n");
+    sb_append(sb, "        long long ncap = a->capacity ? a->capacity * 2 : 8;\n");
+    sb_append(sb, "        a->items = (long long*)realloc(a->items, sizeof(long long) * (size_t)ncap);\n");
+    sb_append(sb, "        a->kinds = (int*)realloc(a->kinds, sizeof(int) * (size_t)ncap);\n");
+    sb_append(sb, "        a->capacity = ncap;\n    }\n");
+    sb_append(sb, "    if (a->count > 0 && a->kind != GEN_VK_DYNAMIC && vk != a->kind) a->kind = GEN_VK_DYNAMIC;\n");
+    sb_append(sb, "    else if (a->count == 0 && vk != GEN_VK_INT && a->kind == GEN_VK_INT) a->kind = vk;\n");
+    sb_append(sb, "    a->kinds[a->count] = vk;\n");
+    sb_append(sb, "    a->items[a->count++] = val;\n}\n");
+    sb_append(sb, "static inline void sub_array_push(SubArray *a, long long val) {\n");
+    sb_append(sb, "    sub_array_push_k(a, a ? (a->kind == GEN_VK_DYNAMIC ? GEN_VK_INT : a->kind) : GEN_VK_INT, val);\n}\n");
+    sb_append(sb, "static inline SubArray* sub_array_of(int kind, long long n, ...) {\n");
+    sb_append(sb, "    SubArray *a = sub_array_create();\n");
+    sb_append(sb, "    a->kind = kind;\n");
+    sb_append(sb, "    if (n > a->capacity) {\n");
+    sb_append(sb, "        a->capacity = n < 8 ? 8 : n * 2;\n");
+    sb_append(sb, "        a->items = (long long*)realloc(a->items, sizeof(long long) * (size_t)a->capacity);\n");
+    sb_append(sb, "        a->kinds = (int*)realloc(a->kinds, sizeof(int) * (size_t)a->capacity);\n    }\n");
+    sb_append(sb, "    va_list args; va_start(args, n);\n");
+    sb_append(sb, "    int ik = (kind == GEN_VK_DYNAMIC) ? GEN_VK_INT : kind;\n");
+    sb_append(sb, "    for (long long i = 0; i < n; i++) {\n");
+    sb_append(sb, "        a->kinds[a->count] = ik;\n");
+    sb_append(sb, "        a->items[a->count++] = va_arg(args, long long);\n    }\n");
+    sb_append(sb, "    va_end(args); return a;\n}\n");
+    sb_append(sb, "static inline SubArray* sub_array_of_mixed(long long n, ...) {\n");
+    sb_append(sb, "    SubArray *a = sub_array_create();\n");
+    sb_append(sb, "    a->kind = GEN_VK_DYNAMIC;\n");
+    sb_append(sb, "    if (n > a->capacity) {\n");
+    sb_append(sb, "        a->capacity = n < 8 ? 8 : n * 2;\n");
+    sb_append(sb, "        a->items = (long long*)realloc(a->items, sizeof(long long) * (size_t)a->capacity);\n");
+    sb_append(sb, "        a->kinds = (int*)realloc(a->kinds, sizeof(int) * (size_t)a->capacity);\n    }\n");
+    sb_append(sb, "    va_list args; va_start(args, n);\n");
+    sb_append(sb, "    for (long long i = 0; i < n; i++) {\n");
+    sb_append(sb, "        a->kinds[a->count] = va_arg(args, int);\n");
+    sb_append(sb, "        a->items[a->count++] = va_arg(args, long long);\n    }\n");
+    sb_append(sb, "    va_end(args); return a;\n}\n");
+    sb_append(sb, "static inline long long sub_array_pop(SubArray *a) {\n");
+    sb_append(sb, "    if (!a || a->count <= 0) sub_die(\"pop from empty array\");\n");
+    sb_append(sb, "    return a->items[--a->count];\n}\n");
+    sb_append(sb, "static void sub_die_index(long long idx, long long count) {\n");
+    sb_append(sb, "    fprintf(stderr, \"RuntimeError: array index %%lld out of bounds [0, %%lld)\\n\", idx, count);\n");
+    sb_append(sb, "    exit(70);\n}\n");
+    sb_append(sb, "static inline long long sub_array_idx(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    if (!a) sub_die(\"index of a non-array\");\n");
+    sb_append(sb, "    if (idx < 0) idx += a->count;\n");
+    sb_append(sb, "    if (idx < 0 || idx >= a->count) sub_die_index(idx, a->count);\n");
+    sb_append(sb, "    return idx;\n}\n");
+    sb_append(sb, "static inline long long sub_array_get(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    return a->items[sub_array_idx(a, idx)];\n}\n");
+    sb_append(sb, "static inline void sub_array_set_k(SubArray *a, long long idx, int vk, long long val) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    if (a->kind != GEN_VK_DYNAMIC && vk != a->kind) a->kind = GEN_VK_DYNAMIC;\n");
+    sb_append(sb, "    a->kinds[i] = vk;\n    a->items[i] = val;\n}\n");
+    sb_append(sb, "static inline void sub_array_set(SubArray *a, long long idx, long long val) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n    a->items[i] = val;\n}\n");
+    sb_append(sb, "static inline long long sub_array_len(SubArray *a) { return a ? a->count : 0; }\n\n");
+
     sb_append(sb, "static inline SubObject* sub_object_new(void) {\n");
-    sb_append(sb, "    SubObject *obj = (SubObject*)calloc(1, sizeof(SubObject));\n");
-    sb_append(sb, "    return obj;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    return (SubObject*)calloc(1, sizeof(SubObject));\n}\n");
     sb_append(sb, "static inline long long sub_obj_find(SubObject *o, const char *key) {\n");
     sb_append(sb, "    if (!o || !key) return -1;\n");
     sb_append(sb, "    for (long long i = 0; i < o->count; i++)\n");
     sb_append(sb, "        if (strcmp(o->slots[i].key, key) == 0) return i;\n");
-    sb_append(sb, "    return -1;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    return -1;\n}\n");
     sb_append(sb, "static inline void sub_obj_set(SubObject *o, const char *key, int kind, long long val) {\n");
     sb_append(sb, "    if (!o || !key) return;\n");
     sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
@@ -1744,350 +2452,312 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "        if (o->count >= o->capacity) {\n");
     sb_append(sb, "            o->capacity = o->capacity ? o->capacity * 2 : 8;\n");
     sb_append(sb, "            o->slots = (SubObjKV*)realloc(o->slots, sizeof(SubObjKV) * (size_t)o->capacity);\n");
-    sb_append(sb, "        }\n");
-    sb_append(sb, "        i = o->count++;\n");
-    sb_append(sb, "        o->slots[i].key = sub_strdup(key);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    o->slots[i].kind = kind;\n");
-    sb_append(sb, "    o->slots[i].val = val;\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "static inline long long sub_obj_len(SubObject *o) {\n");
-    sb_append(sb, "    return o ? o->count : 0;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "        }\n        i = o->count++;\n        o->slots[i].key = sub_strdup(key);\n    }\n");
+    sb_append(sb, "    o->slots[i].kind = kind;\n    o->slots[i].val = val;\n}\n");
+    sb_append(sb, "static inline long long sub_obj_len(SubObject *o) { return o ? o->count : 0; }\n");
+    sb_append(sb, "static inline int sub_obj_has(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    return sub_obj_find(o, key) >= 0;\n}\n");
+    sb_append(sb, "static inline SubArray* sub_obj_keys(SubObject *o) {\n");
+    sb_append(sb, "    SubArray *a = sub_array_create(); a->kind = GEN_VK_STRING;\n");
+    sb_append(sb, "    if (!o) return a;\n");
+    sb_append(sb, "    for (long long i = 0; i < o->count; i++)\n");
+    sb_append(sb, "        sub_array_push_k(a, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(o->slots[i].key));\n");
+    sb_append(sb, "    return a;\n}\n");
     sb_append(sb, "static inline long long sub_obj_get(SubObject *o, const char *key) {\n");
     sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
     sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
-    sb_append(sb, "    return o->slots[i].val;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    return o->slots[i].val;\n}\n");
+    sb_append(sb, "static inline int sub_obj_get_kind(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    return o->slots[i].kind;\n}\n");
+    sb_append(sb, "static inline void sub_obj_copy_slot(SubObject *dst, const char *dk, SubObject *src, const char *sk) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(src, sk);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    sub_obj_set(dst, dk, src->slots[i].kind, src->slots[i].val);\n}\n");
+    sb_append(sb, "static inline void sub_array_push_from_obj(SubArray *arr, SubObject *src, const char *sk) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(src, sk);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    sub_array_push_k(arr, src->slots[i].kind, src->slots[i].val);\n}\n");
+    sb_append(sb, "static inline void sub_array_set_from_obj(SubArray *arr, long long idx, SubObject *src, const char *sk) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(src, sk);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    sub_array_set_k(arr, idx, src->slots[i].kind, src->slots[i].val);\n}\n");
+    sb_append(sb, "static inline int sub_obj_is_null(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    int k = o->slots[i].kind;\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 1;\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING || k == GEN_VK_ARRAY || k == GEN_VK_OBJECT) return o->slots[i].val == 0;\n");
+    sb_append(sb, "    return 0;\n}\n");
+    sb_append(sb, "static inline int sub_obj_eq_str(SubObject *o, const char *key, const char *s) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    return o->slots[i].kind == GEN_VK_STRING && sub_strcmp((const char*)(intptr_t)o->slots[i].val, s) == 0;\n}\n");
+    sb_append(sb, "static inline int sub_obj_truth(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    int k = o->slots[i].kind; long long v = o->slots[i].val;\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0;\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return sub_dbl(v) != 0.0;\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) return sub_str_truth((const char*)(intptr_t)v);\n");
+    sb_append(sb, "    return v != 0;\n}\n");
+    sb_append(sb, "static inline const char* sub_obj_typeof(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    int k = sub_obj_get_kind(o, key);\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return \"float\";\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) return \"string\";\n");
+    sb_append(sb, "    if (k == GEN_VK_BOOL) return \"bool\";\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return \"null\";\n");
+    sb_append(sb, "    if (k == GEN_VK_ARRAY) return \"array\";\n");
+    sb_append(sb, "    if (k == GEN_VK_OBJECT) return \"object\";\n");
+    sb_append(sb, "    return \"int\";\n}\n");
+    sb_append(sb, "static inline long long sub_obj_to_int(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    int k = o->slots[i].kind; long long v = o->slots[i].val;\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return (long long)sub_dbl(v);\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) { const char *s = (const char*)(intptr_t)v; return s ? strtoll(s, NULL, 10) : 0; }\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0;\n    return v;\n}\n");
+    sb_append(sb, "static inline double sub_obj_to_float(SubObject *o, const char *key) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    int k = o->slots[i].kind; long long v = o->slots[i].val;\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return sub_dbl(v);\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) { const char *s = (const char*)(intptr_t)v; return s ? strtod(s, NULL) : 0.0; }\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0.0;\n    return (double)v;\n}\n");
+    sb_append(sb, "static char* sub_val_format(int kind, long long val) {\n");
+    sb_append(sb, "    char buf[64];\n");
+    sb_append(sb, "    if (kind == GEN_VK_STRING) { const char *s = (const char*)(intptr_t)val; return sub_strdup(s ? s : \"null\"); }\n");
+    sb_append(sb, "    if (kind == GEN_VK_FLOAT) { snprintf(buf, sizeof buf, \"%%g\", sub_dbl(val)); return sub_strdup(buf); }\n");
+    sb_append(sb, "    if (kind == GEN_VK_BOOL) return sub_strdup(val ? \"true\" : \"false\");\n");
+    sb_append(sb, "    if (kind == GEN_VK_NULL) return sub_strdup(\"null\");\n");
+    sb_append(sb, "    if (kind == GEN_VK_ARRAY) return sub_array_str((SubArray*)(intptr_t)val);\n");
+    sb_append(sb, "    if (kind == GEN_VK_OBJECT) return sub_obj_str((SubObject*)(intptr_t)val);\n");
+    sb_append(sb, "    snprintf(buf, sizeof buf, \"%%lld\", val); return sub_strdup(buf);\n}\n");
     sb_append(sb, "static inline char* sub_obj_gets(SubObject *o, const char *key) {\n");
     sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
     sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
-    sb_append(sb, "    if (o->slots[i].kind == 1) { const char *s = (const char*)(intptr_t)o->slots[i].val; return s ? (char*)s : (char*)\"\"; }\n");
-    sb_append(sb, "    char scratch[64];\n");
-    sb_append(sb, "    if (o->slots[i].kind == 2) { double d; memcpy(&d, &o->slots[i].val, sizeof(double)); snprintf(scratch, sizeof scratch, \"%%g\", d); return sub_strdup(scratch); }\n");
-    sb_append(sb, "    if (o->slots[i].kind == 3) return sub_strdup(o->slots[i].val ? \"true\" : \"false\");\n");
-    sb_append(sb, "    snprintf(scratch, sizeof scratch, \"%%lld\", o->slots[i].val);\n");
-    sb_append(sb, "    return sub_strdup(scratch);\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "static inline const char* sub_obj_kind_str(SubObjKV *kv, char *scratch, size_t n) {\n");
-    sb_append(sb, "    if (kv->kind == 1) { const char *s = (const char*)(intptr_t)kv->val; return s ? s : \"null\"; }\n");
-    sb_append(sb, "    if (kv->kind == 2) { double d; memcpy(&d, &kv->val, sizeof(double)); snprintf(scratch, n, \"%%g\", d); return scratch; }\n");
-    sb_append(sb, "    if (kv->kind == 0 && (kv->val == 0 || kv->val == 1)) { return kv->val ? \"true\" : \"false\"; }\n");
-    sb_append(sb, "    snprintf(scratch, n, \"%%lld\", kv->val); return scratch;\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "static inline char* sub_obj_str(SubObject *o) {\n");
+    sb_append(sb, "    return sub_val_format(o->slots[i].kind, o->slots[i].val);\n}\n");
+    sb_append(sb, "static char* sub_obj_str(SubObject *o) {\n");
     sb_append(sb, "    if (!o || o->count == 0) return sub_strdup(\"{}\");\n");
-    sb_append(sb, "    size_t cap = 64, len = 1;\n");
-    sb_append(sb, "    char *out = (char*)malloc(cap);\n");
-    sb_append(sb, "    if (!out) return sub_strdup(\"{}\");\n");
-    sb_append(sb, "    strcpy(out, \"{\");\n");
-    sb_append(sb, "    char scratch[64];\n");
+    sb_append(sb, "    size_t cap = 64, len = 1; char *out = (char*)malloc(cap); strcpy(out, \"{\");\n");
     sb_append(sb, "    for (long long i = 0; i < o->count; i++) {\n");
-    sb_append(sb, "        const char *piece = sub_obj_kind_str(&o->slots[i], scratch, sizeof scratch);\n");
+    sb_append(sb, "        char *piece = sub_val_format(o->slots[i].kind, o->slots[i].val);\n");
     sb_append(sb, "        size_t need = strlen(o->slots[i].key) + strlen(piece) + 8;\n");
     sb_append(sb, "        while (len + need > cap) { cap *= 2; out = (char*)realloc(out, cap); }\n");
     sb_append(sb, "        if (i) { strcpy(out + len, \", \"); len += 2; }\n");
     sb_append(sb, "        len += (size_t)snprintf(out + len, cap - len, \"%%s: %%s\", o->slots[i].key, piece);\n");
-    sb_append(sb, "    }\n");
+    sb_append(sb, "        free(piece);\n    }\n");
     sb_append(sb, "    while (len + 2 > cap) { cap *= 2; out = (char*)realloc(out, cap); }\n");
-    sb_append(sb, "    strcpy(out + len, \"}\");\n");
-    sb_append(sb, "    return out;\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "/* Dynamic Array Structure */\n");
-    /* Elements are 64-bit slots, not longs: a double is stored as its bit
-       pattern and a string as its pointer, so one array type carries every
-       element type SUB has. `kind` records which, because printing an array
-       is the one operation with no static type to hand. */
-    sb_append(sb, "typedef struct SubArray {\n");
-    sb_append(sb, "    long long count;\n");
-    sb_append(sb, "    long long capacity;\n");
-    sb_append(sb, "    int  kind;   /* 0 int, 1 float, 2 string, 3 bool */\n");
-    sb_append(sb, "    long long *items;\n");
-    sb_append(sb, "} SubArray;\n\n");
-    sb_append(sb, "static inline long long sub_bits(double d) "
-                  "{ long long v; memcpy(&v, &d, sizeof v); return v; }\n");
-    sb_append(sb, "static inline double sub_dbl(long long v) "
-                  "{ double d; memcpy(&d, &v, sizeof d); return d; }\n\n");
-    
-    sb_append(sb, "static inline SubArray* sub_array_create(void) {\n");
-    sb_append(sb, "    SubArray *a = (SubArray*)malloc(sizeof(SubArray));\n");
-    sb_append(sb, "    if (!a) return NULL;\n");
-    sb_append(sb, "    a->count = 0;\n");
-    sb_append(sb, "    a->capacity = 8;\n");
-    sb_append(sb, "    a->kind = 0;\n");
-    sb_append(sb, "    a->items = (long long*)malloc(sizeof(long long) * a->capacity);\n");
-    sb_append(sb, "    return a;\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "static inline SubArray* sub_array_of(int kind, long long n, ...) {\n");
-    sb_append(sb, "    SubArray *a = sub_array_create();\n");
-    sb_append(sb, "    if (!a) return NULL;\n");
-    sb_append(sb, "    a->kind = kind;\n");
-    sb_append(sb, "    if (n > a->capacity) {\n");
-    sb_append(sb, "        a->capacity = n < 8 ? 8 : n * 2;\n");
-    sb_append(sb, "        a->items = (long long*)realloc(a->items, sizeof(long long) * a->capacity);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    va_list args;\n");
-    sb_append(sb, "    va_start(args, n);\n");
-    sb_append(sb, "    for (long long i = 0; i < n; i++) {\n");
-    sb_append(sb, "        a->items[a->count++] = va_arg(args, long long);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    va_end(args);\n");
-    sb_append(sb, "    return a;\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "static inline void sub_array_push(SubArray *a, long long val) {\n");
-    sb_append(sb, "    if (!a) return;\n");
-    sb_append(sb, "    if (a->count >= a->capacity) {\n");
-    sb_append(sb, "        a->capacity = a->capacity ? a->capacity * 2 : 8;\n");
-    sb_append(sb, "        a->items = (long long*)realloc(a->items, sizeof(long long) * a->capacity);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    a->items[a->count++] = val;\n");
-    sb_append(sb, "}\n\n");
-    
-    /* Out of range and popping an empty array stop the program the way the
-       interpreter does, rather than returning 0 and carrying on. */
-    sb_append(sb, "static inline long long sub_array_pop(SubArray *a) {\n");
-    sb_append(sb, "    if (!a || a->count <= 0) sub_die(\"pop from empty array\");\n");
-    sb_append(sb, "    return a->items[--a->count];\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "static void sub_die_index(long long idx, long long count) {\n");
-    sb_append(sb, "    fprintf(stderr, \"RuntimeError: array index %%ld out of "
-                  "bounds [0, %%ld)\\n\", idx, count);\n");
-    sb_append(sb, "    exit(70);\n}\n");
-    /* A negative index counts from the end: a[-1] is the last element. */
-    sb_append(sb, "static inline long long sub_array_idx(SubArray *a, long idx) {\n");
-    sb_append(sb, "    if (!a) sub_die(\"index of a non-array\");\n");
-    sb_append(sb, "    if (idx < 0) idx += a->count;\n");
-    sb_append(sb, "    if (idx < 0 || idx >= a->count) sub_die_index(idx, a->count);\n");
-    sb_append(sb, "    return idx;\n}\n");
-    sb_append(sb, "static inline long long sub_array_get(SubArray *a, long idx) {\n");
-    sb_append(sb, "    return a->items[sub_array_idx(a, idx)];\n");
-    sb_append(sb, "}\n\n");
-    
-    /* Assigning past the end is an error, not a grow: the interpreter
-       refuses it and a backend that silently extended the array would mean
-       the same program had two different lengths. */
-    sb_append(sb, "static inline void sub_array_set(SubArray *a, long idx, long long val) {\n");
-    sb_append(sb, "    a->items[sub_array_idx(a, idx)] = val;\n");
-    sb_append(sb, "}\n\n");
-
-    /* "[a, b, c]", the interpreter's spelling, with no quotes on strings. */
-    sb_append(sb, "static char* sub_array_str(SubArray *a) {\n");
-    sb_append(sb, "    if (!a) return sub_strdup(\"[]\");\n");
-    sb_append(sb, "    size_t cap = 64, len = 1;\n");
-    sb_append(sb, "    char *out = (char*)malloc(cap);\n");
-    sb_append(sb, "    if (!out) return sub_strdup(\"[]\");\n");
-    sb_append(sb, "    strcpy(out, \"[\");\n");
-    sb_append(sb, "    for (long long i = 0; i < a->count; i++) {\n");
-    sb_append(sb, "        char buf[64];\n");
-    sb_append(sb, "        const char *piece = buf;\n");
-    sb_append(sb, "        if (a->kind == 1) snprintf(buf, sizeof buf, \"%%g\", sub_dbl(a->items[i]));\n");
-    sb_append(sb, "        else if (a->kind == 2) { piece = (const char*)(intptr_t)a->items[i];\n");
-    sb_append(sb, "                                if (!piece) piece = \"null\"; }\n");
-    sb_append(sb, "        else if (a->kind == 3) piece = a->items[i] ? \"true\" : \"false\";\n");
-    sb_append(sb, "        else snprintf(buf, sizeof buf, \"%%lld\", a->items[i]);\n");
-    sb_append(sb, "        size_t need = strlen(piece) + 4;\n");
-    sb_append(sb, "        while (len + need > cap) { cap *= 2; out = (char*)realloc(out, cap); }\n");
-    sb_append(sb, "        if (i) { strcpy(out + len, \", \"); len += 2; }\n");
-    sb_append(sb, "        strcpy(out + len, piece); len += strlen(piece);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    while (len + 2 > cap) { cap *= 2; out = (char*)realloc(out, cap); }\n");
-    sb_append(sb, "    strcpy(out + len, \"]\");\n");
-    sb_append(sb, "    return out;\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "static inline long long sub_array_len(SubArray *a) {\n");
-    sb_append(sb, "    return a ? a->count : 0;\n");
-    sb_append(sb, "}\n\n");
-    
-    sb_append(sb, "/* `kind` says how to read an element: 0 int, 1 string, 2 float, 3 bool.\n");
-    sb_append(sb, "   It used to be guessed by dereferencing the element and asking whether the\n");
-    sb_append(sb, "   first byte looked like printable ASCII, which read address 1 for the array\n");
-    sb_append(sb, "   [1, 2, 3] and crashed. The generator knows the element type, so it says so. */\n");
-    sb_append(sb, "static inline char* sub_array_join(SubArray *a, const char *sep, int kind) {\n");
-    sb_append(sb, "    if (!a || a->count == 0) return sub_strdup(\"\");\n");
+    sb_append(sb, "    strcpy(out + len, \"}\"); return out;\n}\n");
+    sb_append(sb, "static char* sub_array_format(SubArray *a, const char *open, const char *close, const char *sep, int kind_override) {\n");
+    sb_append(sb, "    if (!a || a->count == 0) return sub_str_concat(open, close);\n");
     sb_append(sb, "    if (!sep) sep = \"\";\n");
-    sb_append(sb, "    size_t sep_len = strlen(sep);\n");
-    sb_append(sb, "    size_t cap = sep_len * (size_t)(a->count - 1) + 1;\n");
+    sb_append(sb, "    size_t open_len = strlen(open), close_len = strlen(close), sep_len = strlen(sep);\n");
     sb_append(sb, "    char **parts = (char**)malloc(sizeof(char*) * (size_t)a->count);\n");
-    sb_append(sb, "    char scratch[64];\n");
+    sb_append(sb, "    size_t total = open_len + close_len + sep_len * (size_t)(a->count - 1) + 1;\n");
     sb_append(sb, "    for (long long i = 0; i < a->count; i++) {\n");
-    sb_append(sb, "        const char *piece;\n");
-    sb_append(sb, "        if (kind == 1) piece = (const char*)a->items[i] ? (const char*)a->items[i] : \"\";\n");
-    sb_append(sb, "        else if (kind == 2) { double d; memcpy(&d, &a->items[i], sizeof(double));\n");
-    sb_append(sb, "                              snprintf(scratch, sizeof(scratch), \"%%g\", d); piece = scratch; }\n");
-    sb_append(sb, "        else if (kind == 3) piece = a->items[i] ? \"true\" : \"false\";\n");
-    sb_append(sb, "        else { snprintf(scratch, sizeof(scratch), \"%%lld\", a->items[i]); piece = scratch; }\n");
-    sb_append(sb, "        parts[i] = sub_strdup(piece);\n");
-    sb_append(sb, "        cap += strlen(parts[i]);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    char *res = (char*)malloc(cap);\n");
-    sb_append(sb, "    res[0] = 0;\n");
-    sb_append(sb, "    char *w = res;\n");
+    sb_append(sb, "        int k = (a->kind == GEN_VK_DYNAMIC || kind_override == GEN_VK_DYNAMIC) ? a->kinds[i]\n");
+    sb_append(sb, "              : (kind_override >= 0 ? kind_override : a->kind);\n");
+    sb_append(sb, "        parts[i] = sub_val_format(k, a->items[i]);\n        total += strlen(parts[i]);\n    }\n");
+    sb_append(sb, "    char *res = (char*)malloc(total); char *w = res;\n");
+    sb_append(sb, "    memcpy(w, open, open_len); w += open_len;\n");
     sb_append(sb, "    for (long long i = 0; i < a->count; i++) {\n");
     sb_append(sb, "        if (i > 0) { memcpy(w, sep, sep_len); w += sep_len; }\n");
-    sb_append(sb, "        size_t n = strlen(parts[i]);\n");
-    sb_append(sb, "        memcpy(w, parts[i], n); w += n;\n");
-    sb_append(sb, "        free(parts[i]);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    *w = 0;\n");
-    sb_append(sb, "    free(parts);\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "\n");
-    sb_append(sb, "/* String Methods */\n");
-    /* Integer division by zero is undefined behaviour in C and arrives as
-       SIGFPE. SUB reports the interpreter's runtime error and exits 70. */
+    sb_append(sb, "        size_t n = strlen(parts[i]); memcpy(w, parts[i], n); w += n; free(parts[i]);\n    }\n");
+    sb_append(sb, "    memcpy(w, close, close_len); w[close_len] = 0;\n");
+    sb_append(sb, "    free(parts); return res;\n}\n");
+    sb_append(sb, "static char* sub_array_str(SubArray *a) { return sub_array_format(a, \"[\", \"]\", \", \", GEN_VK_DYNAMIC); }\n");
+    sb_append(sb, "static inline char* sub_array_join(SubArray *a, const char *sep, int kind) { return sub_array_format(a, \"\", \"\", sep, kind); }\n");
+    sb_append(sb, "static inline void sub_obj_compound_add(SubObject *o, const char *key, int rkind, long long rval) {\n");
+    sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
+    sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
+    sb_append(sb, "    int lk = o->slots[i].kind; long long lv = o->slots[i].val;\n");
+    sb_append(sb, "    if (lk == GEN_VK_STRING || rkind == GEN_VK_STRING) {\n");
+    sb_append(sb, "        char *ls = sub_val_format(lk, lv); char *rs = sub_val_format(rkind, rval);\n");
+    sb_append(sb, "        char *nv = sub_str_concat(ls, rs); free(ls); free(rs);\n");
+    sb_append(sb, "        sub_obj_set(o, key, GEN_VK_STRING, (long long)(intptr_t)nv);\n");
+    sb_append(sb, "    } else if (lk == GEN_VK_FLOAT || rkind == GEN_VK_FLOAT) {\n");
+    sb_append(sb, "        double ld = (lk == GEN_VK_FLOAT) ? sub_dbl(lv) : (double)lv;\n");
+    sb_append(sb, "        double rd = (rkind == GEN_VK_FLOAT) ? sub_dbl(rval) : (double)rval;\n");
+    sb_append(sb, "        sub_obj_set(o, key, GEN_VK_FLOAT, sub_bits(ld + rd));\n");
+    sb_append(sb, "    } else { sub_obj_set(o, key, GEN_VK_INT, lv + rval); }\n}\n\n");
+
+    sb_append(sb, "/* String & Math Methods */\n");
     sb_append(sb, "static void sub_die(const char *msg) {\n");
-    sb_append(sb, "    fprintf(stderr, \"RuntimeError: %%s\\n\", msg);\n");
-    sb_append(sb, "    exit(70);\n}\n");
+    sb_append(sb, "    fprintf(stderr, \"RuntimeError: %%s\\n\", msg);\n    exit(70);\n}\n");
     sb_append(sb, "static inline long long sub_idiv(long long a, long long b) {\n");
-    sb_append(sb, "    if (b == 0) sub_die(\"division by zero\");\n");
-    sb_append(sb, "    return a / b;\n}\n");
+    sb_append(sb, "    if (b == 0) sub_die(\"division by zero\"); return a / b;\n}\n");
     sb_append(sb, "static inline long long sub_mod(long long a, long long b) {\n");
-    sb_append(sb, "    if (b == 0) sub_die(\"modulo by zero\");\n");
-    sb_append(sb, "    return a %% b;\n}\n");
+    sb_append(sb, "    if (b == 0) sub_die(\"modulo by zero\"); return a %% b;\n}\n");
     sb_append(sb, "static inline double sub_fdiv(double a, double b) {\n");
-    sb_append(sb, "    if (b == 0) sub_die(\"division by zero\");\n");
-    sb_append(sb, "    return a / b;\n}\n");
+    sb_append(sb, "    if (b == 0) sub_die(\"division by zero\"); return a / b;\n}\n");
     sb_append(sb, "static inline double sub_fmod(double a, double b) {\n");
-    sb_append(sb, "    if (b == 0) sub_die(\"modulo by zero\");\n");
-    sb_append(sb, "    return fmod(a, b);\n}\n");
+    sb_append(sb, "    if (b == 0) sub_die(\"modulo by zero\"); return fmod(a, b);\n}\n");
+    sb_append(sb, "static inline long long sub_ipow(long long base, long long exp) {\n");
+    sb_append(sb, "    if (exp < 0) return 0;\n");
+    sb_append(sb, "    long long res = 1; unsigned long long e = (unsigned long long)exp;\n");
+    sb_append(sb, "    unsigned long long b = (unsigned long long)base;\n");
+    sb_append(sb, "    while (e) { if (e & 1) res = (long long)((unsigned long long)res * b); e >>= 1; if (e) b *= b; }\n");
+    sb_append(sb, "    return res;\n}\n");
+    sb_append(sb, "static inline long long sub_shl(long long a, long long b) {\n");
+    sb_append(sb, "    if ((unsigned long long)b >= 64ULL) sub_die(\"shift count out of range [0, 64)\");\n");
+    sb_append(sb, "    return (long long)((unsigned long long)a << b);\n}\n");
+    sb_append(sb, "static inline long long sub_shr(long long a, long long b) {\n");
+    sb_append(sb, "    if ((unsigned long long)b >= 64ULL) sub_die(\"shift count out of range [0, 64)\");\n");
+    sb_append(sb, "    return a >> b;\n}\n");
     sb_append(sb, "static inline long long sub_min_i(long long a, long long b) { return a < b ? a : b; }\n");
     sb_append(sb, "static inline long long sub_max_i(long long a, long long b) { return a > b ? a : b; }\n");
-    sb_append(sb, "static inline long long sub_str_len(const char *s) { return s ? (long)strlen(s) : 0; }\n");
+    sb_append(sb, "static inline long long sub_str_len(const char *s) { return s ? (long long)strlen(s) : 0; }\n");
     sb_append(sb, "static inline char* sub_str_upper(const char *s) {\n");
-    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n");
-    sb_append(sb, "    char *res = sub_strdup(s);\n");
-    sb_append(sb, "    for (char *p = res; *p; p++) *p = (char)toupper((unsigned char)*p);\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n    char *res = sub_strdup(s);\n");
+    sb_append(sb, "    for (char *p = res; *p; p++) *p = (char)toupper((unsigned char)*p);\n    return res;\n}\n");
     sb_append(sb, "static inline char* sub_str_lower(const char *s) {\n");
-    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n");
-    sb_append(sb, "    char *res = sub_strdup(s);\n");
-    sb_append(sb, "    for (char *p = res; *p; p++) *p = (char)tolower((unsigned char)*p);\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n    char *res = sub_strdup(s);\n");
+    sb_append(sb, "    for (char *p = res; *p; p++) *p = (char)tolower((unsigned char)*p);\n    return res;\n}\n");
     sb_append(sb, "static inline void sub_runtime_error(const char *fmt, long long a, long long b) {\n");
-    sb_append(sb, "    fflush(stdout);\n");
-    sb_append(sb, "    fprintf(stderr, fmt, a, b);\n");
-    sb_append(sb, "    fputc(10, stderr);\n");
-    sb_append(sb, "    exit(70);\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "/* [start, end) with the interpreter's clamping: a negative bound is 0, a\n");
-    sb_append(sb, "   bound past the end is the length, and a start past the end collapses to\n");
-    sb_append(sb, "   it. Every one of those cases is reachable from user arithmetic. */\n");
+    sb_append(sb, "    fflush(stdout);\n    fprintf(stderr, fmt, a, b);\n    fputc(10, stderr);\n    exit(70);\n}\n");
     sb_append(sb, "static inline char* sub_str_substring(const char *s, long long start, long long end) {\n");
-    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n");
-    sb_append(sb, "    long long len = (long)strlen(s);\n");
-    sb_append(sb, "    if (start < 0) start = 0;\n");
-    sb_append(sb, "    if (end < 0) end = 0;\n");
-    sb_append(sb, "    if (start > len) start = len;\n");
-    sb_append(sb, "    if (end > len) end = len;\n");
+    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n    long long len = (long long)strlen(s);\n");
+    sb_append(sb, "    if (start < 0) start = 0;\n    if (end < 0) end = 0;\n");
+    sb_append(sb, "    if (start > len) start = len;\n    if (end > len) end = len;\n");
     sb_append(sb, "    if (start > end) start = end;\n");
-    sb_append(sb, "    long long n = end - start;\n");
-    sb_append(sb, "    char *res = (char*)malloc((size_t)n + 1);\n");
-    sb_append(sb, "    memcpy(res, s + start, (size_t)n);\n");
-    sb_append(sb, "    res[n] = 0;\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    long long n = end - start;\n    char *res = (char*)malloc((size_t)n + 1);\n");
+    sb_append(sb, "    memcpy(res, s + start, (size_t)n);\n    res[n] = 0;\n    return res;\n}\n");
     sb_append(sb, "static inline char* sub_str_substring_from(const char *s, long long start) {\n");
-    sb_append(sb, "    return sub_str_substring(s, start, s ? (long long)strlen(s) : 0);\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "/* strtok is the wrong tool and was the bug here: it treats the separator as\n");
-    sb_append(sb, "   a set of characters, collapses runs of them, and drops empty fields, so\n");
-    sb_append(sb, "   split(\"a,,b\", \",\") came back with two elements instead of three. The\n");
-    sb_append(sb, "   separator is one string, every field is kept, and the result always has\n");
-    sb_append(sb, "   at least one element. An empty separator splits into characters. */\n");
+    sb_append(sb, "    return sub_str_substring(s, start, s ? (long long)strlen(s) : 0);\n}\n");
     sb_append(sb, "static inline SubArray* sub_str_split(const char *s, const char *sep) {\n");
-    sb_append(sb, "    SubArray *arr = sub_array_create();\n");
-    sb_append(sb, "    if (!s) { sub_array_push(arr, (long long)(intptr_t)sub_strdup(\"\")); return arr; }\n");
-    sb_append(sb, "    if (!sep || !*sep) {\n");
-    sb_append(sb, "        for (long long i = 0; s[i]; i++) {\n");
+    sb_append(sb, "    SubArray *arr = sub_array_create();\n    arr->kind = GEN_VK_STRING;\n");
+    sb_append(sb, "    if (!s) { sub_array_push_k(arr, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(\"\")); return arr; }\n");
+    sb_append(sb, "    if (!sep || !*sep) {\n        for (long long i = 0; s[i]; i++) {\n");
     sb_append(sb, "            char ch[2]; ch[0] = s[i]; ch[1] = 0;\n");
-    sb_append(sb, "            sub_array_push(arr, (long long)(intptr_t)sub_strdup(ch));\n");
-    sb_append(sb, "        }\n");
-    sb_append(sb, "        return arr;\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    size_t sep_len = strlen(sep);\n");
-    sb_append(sb, "    const char *p = s;\n");
-    sb_append(sb, "    for (;;) {\n");
+    sb_append(sb, "            sub_array_push_k(arr, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(ch));\n        }\n        return arr;\n    }\n");
+    sb_append(sb, "    size_t sep_len = strlen(sep);\n    const char *p = s;\n    for (;;) {\n");
     sb_append(sb, "        const char *next = strstr(p, sep);\n");
     sb_append(sb, "        size_t n = next ? (size_t)(next - p) : strlen(p);\n");
-    sb_append(sb, "        char *part = (char*)malloc(n + 1);\n");
-    sb_append(sb, "        memcpy(part, p, n);\n");
-    sb_append(sb, "        part[n] = 0;\n");
-    sb_append(sb, "        sub_array_push(arr, (long long)(intptr_t)part);\n");
-    sb_append(sb, "        if (!next) break;\n");
-    sb_append(sb, "        p = next + sep_len;\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    return arr;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "        char *part = (char*)malloc(n + 1);\n        memcpy(part, p, n);\n        part[n] = 0;\n");
+    sb_append(sb, "        sub_array_push_k(arr, GEN_VK_STRING, (long long)(intptr_t)part);\n");
+    sb_append(sb, "        if (!next) break;\n        p = next + sep_len;\n    }\n    return arr;\n}\n");
     sb_append(sb, "static inline int sub_str_contains(const char *s, const char *sub) {\n");
-    sb_append(sb, "    if (!s || !sub) return 0;\n");
-    sb_append(sb, "    return strstr(s, sub) != NULL;\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "/* Sized to the result rather than written into a fixed buffer: the old\n");
-    sb_append(sb, "   4096-byte array silently truncated a longer string and overflowed on a\n");
-    sb_append(sb, "   replacement that grew it. */\n");
+    sb_append(sb, "    if (!s || !sub) return 0;\n    return strstr(s, sub) != NULL;\n}\n");
     sb_append(sb, "static inline char* sub_str_replace(const char *s, const char *old_sub, const char *new_sub) {\n");
-    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n");
-    sb_append(sb, "    if (!old_sub || !*old_sub) return sub_strdup(s);\n");
+    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n    if (!old_sub || !*old_sub) return sub_strdup(s);\n");
     sb_append(sb, "    if (!new_sub) new_sub = \"\";\n");
-    sb_append(sb, "    size_t old_len = strlen(old_sub), new_len = strlen(new_sub);\n");
-    sb_append(sb, "    size_t count = 0;\n");
+    sb_append(sb, "    size_t old_len = strlen(old_sub), new_len = strlen(new_sub);\n    size_t count = 0;\n");
     sb_append(sb, "    for (const char *p = s; (p = strstr(p, old_sub)) != NULL; p += old_len) count++;\n");
     sb_append(sb, "    size_t size = strlen(s) + count * (new_len > old_len ? new_len - old_len : 0) + 1;\n");
-    sb_append(sb, "    char *res = (char*)malloc(size);\n");
-    sb_append(sb, "    char *w = res;\n");
+    sb_append(sb, "    char *res = (char*)malloc(size);\n    char *w = res;\n");
     sb_append(sb, "    for (const char *p = s; *p; ) {\n");
-    sb_append(sb, "        if (strncmp(p, old_sub, old_len) == 0) {\n");
-    sb_append(sb, "            memcpy(w, new_sub, new_len); w += new_len; p += old_len;\n");
-    sb_append(sb, "        } else *w++ = *p++;\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    *w = 0;\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "        if (strncmp(p, old_sub, old_len) == 0) { memcpy(w, new_sub, new_len); w += new_len; p += old_len; }\n");
+    sb_append(sb, "        else *w++ = *p++;\n    }\n    *w = 0;\n    return res;\n}\n");
     sb_append(sb, "static inline char* sub_str_trim(const char *s) {\n");
-    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n");
-    sb_append(sb, "    while (isspace((unsigned char)*s)) s++;\n");
-    sb_append(sb, "    if (*s == '\\0') return sub_strdup(\"\");\n");
-    sb_append(sb, "    const char *end = s + strlen(s) - 1;\n");
-    sb_append(sb, "    while (end > s && isspace((unsigned char)*end)) end--;\n");
-    sb_append(sb, "    long long len = (long)(end - s + 1);\n");
-    sb_append(sb, "    char *res = (char*)malloc(len + 1);\n");
-    sb_append(sb, "    memcpy(res, s, len);\n");
-    sb_append(sb, "    res[len] = '\\0';\n");
-    sb_append(sb, "    return res;\n");
-    sb_append(sb, "}\n");
+    sb_append(sb, "    if (!s) return sub_strdup(\"\");\n    while (isspace((unsigned char)*s)) s++;\n");
+    sb_append(sb, "    if (*s == '\\0') return sub_strdup(\"\");\n    const char *end = s + strlen(s) - 1;\n");
+    sb_append(sb, "    while (end > s && isspace((unsigned char)*end)) end--;\n    long long len = (long long)(end - s + 1);\n");
+    sb_append(sb, "    char *res = (char*)malloc((size_t)len + 1);\n    memcpy(res, s, (size_t)len);\n    res[len] = '\\0';\n    return res;\n}\n");
     sb_append(sb, "static inline char* sub_str_char_at(const char *s, long long idx) {\n");
-    sb_append(sb, "    long long len = s ? (long)strlen(s) : 0;\n");
-    sb_append(sb, "    if (idx < 0) idx += len;\n");
-    sb_append(sb, "    if (idx < 0 || idx >= len)\n");
-    sb_append(sb, "        sub_runtime_error(\"RuntimeError: char_at(%ld) out of range [0, %ld)\", idx, len);\n");
-    sb_append(sb, "    char ch[2]; ch[0] = s[idx]; ch[1] = 0;\n");
-    sb_append(sb, "    return sub_strdup(ch);\n");
-    sb_append(sb, "}\n\n");
-    
+    sb_append(sb, "    long long len = s ? (long long)strlen(s) : 0;\n    if (idx < 0) idx += len;\n");
+    sb_append(sb, "    if (idx < 0 || idx >= len)\n        sub_runtime_error(\"RuntimeError: char_at(%%lld) out of range [0, %%lld)\", idx, len);\n");
+    sb_append(sb, "    char ch[2]; ch[0] = s[idx]; ch[1] = 0;\n    return sub_strdup(ch);\n}\n\n");
+
     sb_append(sb, "/* Built-in Functions */\n");
     sb_append(sb, "static inline char* sub_input(const char* prompt) {\n");
-    sb_append(sb, "    if (prompt) printf(\"%%s\", prompt);\n");
-    sb_append(sb, "    char buf[1024];\n");
+    sb_append(sb, "    if (prompt) printf(\"%%s\", prompt);\n    char buf[1024];\n");
     sb_append(sb, "    if (fgets(buf, sizeof(buf), stdin)) {\n");
-    sb_append(sb, "        size_t len = strlen(buf);\n");
-    sb_append(sb, "        if (len > 0 && buf[len-1] == '\\n') buf[len-1] = '\\0';\n");
-    sb_append(sb, "        if (len > 1 && buf[len-2] == '\\r') buf[len-2] = '\\0';\n");
-    sb_append(sb, "        return sub_strdup(buf);\n");
-    sb_append(sb, "    }\n");
-    sb_append(sb, "    return sub_strdup(\"\");\n");
-    sb_append(sb, "}\n");
-    sb_append(sb, "static inline double sub_float_from_str(const char* s) { return s ? atof(s) : 0.0; }\n");
-    sb_append(sb, "static inline long long sub_int_from_str(const char* s) { return s ? atol(s) : 0; }\n");
+    sb_append(sb, "        size_t len = strlen(buf);\n        if (len > 0 && buf[len-1] == '\\n') buf[len-1] = '\\0';\n");
+    sb_append(sb, "        if (len > 1 && buf[len-2] == '\\r') buf[len-2] = '\\0';\n        return sub_strdup(buf);\n    }\n    return sub_strdup(\"\");\n}\n");
+    sb_append(sb, "static inline double sub_float_from_str(const char* s) { return s ? strtod(s, NULL) : 0.0; }\n");
+    sb_append(sb, "static inline long long sub_int_from_str(const char* s) { return s ? strtoll(s, NULL, 10) : 0; }\n");
     sb_append(sb, "static inline char* sub_str_from_long(long long v) { char buf[64]; snprintf(buf, sizeof(buf), \"%%lld\", v); return sub_strdup(buf); }\n");
-    sb_append(sb, "static inline char* sub_str_from_double(double v) { char buf[64]; snprintf(buf, sizeof(buf), \"%%g\", v); return sub_strdup(buf); }\n\n");
+    sb_append(sb, "static inline char* sub_str_from_double(double v) { char buf[64]; snprintf(buf, sizeof(buf), \"%%g\", v); return sub_strdup(buf); }\n");
+    sb_append(sb, "static inline long long sub_ord(const char *s) {\n");
+    sb_append(sb, "    if (!s || s[0] == '\\0') sub_die(\"ord expects a non-empty string\");\n");
+    sb_append(sb, "    return (long long)(unsigned char)s[0];\n}\n");
+    sb_append(sb, "static inline char* sub_chr(long long code) {\n");
+    sb_append(sb, "    if (code < 0 || code > 255) sub_die(\"chr out of byte range [0, 255]\");\n");
+    sb_append(sb, "    char buf[2]; buf[0] = (char)(unsigned char)code; buf[1] = 0;\n    return sub_strdup(buf);\n}\n");
+    sb_append(sb, "static inline SubArray* sub_args(void) {\n");
+    sb_append(sb, "    SubArray *a = sub_array_create(); a->kind = GEN_VK_STRING;\n");
+    sb_append(sb, "    for (int i = 1; i < g_sub_argc; i++)\n");
+    sb_append(sb, "        sub_array_push_k(a, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(g_sub_argv[i]));\n");
+    sb_append(sb, "    return a;\n}\n");
+    sb_append(sb, "static inline char* sub_env(const char *name) {\n");
+    sb_append(sb, "    const char *v = name ? getenv(name) : NULL;\n    return sub_strdup(v ? v : \"\");\n}\n\n");
+
+    if (uses_sys) {
+        sb_append(sb, "static char* sub_read_file_raw(const char *path, size_t *out_len) {\n");
+        sb_append(sb, "    if (!path) return NULL;\n    FILE *f = fopen(path, \"rb\");\n    if (!f) return NULL;\n");
+        sb_append(sb, "    size_t cap = 4096, len = 0; char *buf = (char*)malloc(cap);\n    if (!buf) { fclose(f); return NULL; }\n");
+        sb_append(sb, "    for (;;) {\n");
+        sb_append(sb, "        if (len + 1 >= cap) { cap *= 2; char *nb = (char*)realloc(buf, cap); if (!nb) { free(buf); fclose(f); return NULL; } buf = nb; }\n");
+        sb_append(sb, "        size_t n = fread(buf + len, 1, cap - len - 1, f);\n        len += n;\n        if (n == 0) break;\n    }\n");
+        sb_append(sb, "    fclose(f); buf[len] = 0;\n    if (out_len) *out_len = len;\n    return buf;\n}\n");
+        sb_append(sb, "static inline char* sub_read_file(const char *path) { return sub_read_file_raw(path, NULL); }\n");
+        sb_append(sb, "static inline long long sub_write_file(const char *path, const char *content, int append) {\n");
+        sb_append(sb, "    if (!path) sub_die(\"write_file needs a path\");\n    if (!content) content = \"\";\n");
+        sb_append(sb, "    FILE *f = fopen(path, append ? \"ab\" : \"wb\");\n    if (!f) sub_die(\"cannot open file for write\");\n");
+        sb_append(sb, "    size_t len = strlen(content);\n    size_t wrote = len ? fwrite(content, 1, len, f) : 0;\n");
+        sb_append(sb, "    int bad = ferror(f) || wrote != len;\n    fclose(f);\n    if (bad) sub_die(\"write failed\");\n");
+        sb_append(sb, "    return (long long)wrote;\n}\n");
+        sb_append(sb, "static inline SubArray* sub_read_bytes(const char *path) {\n");
+        sb_append(sb, "    size_t len = 0; char *data = sub_read_file_raw(path, &len);\n    if (!data) return NULL;\n");
+        sb_append(sb, "    SubArray *a = sub_array_create(); a->kind = GEN_VK_INT;\n");
+        sb_append(sb, "    for (size_t i = 0; i < len; i++) sub_array_push_k(a, GEN_VK_INT, (long long)(unsigned char)data[i]);\n");
+        sb_append(sb, "    free(data); return a;\n}\n");
+        sb_append(sb, "static inline long long sub_write_bytes(const char *path, SubArray *a) {\n");
+        sb_append(sb, "    if (!path || !a) sub_die(\"write_bytes needs a path and byte array\");\n");
+        sb_append(sb, "    size_t len = (size_t)a->count;\n    unsigned char *buf = len ? (unsigned char*)malloc(len) : NULL;\n");
+        sb_append(sb, "    for (size_t i = 0; i < len; i++) {\n");
+        sb_append(sb, "        long long b = a->items[i];\n");
+        sb_append(sb, "        if (b < 0 || b > 255) { free(buf); sub_die(\"write_bytes: byte out of range [0, 255]\"); }\n");
+        sb_append(sb, "        buf[i] = (unsigned char)b;\n    }\n");
+        sb_append(sb, "    FILE *f = fopen(path, \"wb\");\n    if (!f) { free(buf); sub_die(\"write_bytes: cannot open file\"); }\n");
+        sb_append(sb, "    size_t wrote = len ? fwrite(buf, 1, len, f) : 0;\n    int bad = ferror(f) || wrote != len;\n");
+        sb_append(sb, "    fclose(f); free(buf);\n    if (bad) sub_die(\"write_bytes: write failed\");\n    return (long long)wrote;\n}\n");
+        sb_append(sb, "static inline int sub_file_exists(const char *path, int need_dir) {\n");
+        sb_append(sb, "    struct stat st;\n    int ok = path && stat(path, &st) == 0;\n");
+        sb_append(sb, "    return need_dir ? (ok && S_ISDIR(st.st_mode)) : ok;\n}\n");
+        sb_append(sb, "static inline int sub_mkdir(const char *path) {\n");
+        sb_append(sb, "    if (!path || !*path) sub_die(\"mkdir: empty path\");\n");
+        sb_append(sb, "    char *tmp = sub_strdup(path); size_t n = strlen(tmp);\n");
+        sb_append(sb, "    while (n > 1 && (tmp[n-1] == '/' || tmp[n-1] == '\\\\')) tmp[--n] = 0;\n");
+        sb_append(sb, "    for (char *p = tmp + 1; *p; p++) {\n");
+        sb_append(sb, "        if (*p != '/' && *p != '\\\\') continue;\n        char sv = *p; *p = 0;\n");
+        sb_append(sb, "#ifdef _WIN32\n        if (tmp[0] && _mkdir(tmp) != 0 && errno != EEXIST) { *p = sv; free(tmp); sub_die(\"mkdir failed\"); }\n");
+        sb_append(sb, "#else\n        if (tmp[0] && mkdir(tmp, 0777) != 0 && errno != EEXIST) { *p = sv; free(tmp); sub_die(\"mkdir failed\"); }\n#endif\n");
+        sb_append(sb, "        *p = sv;\n    }\n");
+        sb_append(sb, "#ifdef _WIN32\n    int rc = _mkdir(tmp);\n#else\n    int rc = mkdir(tmp, 0777);\n#endif\n");
+        sb_append(sb, "    free(tmp);\n    if (rc != 0 && errno != EEXIST) sub_die(\"mkdir failed\");\n    return 1;\n}\n");
+        sb_append(sb, "static int sub_cmp_cstr(const void *a, const void *b) {\n");
+        sb_append(sb, "    const char *sa = (const char*)(intptr_t)*(const long long*)a;\n");
+        sb_append(sb, "    const char *sbv = (const char*)(intptr_t)*(const long long*)b;\n");
+        sb_append(sb, "    return strcmp(sa ? sa : \"\", sbv ? sbv : \"\");\n}\n");
+        sb_append(sb, "static inline SubArray* sub_list_dir(const char *path) {\n");
+        sb_append(sb, "    SubArray *a = sub_array_create(); a->kind = GEN_VK_STRING;\n");
+        sb_append(sb, "    if (!path) sub_die(\"list_dir needs a path\");\n");
+        sb_append(sb, "#ifdef _WIN32\n    char pat[4096]; snprintf(pat, sizeof pat, \"%%s\\\\*\", path);\n");
+        sb_append(sb, "    struct _finddata_t it; intptr_t h = _findfirst(pat, &it);\n    if (h == -1) sub_die(\"list_dir failed\");\n");
+        sb_append(sb, "    do { if (strcmp(it.name, \".\") && strcmp(it.name, \"..\")) sub_array_push_k(a, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(it.name)); } while (_findnext(h, &it) == 0);\n");
+        sb_append(sb, "    _findclose(h);\n#else\n    DIR *d = opendir(path); if (!d) sub_die(\"list_dir failed\");\n");
+        sb_append(sb, "    struct dirent *e;\n    while ((e = readdir(d)) != NULL)\n");
+        sb_append(sb, "        if (strcmp(e->d_name, \".\") && strcmp(e->d_name, \"..\"))\n");
+        sb_append(sb, "            sub_array_push_k(a, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(e->d_name));\n");
+        sb_append(sb, "    closedir(d);\n#endif\n");
+        sb_append(sb, "    if (a->count > 1) qsort(a->items, (size_t)a->count, sizeof(long long), sub_cmp_cstr);\n");
+        sb_append(sb, "    return a;\n}\n");
+        sb_append(sb, "static inline int sub_remove(const char *path) {\n");
+        sb_append(sb, "    if (!path) return 0;\n");
+        sb_append(sb, "#ifdef _WIN32\n    int rc = _rmdir(path);\n#else\n    int rc = rmdir(path);\n#endif\n");
+        sb_append(sb, "    if (rc != 0 && (errno == ENOTDIR || errno == EINVAL)) rc = remove(path);\n");
+        sb_append(sb, "    if (rc != 0 && errno == ENOENT) return 0;\n    if (rc != 0) sub_die(\"remove failed\");\n    return 1;\n}\n");
+        sb_append(sb, "static inline int sub_rename(const char *src, const char *dst) {\n");
+        sb_append(sb, "    if (!src || !dst || rename(src, dst) != 0) sub_die(\"rename failed\");\n    return 1;\n}\n");
+        sb_append(sb, "static inline int sub_chmod(const char *path, long long mode) {\n");
+        sb_append(sb, "    if (!path) sub_die(\"chmod: null path\");\n");
+        sb_append(sb, "#ifdef _WIN32\n    int rc = _chmod(path, (int)mode);\n#else\n    int rc = chmod(path, (mode_t)mode);\n#endif\n");
+        sb_append(sb, "    if (rc != 0) sub_die(\"chmod failed\");\n    return 1;\n}\n\n");
+    }
+
     sb_append(sb, "static inline uint32_t sub_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }\n");
     sb_append(sb, "static char* sub_sha256(const char* input) {\n");
     sb_append(sb, "    static const uint32_t k[64] = {");
@@ -2215,17 +2885,29 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "#endif\n\n");
     }
     
-    /* Pass 1: the top-level variables, declared at file scope so that the
-       functions below can name them. Uninitialized: C wants a constant
-       expression here, and a top-level `let` may be initialized by anything,
-       so the initializer stays in main() where it was written. */
+    /* Pass 1: top-level variables at file scope. */
     globals_collect(&g_globals, ast);
     for (int i = 0; i < g_globals.count; i++) {
         if (!globals_is_first(&g_globals, i)) continue;
-    ASTNode *d = g_globals.decls[i];
-        sb_append(sb, "static %s%s;\n", c_decl_type(d), d->value);
+        ASTNode *d = g_globals.decls[i];
+        char id_buf[128];
+        const char *gname = sanitize_c_identifier(d->value, id_buf, sizeof(id_buf));
+        sb_append(sb, "static %s%s;\n", c_decl_type(d), gname);
     }
     if (g_globals.count > 0) sb_append(sb, "\n");
+
+    /* Pass 1.5: forward prototypes so mutually recursive functions compile in C. */
+    if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
+        for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
+            if (stmt->type == AST_FUNCTION_DECL) {
+                ASTNode *prev_fn = infer_enter_function(stmt);
+                emit_c_fn_signature(sb, stmt);
+                sb_append(sb, ";\n");
+                infer_enter_function(prev_fn);
+            }
+        }
+        sb_append(sb, "\n");
+    }
 
     /* Pass 2: Generate function declarations at file scope */
     if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
@@ -2237,9 +2919,9 @@ static char* generate_c_code(ASTNode *ast) {
     }
     
     /* Pass 3: Wrap non-function top-level statements in main() */
-    sb_append(sb, "int main(int argc, char *argv[]) {\n");
-    sb_append(sb, "    (void)argc;\n");
-    sb_append(sb, "    (void)argv;\n");
+    sb_append(sb, "int main(int sub_c_argc, char *sub_c_argv[]) {\n");
+    sb_append(sb, "    g_sub_argc = sub_c_argc;\n");
+    sb_append(sb, "    g_sub_argv = sub_c_argv;\n");
     
     if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
@@ -2251,6 +2933,7 @@ static char* generate_c_code(ASTNode *ast) {
     
     sb_append(sb, "    return EXIT_SUCCESS;\n");
     sb_append(sb, "}\n");
+    g_program_ast = NULL;
     
     return sb_to_string(sb);
 }

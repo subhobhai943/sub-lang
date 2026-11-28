@@ -42,6 +42,7 @@
 #include <direct.h>
 #include <io.h>
 #define mkdir(path, mode) _mkdir(path)
+#define chmod _chmod
 #define rmdir _rmdir
 #define stat _stat
 #define S_ISDIR(mode) (((mode) & _S_IFDIR) != 0)
@@ -271,10 +272,10 @@ static void interp_stack_guard_init(void) {
     if (limit == 0) limit = (size_t)1 << 20;  /* Windows default: 1 MiB */
 #ifndef _WIN32
     struct rlimit rl;
-    if (getrlimit(RLIMIT_STACK, &rl) == 0 &&
+    if (g_thread_stack_size == 0 && getrlimit(RLIMIT_STACK, &rl) == 0 &&
         rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0)
         limit = (size_t)rl.rlim_cur;
-    else
+    else if (g_thread_stack_size == 0)
         limit = (size_t)8 << 20;
 #endif
     /* Spend at most half the stack so the error is reported well before the
@@ -328,12 +329,14 @@ static SubVal make_str(const char *s) {
 static SubVal make_array_val(void) {
     SubVal r = {VAL_ARRAY, {.arr = NULL}, NULL};
     r.arr = calloc(1, sizeof(SubArray));
+    if (r.arr) r.arr->refcount = 1;
     return r;
 }
 
 static SubVal make_object_val(void) {
     SubVal r = {VAL_OBJECT, {.obj = NULL}, NULL};
     r.obj = calloc(1, sizeof(SubObject));
+    if (r.obj) r.obj->refcount = 1;
     return r;
 }
 
@@ -349,6 +352,7 @@ static void val_free(SubVal v) {
         break;
     case VAL_ARRAY:
         if (v.arr) {
+            if (--v.arr->refcount > 0) break;
             for (int i = 0; i < v.arr->count; i++)
                 val_free(v.arr->items[i]);
             free(v.arr->items);
@@ -357,6 +361,7 @@ static void val_free(SubVal v) {
         break;
     case VAL_OBJECT:
         if (v.obj) {
+            if (--v.obj->refcount > 0) break;
             for (int i = 0; i < v.obj->count; i++) {
                 free(v.obj->keys[i]);
                 val_free(v.obj->values[i]);
@@ -371,22 +376,11 @@ static void val_free(SubVal v) {
     }
 }
 
-/* Deep-copy a SubVal so that strings/arrays/objects are independently owned. */
-/* Copy a value for storage in an environment slot.
-   Arrays and objects used to be copied by sharing the pointer, on the theory
-   that "the original owner is responsible for freeing". Nothing tracked who
-   the original owner was, so two bindings to one array meant two calls to
-   val_free on the same block:
-
-       let a = [1, 2]
-       let b = a          # b shares a's SubArray
-       push(b, 3)
-       println(a)         # segfault at scope exit: double free
-
-   Copying properly makes a SUB array a value: assigning one copies it, and
-   push/pop mutate the binding they are given rather than everything that
-   ever shared it. env_get still hands out the live value, so push(a, x)
-   goes on modifying a in place. */
+/* Copy/retain a SubVal.
+   Strings are immutable values and are duplicated.
+   Arrays and objects use REFERENCE semantics (shared mutable nodes) so
+   compiler work can build and mutate shared AST structures. val_copy retains
+   the reference; val_free releases it and frees when the refcount reaches 0. */
 static SubVal val_copy(SubVal v) {
     SubVal r = v;
     provenance_retain(r.provenance);
@@ -395,51 +389,16 @@ static SubVal val_copy(SubVal v) {
         return r;
     }
     if (v.type == VAL_ARRAY && v.arr) {
-        SubArray *c = calloc(1, sizeof(SubArray));
-        if (!c) { r.arr = NULL; return r; }
-        c->count = c->capacity = v.arr->count;
-        if (c->capacity > 0) {
-            c->items = malloc((size_t)c->capacity * sizeof(SubVal));
-            if (!c->items) { c->count = c->capacity = 0; }
-            else for (int i = 0; i < v.arr->count; i++)
-                c->items[i] = val_copy(v.arr->items[i]);
-        }
-        r.arr = c;
+        v.arr->refcount++;
+        r.arr = v.arr;
         return r;
     }
     if (v.type == VAL_OBJECT && v.obj) {
-        SubObject *c = calloc(1, sizeof(SubObject));
-        if (!c) { r.obj = NULL; return r; }
-        c->count = c->capacity = v.obj->count;
-        if (c->capacity > 0) {
-            c->keys   = calloc((size_t)c->capacity, sizeof(char *));
-            c->values = malloc((size_t)c->capacity * sizeof(SubVal));
-            if (!c->keys || !c->values) { c->count = c->capacity = 0; }
-            else for (int i = 0; i < v.obj->count; i++) {
-                c->keys[i]   = v.obj->keys[i] ? strdup(v.obj->keys[i]) : NULL;
-                c->values[i] = val_copy(v.obj->values[i]);
-            }
-        }
-        r.obj = c;
+        v.obj->refcount++;
+        r.obj = v.obj;
         return r;
     }
     return r;
-}
-
-/* Whether evaluating this expression yields a value some binding still owns,
-   rather than a freshly built one. Only these three reach into a binding:
-   a name, an element of one, and a field of one. Everything else -- a
-   literal, an operator, a call -- constructs its result. */
-static int expr_borrows_binding(ASTNode *n) {
-    if (!n) return 0;
-    switch (n->type) {
-    case AST_IDENTIFIER:
-    case AST_ARRAY_ACCESS:
-    case AST_MEMBER_ACCESS:
-        return 1;
-    default:
-        return 0;
-    }
 }
 
 /* ================================================================
@@ -488,6 +447,14 @@ static void object_set(SubObject *obj, const char *key, SubVal val) {
     obj->count++;
 }
 
+static int object_has_key(SubObject *obj, const char *key) {
+    if (!obj || !key) return 0;
+    for (int i = 0; i < obj->count; i++) {
+        if (strcmp(obj->keys[i], key) == 0) return 1;
+    }
+    return 0;
+}
+
 static SubVal object_get(SubObject *obj, const char *key) {
     if (!obj) {
         runtime_error("cannot access property '%s' of null", key);
@@ -503,10 +470,7 @@ static SubVal object_get(SubObject *obj, const char *key) {
 
 static char *read_file_bytes(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
-    if (!f) {
-        runtime_error("read_file: cannot read '%s': %s", path, strerror(errno));
-        return NULL;
-    }
+    if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
         runtime_error("read_file: cannot seek '%s'", path);
@@ -690,6 +654,10 @@ static SubVal to_number(SubVal v) {
     case VAL_BOOL:  return make_int((long long)v.bv);
     case VAL_STRING: {
         if (!v.sv || !v.sv[0]) return make_int(0);
+        bool is_f = false;
+        long long iv = 0;
+        if (sub_classify_number_literal(v.sv, &is_f, &iv) && !is_f)
+            return make_int(iv);
         char *end;
         long long i = strtoll(v.sv, &end, 10);
         if (*end == '\0') return make_int(i);
@@ -1009,11 +977,10 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
     provenance_retain(g_binary_left);
     provenance_retain(g_binary_right);
 
-    /* Extract all data into locals. L and R are freed after the string
-       comparison block, since lsv/rsv point into their heap memory. */
+    /* Extract all data into locals safely (never read union fields of wrong tag). */
     ValType ltype = L.type, rtype = R.type;
-    const char *lsv = L.sv ? L.sv : "";
-    const char *rsv = R.sv ? R.sv : "";
+    const char *lsv = (ltype == VAL_STRING && L.sv) ? L.sv : "";
+    const char *rsv = (rtype == VAL_STRING && R.sv) ? R.sv : "";
     long long liv = L.iv, riv = R.iv;
     double lfv = L.fv, rfv = R.fv;
     int lbv = L.bv, rbv = R.bv;
@@ -1023,22 +990,33 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
 
     /* --- String concatenation (+) --- */
     if (strcmp(op, "+") == 0 && (ltype == VAL_STRING || rtype == VAL_STRING)) {
+        SubVal ltmp = NULL_VAL, rtmp = NULL_VAL;
+        if (ltype != VAL_STRING) {
+            ltmp = val_to_str(L);
+            lsv = ltmp.sv ? ltmp.sv : "";
+        }
+        if (rtype != VAL_STRING) {
+            rtmp = val_to_str(R);
+            rsv = rtmp.sv ? rtmp.sv : "";
+        }
         size_t l_len = strlen(lsv);
         size_t r_len = strlen(rsv);
         size_t total = l_len + r_len + 1;
         char *buf = NULL;
 
-        if (ltype == VAL_STRING) {
+        if (ltype == VAL_STRING && L.sv) {
             /* Capacity-doubling append: try to grow L's buffer.
                Makes s = s + x amortized O(1) instead of O(n). */
             /* Grow with room for a future append.  The allocator's usable
                size is not portable (and is unavailable on Windows/macOS). */
             size_t new_cap = total * 2;
-            char *new_sv = (char *)realloc((char *)lsv, new_cap);
+            char *new_sv = (char *)realloc(L.sv, new_cap);
             if (new_sv) {
                 L.sv = NULL;
                 memcpy(new_sv + l_len, rsv, r_len + 1);
-                SubVal r = {VAL_STRING, .sv = new_sv};
+                SubVal r = {VAL_STRING, {.sv = new_sv}, NULL};
+                val_free(ltmp);
+                val_free(rtmp);
                 val_free(L);
                 val_free(R);
                 return r;
@@ -1053,9 +1031,11 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
         } else {
             buf = strdup("");
         }
+        val_free(ltmp);
+        val_free(rtmp);
         val_free(L);
         val_free(R);
-        SubVal r = {VAL_STRING, .sv = buf};
+        SubVal r = {VAL_STRING, {.sv = buf}, NULL};
         return r;
     }
 
@@ -1211,6 +1191,8 @@ static SubVal eval_block(ASTNode *node, Env *env) {
            Inline AST_IDENTIFIER to avoid the full eval() dispatch
            overhead for the common case of variable lookups. */
         for (int i = 0; i < node->child_count && !should_stop(env); i++) {
+            val_free(last);
+            last = NULL_VAL;
             ASTNode *child = node->children[i];
             if (child->type == AST_IDENTIFIER)
                 last = val_copy(env_get_node(child, env, child->value));
@@ -1221,13 +1203,14 @@ static SubVal eval_block(ASTNode *node, Env *env) {
                     last = make_bool(child->value && strcmp(child->value, "true") == 0);
                 else if (child->data_type == TYPE_FLOAT)
                     last = make_float(atof(child->value ? child->value : "0"));
-                else last = make_int(atoll(child->value ? child->value : "0"));
+                else last = make_int(sub_parse_int_literal(child->value));
             } else
                 last = eval(child, env);
         }
     } else {
         /* Walk body->next linked-list chain (fallback for parser linked-list storage) */
         for (ASTNode *n = node->body; n && !should_stop(env); n = n->next) {
+            val_free(last);
             last = eval(n, env);
         }
     }
@@ -1294,8 +1277,16 @@ static SubVal eval_string_method(const char *str, const char *method,
         long long start = 0;
         long long end   = (long long)strlen(str);
         int nargs = call_node ? call_node->child_count : 0;
-        if (nargs > 0) start = val_as_int(eval(call_node->children[0], env));
-        if (nargs > 1) end   = val_as_int(eval(call_node->children[1], env));
+        if (nargs > 0) {
+            SubVal a = eval(call_node->children[0], env);
+            start = val_as_int(a);
+            val_free(a);
+        }
+        if (nargs > 1) {
+            SubVal b = eval(call_node->children[1], env);
+            end = val_as_int(b);
+            val_free(b);
+        }
         long long slen = (long long)strlen(str);
         if (start < 0) start = 0;
         if (end   < 0) end   = 0;
@@ -1312,8 +1303,9 @@ static SubVal eval_string_method(const char *str, const char *method,
 
     if (strcmp(method, "split") == 0) {
         const char *sep = " ";
+        SubVal sv = NULL_VAL;
         if (call_node && call_node->child_count > 0) {
-            SubVal sv = eval(call_node->children[0], env);
+            sv = eval(call_node->children[0], env);
             if (sv.type == VAL_STRING && sv.sv) sep = sv.sv;
         }
         SubVal arr = make_array_val();
@@ -1336,32 +1328,36 @@ static SubVal eval_string_method(const char *str, const char *method,
                 if (next) p = next + sep_len; else break;
             }
         }
+        val_free(sv);
         return arr;
     }
 
     if (strcmp(method, "contains") == 0) {
+        int found = 0;
         if (call_node && call_node->child_count > 0) {
             SubVal sv = eval(call_node->children[0], env);
             if (sv.type == VAL_STRING && sv.sv)
-                return make_bool(strstr(str, sv.sv) != NULL);
+                found = strstr(str, sv.sv) != NULL;
+            val_free(sv);
         }
-        return make_bool(0);
+        return make_bool(found);
     }
 
     if (strcmp(method, "replace") == 0) {
         const char *old_s = "", *new_s = "";
+        SubVal v0 = NULL_VAL, v1 = NULL_VAL;
         if (call_node) {
             if (call_node->child_count > 0) {
-                SubVal v = eval(call_node->children[0], env);
-                if (v.type == VAL_STRING) old_s = v.sv ? v.sv : "";
+                v0 = eval(call_node->children[0], env);
+                if (v0.type == VAL_STRING) old_s = v0.sv ? v0.sv : "";
             }
             if (call_node->child_count > 1) {
-                SubVal v = eval(call_node->children[1], env);
-                if (v.type == VAL_STRING) new_s = v.sv ? v.sv : "";
+                v1 = eval(call_node->children[1], env);
+                if (v1.type == VAL_STRING) new_s = v1.sv ? v1.sv : "";
             }
         }
         size_t old_len = strlen(old_s);
-        if (old_len == 0) return make_str(str); /* empty pattern: no change */
+        if (old_len == 0) { val_free(v0); val_free(v1); return make_str(str); } /* empty pattern: no change */
 
         /* Count occurrences */
         int count = 0;
@@ -1383,6 +1379,8 @@ static SubVal eval_string_method(const char *str, const char *method,
             }
         }
         *r = '\0';
+        val_free(v0);
+        val_free(v1);
         SubVal v = {VAL_STRING, .sv = result};
         return v;
     }
@@ -1402,8 +1400,11 @@ static SubVal eval_string_method(const char *str, const char *method,
 
     if (strcmp(method, "char_at") == 0) {
         long long idx = 0;
-        if (call_node && call_node->child_count > 0)
-            idx = val_as_int(eval(call_node->children[0], env));
+        if (call_node && call_node->child_count > 0) {
+            SubVal iv = eval(call_node->children[0], env);
+            idx = val_as_int(iv);
+            val_free(iv);
+        }
         long long slen = (long long)strlen(str);
         if (idx < 0) idx += slen; /* support negative indices */
         if (idx < 0 || idx >= slen) {
@@ -1437,8 +1438,6 @@ static SubVal eval_array_method(SubArray *arr, const char *method,
     if (strcmp(method, "push") == 0) {
         if (call_node && call_node->child_count > 0) {
             SubVal item = eval(call_node->children[0], env);
-            if (expr_borrows_binding(call_node->children[0]))
-                item = val_copy(item);
             array_push(arr, item);
         }
         return NULL_VAL;
@@ -1449,8 +1448,9 @@ static SubVal eval_array_method(SubArray *arr, const char *method,
 
     if (strcmp(method, "join") == 0) {
         const char *sep = "";
+        SubVal v = NULL_VAL;
         if (call_node && call_node->child_count > 0) {
-            SubVal v = eval(call_node->children[0], env);
+            v = eval(call_node->children[0], env);
             if (v.type == VAL_STRING) sep = v.sv ? v.sv : "";
         }
         /* Calculate total length */
@@ -1476,831 +1476,41 @@ static SubVal eval_array_method(SubArray *arr, const char *method,
             }
         }
         *r = '\0';
-        SubVal v = {VAL_STRING, .sv = result};
-        return v;
+        val_free(v);
+        SubVal res = {VAL_STRING, .sv = result};
+        return res;
     }
 
     runtime_error("array has no method '%s'", method);
     return NULL_VAL;
 }
 
-/* ================================================================
-   Main Evaluation Function
-   ================================================================ */
 
-SubVal eval(ASTNode *node, Env *env) {
-    /* Early exit on any flow-control signal */
-    if (!node || env->returning || env->breaking || env->continuing ||
-        g_exception_thrown || g_runtime_aborted)
-        return NULL_VAL;
+static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
-    switch (node->type) {
-
-    /* ============================================================
-       Program / Block
-       ============================================================ */
-    case AST_PROGRAM:
-    case AST_BLOCK:
-        if (node->type == AST_PROGRAM)
-            g_provenance_enabled = ast_contains_why(node);
-        return eval_block(node, env);
-
-    /* ============================================================
-       Literals
-       ============================================================ */
-    case AST_LITERAL: {
-        SubVal value;
-        if (node->data_type == TYPE_NULL) value = NULL_VAL;
-        else if (node->data_type == TYPE_STRING) value = make_str(node->value);
-        else if (node->data_type == TYPE_BOOL)
-            value = make_bool(node->value && strcmp(node->value, "true") == 0);
-        else if (node->data_type == TYPE_FLOAT)
-            value = make_float(atof(node->value ? node->value : "0"));
-        else value = make_int(atoll(node->value ? node->value : "0"));
-        provenance_attach(&value, node, NULL, NULL, NULL, 0);
-        return value;
-    }
-
-    /* ============================================================
-       Identifier
-       ============================================================ */
-    case AST_IDENTIFIER:
-        return val_copy(env_get_node(node, env, node->value));
-
-    /* ============================================================
-       Variable / Constant Declaration
-       ============================================================ */
-    case AST_VAR_DECL:
-    case AST_CONST_DECL: {
-        SubVal val = node->right ? eval(node->right, env) : NULL_VAL;
-        if (node->right && g_provenance_enabled) {
-            char *text = ast_expression_text(node->right);
-            char *label = malloc(strlen(node->value ? node->value : "value") +
-                                 strlen(text) + 4);
-            if (label) {
-                sprintf(label, "%s = %s", node->value ? node->value : "value", text);
-                provenance_attach(&val, node, label, val.provenance, NULL, 0);
-                free(label);
-            }
-            free(text);
-        }
-        env_define(env, node->value, val);
-        return val;
-    }
-
-    case AST_WHY_EXPR: {
-        SubVal value = eval(node->right, env);
-        return make_why_value(value, node->right);
-    }
-
-    /* ============================================================
-       Assignment (= , += , -= , *= , /= , %=)
-       ============================================================ */
-    case AST_ASSIGN_STMT: {
-        const char *op = node->value;
-        SubVal rhs = eval(node->right, env);
-
-        /* Whatever this assigns to takes ownership, so a value that is still
-           some binding's has to be copied first. `a[0] = a[1]` on an array of
-           strings freed the element it was overwriting and then stored the
-           other element's own pointer, leaving the array holding one string
-           twice -- a double free at exit. */
-        if (expr_borrows_binding(node->right)) rhs = val_copy(rhs);
-
-        /* Compound assignment on identifier */
-        if (node->left && node->left->type == AST_IDENTIFIER) {
-            const char *name = node->left->value;
-
-            if (op && strcmp(op, "=") == 0) {
-                if (g_provenance_enabled) {
-                    char *text = ast_expression_text(node->right);
-                    size_t n = strlen(name ? name : "value") + strlen(text) + 4;
-                    char *label = malloc(n);
-                    if (label) {
-                        snprintf(label, n, "%s = %s", name ? name : "value", text);
-                        provenance_attach(&rhs, node, label, rhs.provenance, NULL, 0);
-                        free(label);
-                    }
-                    free(text);
-                }
-                env_set_node(node->left, env, name, rhs);
-                return rhs;
-            }
-
-            /* Compound: get current, compute, set */
-            SubVal cur = env_get_node(node->left, env, name);
-
-            /* Convert to numbers. Integer paths stay integer: going through
-               double here dropped the low bits of large values (see the note
-               in eval_binary). */
-            long long cia = cur.type == VAL_FLOAT ? (long long)cur.fv : cur.iv;
-            long long cib = rhs.type == VAL_FLOAT ? (long long)rhs.fv : rhs.iv;
-            int use_float = (cur.type == VAL_FLOAT || rhs.type == VAL_FLOAT);
-            double cda = (cur.type == VAL_FLOAT) ? cur.fv : (double)cur.iv;
-            double cdb = (rhs.type == VAL_FLOAT) ? rhs.fv : (double)rhs.iv;
-
-            SubVal result;
-            if      (strcmp(op, "+=") == 0) result = use_float ? make_float(cda + cdb) : make_int(cia + cib);
-            else if (strcmp(op, "-=") == 0) result = use_float ? make_float(cda - cdb) : make_int(cia - cib);
-            else if (strcmp(op, "*=") == 0) result = use_float ? make_float(cda * cdb) : make_int(cia * cib);
-            else if (strcmp(op, "/=") == 0) {
-                if (use_float ? cdb == 0.0 : cib == 0) { runtime_error("division by zero"); return NULL_VAL; }
-                result = use_float ? make_float(cda / cdb) : make_int(cia / cib);
-            }
-            else if (strcmp(op, "%=") == 0) {
-                if (use_float ? cdb == 0.0 : cib == 0) { runtime_error("modulo by zero"); return NULL_VAL; }
-                result = use_float ? make_float(fmod(cda, cdb)) : make_int(cia % cib);
-            }
-            else if (strcmp(op, "**=") == 0) {
-                result = use_float ? make_float(pow(cda, cdb)) : make_int((long long)pow(cda, cdb));
-            }
-            else if (strcmp(op, "&=") == 0)  result = make_int(cia & cib);
-            else if (strcmp(op, "|=") == 0)  result = make_int(cia | cib);
-            else if (strcmp(op, "^=") == 0)  result = make_int(cia ^ cib);
-            else if (strcmp(op, "<<=") == 0) result = make_int(cia << cib);
-            else if (strcmp(op, ">>=") == 0) result = make_int(cia >> cib);
-            else {
-                runtime_error("unknown assignment operator '%s'", op);
-                return NULL_VAL;
-            }
-
-            /* String concatenation for += */
-            if (strcmp(op, "+=") == 0 && (cur.type == VAL_STRING || rhs.type == VAL_STRING)) {
-                result = eval_binary(
-                    &(ASTNode){.type = AST_BINARY_EXPR, .value = "+", .left = node->left, .right = node->right},
-                    env
-                );
-            }
-
-            env_set_node(node->left, env, name, result);
-            return result;
-        }
-
-        /* Assignment through an index: arr[i] = v, and obj["key"] = v for
-           objects. Compound forms go through the array path above. */
-        if (node->left && node->left->type == AST_ARRAY_ACCESS &&
-            op && strcmp(op, "=") == 0) {
-            /* Use env_get_node directly for identifiers so we get a borrowed
-               reference and can modify the original array/object in place.
-               For non-identifier containers, eval() returns an owned copy. */
-            SubVal target;
-            if (node->left->left->type == AST_IDENTIFIER) {
-                target = env_get_node(node->left->left, env,
-                                      node->left->left->value);
-            } else {
-                target = eval(node->left->left, env);
-            }
-            if (target.type == VAL_OBJECT && target.obj) {
-                SubVal key_val = val_to_str(eval(node->left->right, env));
-                object_set(target.obj, key_val.sv, val_copy(rhs));
-                val_free(key_val);
-                if (node->left->left->type != AST_IDENTIFIER)
-                    val_free(target);
-                return rhs;
-            }
-            if (target.type == VAL_ARRAY && target.arr) {
-                SubVal idx_val = eval(node->left->right, env);
-                long long idx = val_as_int(idx_val);
-                val_free(idx_val);
-                if (idx < 0) idx += (long long)target.arr->count;
-                if (idx < 0 || idx >= target.arr->count) {
-                    int count = target.arr->count;   /* read before the free below */
-                    if (node->left->left->type != AST_IDENTIFIER)
-                        val_free(target);
-                    runtime_error("array index %lld out of bounds [0, %d)",
-                                  idx, count);
-                    return NULL_VAL;
-                }
-                if (expr_borrows_binding(node->right)) { /* already copied */ }
-                val_free(target.arr->items[idx]);
-                target.arr->items[idx] = rhs;
-                if (node->left->left->type != AST_IDENTIFIER)
-                    val_free(target);
-                return rhs;
-            }
-            if (node->left->left->type != AST_IDENTIFIER)
-                val_free(target);
-            runtime_error("cannot index-assign into %s", type_name(target.type));
-            return NULL_VAL;
-        }
-
-        /* Compound assignment on array access: arr[i] += val */
-        if (node->left && node->left->type == AST_ARRAY_ACCESS) {
-            /* Use env_get_node directly for identifiers so we get a borrowed
-               reference and can modify the original array in place. */
-            SubVal arr_val;
-            if (node->left->left->type == AST_IDENTIFIER) {
-                arr_val = env_get_node(node->left->left, env,
-                                       node->left->left->value);
-            } else {
-                arr_val = eval(node->left->left, env);
-            }
-            if (arr_val.type != VAL_ARRAY || !arr_val.arr) {
-                if (node->left->left->type != AST_IDENTIFIER)
-                    val_free(arr_val);
-                runtime_error("compound assignment on non-array");
-                return NULL_VAL;
-            }
-            SubVal idx_val = eval(node->left->right, env);
-            long long idx = val_as_int(idx_val);
-            val_free(idx_val);
-            if (idx < 0) idx += (long long)arr_val.arr->count;
-            if (idx < 0 || idx >= arr_val.arr->count) {
-                int count = arr_val.arr->count;   /* read before the free below */
-                if (node->left->left->type != AST_IDENTIFIER)
-                    val_free(arr_val);
-                runtime_error("array index %lld out of bounds [0, %d)",
-                              idx, count);
-                return NULL_VAL;
-            }
-            SubVal *item = &arr_val.arr->items[idx];
-            long long iia = item->type == VAL_FLOAT ? (long long)item->fv : item->iv;
-            long long iib = rhs.type == VAL_FLOAT ? (long long)rhs.fv : rhs.iv;
-            double ida = (item->type == VAL_FLOAT) ? item->fv : (double)item->iv;
-            double idb = (rhs.type == VAL_FLOAT) ? rhs.fv : (double)rhs.iv;
-            int uf = (item->type == VAL_FLOAT || rhs.type == VAL_FLOAT);
-            SubVal result;
-            if      (strcmp(op, "+=") == 0) result = uf ? make_float(ida + idb) : make_int(iia + iib);
-            else if (strcmp(op, "-=") == 0) result = uf ? make_float(ida - idb) : make_int(iia - iib);
-            else if (strcmp(op, "*=") == 0) result = uf ? make_float(ida * idb) : make_int(iia * iib);
-            else if (strcmp(op, "/=") == 0) {
-                if (uf ? idb == 0.0 : iib == 0) { runtime_error("division by zero"); if (node->left->left->type != AST_IDENTIFIER) val_free(arr_val); return NULL_VAL; }
-                result = uf ? make_float(ida / idb) : make_int(iia / iib);
-            }
-            else if (strcmp(op, "%=") == 0) {
-                if (uf ? idb == 0.0 : iib == 0) { runtime_error("modulo by zero"); if (node->left->left->type != AST_IDENTIFIER) val_free(arr_val); return NULL_VAL; }
-                result = uf ? make_float(fmod(ida, idb)) : make_int(iia % iib);
-            }
-            else result = rhs;
-            val_free(*item);
-            *item = result;
-            if (node->left->left->type != AST_IDENTIFIER)
-                val_free(arr_val);
-            return result;
-        }
-
-        /* Member assignment: obj.field = value (also writes object-literal
-           and class instances; `length` stays read-only). */
-        if (node->left && node->left->type == AST_MEMBER_ACCESS) {
-            const char *member = node->left->value;
-            if (op && strcmp(op, "=") != 0) {
-                runtime_error("compound assignment '%s' on property '%s' "
-                              "is not supported", op, member ? member : "?");
-                return NULL_VAL;
-            }
-            if (member && strcmp(member, "length") == 0) {
-                runtime_error("cannot assign to read-only property 'length'");
-                return NULL_VAL;
-            }
-            /* Use env_get_node directly for identifiers so we get a borrowed
-               reference and can modify the original object in place. */
-            SubVal target;
-            if (node->left->left->type == AST_IDENTIFIER) {
-                target = env_get_node(node->left->left, env,
-                                      node->left->left->value);
-            } else {
-                target = eval(node->left->left, env);
-            }
-            if (target.type != VAL_OBJECT || !target.obj) {
-                if (node->left->left->type != AST_IDENTIFIER)
-                    val_free(target);
-                runtime_error("cannot set property '%s' on %s",
-                        member ? member : "?", type_name(target.type));
-                return NULL_VAL;
-            }
-            object_set(target.obj, member, val_copy(rhs));
-            if (node->left->left->type != AST_IDENTIFIER)
-                val_free(target);
-            return rhs;
-        }
-
-        /* Simple assignment fallback */
-        env_set_node(node->left, env, node->left ? node->left->value : "", rhs);
-        return rhs;
-    }
-
-    /* ============================================================
-       Binary Expression
-       ============================================================ */
-    case AST_BINARY_EXPR: {
-        SubVal result = eval_binary(node, env);
-        if (g_provenance_enabled) {
-            provenance_attach(&result, node, NULL, g_binary_left, g_binary_right, 0);
-            provenance_release(g_binary_left);
-            provenance_release(g_binary_right);
-        }
-        return result;
-    }
-
-    /* ============================================================
-       Unary Expression (-, !, +, ~, ++, --)
-       ============================================================ */
-    case AST_UNARY_EXPR: {
-        const char *op = node->value;
-
-        /* Pre-increment: ++var */
-        if (op && strcmp(op, "++") == 0 && node->right && node->right->type == AST_IDENTIFIER) {
-            const char *name = node->right->value;
-            SubVal cur = env_get_node(node->right, env, name);
-            SubVal nxt = (cur.type == VAL_FLOAT) ? make_float(cur.fv + 1.0) : make_int(cur.iv + 1);
-            env_set_node(node->right, env, name, nxt);
-            return nxt;
-        }
-
-        /* Pre-decrement: --var */
-        if (op && strcmp(op, "--") == 0 && node->right && node->right->type == AST_IDENTIFIER) {
-            const char *name = node->right->value;
-            SubVal cur = env_get_node(node->right, env, name);
-            SubVal nxt = (cur.type == VAL_FLOAT) ? make_float(cur.fv - 1.0) : make_int(cur.iv - 1);
-            env_set_node(node->right, env, name, nxt);
-            return nxt;
-        }
-
-        /* Post-increment: var++ (operand in left) */
-        if (op && strcmp(op, "++") == 0 && node->left && node->left->type == AST_IDENTIFIER) {
-            const char *name = node->left->value;
-            SubVal cur = env_get_node(node->left, env, name);
-            SubVal nxt = (cur.type == VAL_FLOAT) ? make_float(cur.fv + 1.0) : make_int(cur.iv + 1);
-            env_set_node(node->left, env, name, nxt);
-            return cur; /* return old value */
-        }
-
-        /* Post-decrement: var-- (operand in left) */
-        if (op && strcmp(op, "--") == 0 && node->left && node->left->type == AST_IDENTIFIER) {
-            const char *name = node->left->value;
-            SubVal cur = env_get_node(node->left, env, name);
-            SubVal nxt = (cur.type == VAL_FLOAT) ? make_float(cur.fv - 1.0) : make_int(cur.iv - 1);
-            env_set_node(node->left, env, name, nxt);
-            return cur; /* return old value */
-        }
-
-        SubVal v = eval(node->right, env);
-
-        /* Unary minus */
-        if (op && strcmp(op, "-") == 0)
-            return (v.type == VAL_FLOAT) ? make_float(-v.fv) : make_int(-v.iv);
-
-        /* Unary plus */
-        if (op && strcmp(op, "+") == 0)
-            return to_number(v);
-
-        /* Logical NOT */
-        if (op && strcmp(op, "!") == 0)
-            return make_bool(!is_truthy(v));
-
-        /* Bitwise NOT */
-        if (op && strcmp(op, "~") == 0)
-            return make_int(~(v.type == VAL_INT ? v.iv : (long long)v.fv));
-
-        return v;
-    }
-
-    /* ============================================================
-       If / Elif / Else
-       ============================================================ */
-    case AST_IF_STMT: {
-        SubVal cond = eval(node->condition, env);
-        if (is_truthy(cond))
-            return eval(node->body, env);
-        /* right is either another if (elif) or a block (else) */
-        if (node->right)
-            return eval(node->right, env);
-        return NULL_VAL;
-    }
-
-    /* ============================================================
-       While Loop
-       ============================================================ */
-    case AST_WHILE_STMT: {
-        SubVal r = NULL_VAL;
-        while (!env->returning && !g_exception_thrown && !g_runtime_aborted) {
-            SubVal c = eval(node->condition, env);
-            if (!is_truthy(c)) break;
-
-            Env *loop = env_new(env);
-            r = eval(node->body, loop);
-            if (propagate_loop_control(loop, env)) {
-                env_free(loop);
-                break;
-            }
-            env_free(loop);
-        }
-        return r;
-    }
-
-    /* ============================================================
-       For Loop (range, string, array iteration)
-       ============================================================ */
-    case AST_FOR_STMT: {
-        if (!node->value) return NULL_VAL;
-
-        SubVal r = NULL_VAL;
-        ASTNode *range_node = (node->children && node->child_count > 0) ? node->children[0] : NULL;
-
-        if (range_node && range_node->type == AST_RANGE_EXPR) {
-            /* ---- Range iteration ---- */
-            long long start = 0, end_v = 10;
-            if (range_node->left && range_node->right) {
-                start = val_as_int(eval(range_node->left, env));
-                end_v = val_as_int(eval(range_node->right, env));
-            } else if (range_node->left) {
-                end_v = val_as_int(eval(range_node->left, env));
-            }
-            for (long long i = start; i < end_v && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
-                Env *loop = env_new(env);
-                env_define(loop, node->value, make_int(i));
-                r = eval(node->body, loop);
-                if (propagate_loop_control(loop, env)) {
-                    env_free(loop);
-                    break;
-                }
-                env_free(loop);
-            }
-        } else if (node->condition) {
-            /* ---- Collection iteration ---- */
-            SubVal collection = eval(node->condition, env);
-
-            if (collection.type == VAL_STRING) {
-                /* String iteration: each character */
-                const char *str = collection.sv ? collection.sv : "";
-                int slen = (int)strlen(str);
-                for (int i = 0; i < slen && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
-                    Env *loop = env_new(env);
-                    char ch[2] = {str[i], '\0'};
-                    env_define(loop, node->value, make_str(ch));
-                    r = eval(node->body, loop);
-                    if (propagate_loop_control(loop, env)) {
-                        env_free(loop);
-                        break;
-                    }
-                    env_free(loop);
-                }
-            } else if (collection.type == VAL_ARRAY && collection.arr) {
-                /* Array iteration */
-                for (int i = 0; i < collection.arr->count && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
-                    Env *loop = env_new(env);
-                    /* A copy: the loop scope owns what it is handed and frees
-                       it at the end of the iteration, so binding the array's
-                       own element freed the array out from under itself. An
-                       array of numbers survived that because freeing a number
-                       does nothing; an array of strings did not. */
-                    env_define(loop, node->value, val_copy(collection.arr->items[i]));
-                    r = eval(node->body, loop);
-                    if (propagate_loop_control(loop, env)) {
-                        env_free(loop);
-                        break;
-                    }
-                    env_free(loop);
-                }
-            } else {
-                runtime_error("cannot iterate over %s", type_name(collection.type));
-            }
-        }
-        return r;
-    }
-
-    /* ============================================================
-       Do-While Loop
-       ============================================================ */
-    case AST_DO_WHILE_STMT: {
-        SubVal r = NULL_VAL;
-        do {
-            Env *loop = env_new(env);
-            r = eval(node->body, loop);
-            if (propagate_loop_control(loop, env)) {
-                env_free(loop);
-                break;
-            }
-            env_free(loop);
-        } while (!env->returning && !g_exception_thrown && !g_runtime_aborted &&
-                 is_truthy(eval(node->condition, env)));
-        return r;
-    }
-
-    /* ============================================================
-       Function Declaration
-       ============================================================ */
-    case AST_FUNCTION_DECL:
-    case AST_ARROW_FUNCTION: {
-        SubVal fv = {VAL_FUNC, .fn = node};
-        if (node->value)
-            env_define(env, node->value, fv);
-        return fv;
-    }
-
-    /* ============================================================
-       Return Statement
-       ============================================================ */
-    case AST_RETURN_STMT: {
-        SubVal rv = node->right ? eval(node->right, env) : NULL_VAL;
-        /* The caller frees this scope the moment the call returns, and
-           env_get hands out the environment's own value rather than a copy.
-           So a value still reachable from a binding here has to be copied out
-           before that happens, or the caller is handed freed memory:
-
-               fn f() { let o = []; push(o, 7); return o }
-               println(f())        # [] on a good day, a segfault otherwise
-
-           A value the expression built fresh -- an array literal, the result
-           of an operator or of another call -- is owned by nobody and is
-           returned as it is, so this does not copy on every return. */
-        if (node->right && expr_borrows_binding(node->right))
-            rv = val_copy(rv);
-        env->returning = 1;
-        env->ret_val   = rv;
-        return rv;
-    }
-
-    /* ============================================================
-       Break Statement
-       ============================================================ */
-    case AST_BREAK_STMT:
-        env->breaking = 1;
-        return NULL_VAL;
-
-    /* ============================================================
-       Continue Statement
-       ============================================================ */
-    case AST_CONTINUE_STMT:
-        env->continuing = 1;
-        return NULL_VAL;
-
-    /* ============================================================
-       Try / Catch / Throw
-       ============================================================ */
-    case AST_TRY_STMT: {
-        /* Save and reset exception state */
-        int prev_thrown = g_exception_thrown;
-        g_exception_thrown = 0;
-        SubVal prev_exception = g_exception;
-        g_exception = NULL_VAL;
-
-        /* Execute try body */
-        eval(node->body, env);
-
-        if (g_exception_thrown) {
-            /* Exception was thrown - handle catch */
-            g_exception_thrown = 0;
-            SubVal thrown_val = g_exception;
-            g_exception = prev_exception;
-
-            if (node->right && node->right->type == AST_CATCH_CLAUSE) {
-                ASTNode *catch_clause = node->right;
-                Env *catch_env = env_new(env);
-                /* Bind exception to the variable named in catch clause */
-                const char *ex_var = catch_clause->value ? catch_clause->value : "e";
-                env_define(catch_env, ex_var, thrown_val);
-                /* Execute catch handler body */
-                eval(catch_clause->body, catch_env);
-                env_free(catch_env);
-            }
-        } else {
-            g_exception = prev_exception;
-        }
-
-        /* Execute finally clause (stored in next chain) */
-        for (ASTNode *n = node->next; n; n = n->next) {
-            if (n->type == AST_FINALLY_CLAUSE && n->body) {
-                eval(n->body, env);
-                break;
-            }
-        }
-
-        /* Restore exception state */
-        g_exception_thrown = prev_thrown;
-        return NULL_VAL;
-    }
-
-    case AST_THROW_STMT: {
-        SubVal thrown = node->right ? eval(node->right, env) : NULL_VAL;
-        g_exception = thrown;
-        g_exception_thrown = 1;
-        return NULL_VAL;
-    }
-
-    /* ============================================================
-       Array Literal [1, 2, 3]
-       ============================================================ */
-    case AST_ARRAY_LITERAL: {
-        SubVal arr = make_array_val();
-        for (int i = 0; i < node->child_count; i++)
-            array_push(arr.arr, eval(node->children[i], env));
-        return arr;
-    }
-
-    /* ============================================================
-       Class Declaration
-       ------------------------------------------------------------
-       `class Point { let x = 0 }` evaluates to a constructor: the class
-       name is bound to the decl's AST node, and `Point.new` builds an
-       object by evaluating each field declaration in a fresh scope. A
-       class body holding only field declarations is what the parser
-       produces today; a method (fn) inside the body is refused with a
-       clear error rather than being silently dropped.
-       ============================================================ */
-    case AST_CLASS_DECL: {
-        if (!node->value) return NULL_VAL;
-        for (ASTNode *stmt = stmt_first(node->body ? node->body : node); stmt; stmt = stmt->next) {
-            if (stmt->type != AST_VAR_DECL && stmt->type != AST_CONST_DECL) {
-                runtime_error("class %s: only field declarations are supported "
-                              "in the interpreter so far (line %d)",
-                              node->value, stmt->line);
-                return NULL_VAL;
-            }
-        }
-        SubVal ctor = {VAL_FUNC, {.fn = node}, NULL};
-        env_define(env, node->value, ctor);
-        /* env_define stores a copy of the value, and a VAL_FUNC "copy" is
-           the same node pointer, so the definition outlives this eval. */
-        return NULL_VAL;
-    }
-
-    /* ============================================================
-       Object Literal { key: value, ... }
-       ============================================================ */
-    case AST_OBJECT_LITERAL: {
-        SubVal obj = make_object_val();
-        for (int i = 0; i < node->child_count; i++) {
-            ASTNode *child = node->children[i];
-            if (!child) continue;
-
-            /* Parser stores pairs as AST_VAR_DECL: value=key, right=expr */
-            if (child->type == AST_VAR_DECL && child->value) {
-                SubVal val = child->right ? eval(child->right, env) : NULL_VAL;
-                object_set(obj.obj, child->value, val);
-            }
-            /* Also support AST_BINARY_EXPR with ":" operator */
-            else if (child->type == AST_BINARY_EXPR &&
-                     child->value && strcmp(child->value, ":") == 0 &&
-                     child->left && child->left->type == AST_IDENTIFIER) {
-                SubVal val = eval(child->right, env);
-                object_set(obj.obj, child->left->value, val);
-            }
-            /* Fallback: evaluate key expression as string */
-            else if (child->left) {
-                SubVal key = val_to_str(eval(child->left, env));
-                SubVal val = eval(child->right, env);
-                object_set(obj.obj, key.sv, val);
-                val_free(key);
-            }
-        }
-        return obj;
-    }
-
-    /* ============================================================
-       Member Access (obj.prop, obj.method())
-       Handles property reads for string/array .length
-       ============================================================ */
-    case AST_MEMBER_ACCESS: {
-        const char *member = node->value;
-        if (!member) return NULL_VAL;
-        SubVal obj = eval(node->left, env);
-
-        /* String property */
-        if (obj.type == VAL_STRING) {
-            if (strcmp(member, "length") == 0) {
-                SubVal result = make_int((long long)strlen(obj.sv ? obj.sv : ""));
-                val_free(obj);
-                return result;
-            }
-        }
-
-        /* Array property */
-        if (obj.type == VAL_ARRAY && obj.arr) {
-            if (strcmp(member, "length") == 0) {
-                SubVal result = make_int((long long)obj.arr->count);
-                val_free(obj);
-                return result;
-            }
-        }
-
-        /* Object property: .length is the property count, as len() is */
-        if (obj.type == VAL_OBJECT && obj.obj) {
-            if (strcmp(member, "length") == 0) {
-                SubVal result = make_int((long long)obj.obj->count);
-                val_free(obj);
-                return result;
-            }
-            SubVal result = val_copy(object_get(obj.obj, member));
-            val_free(obj);
-            return result;
-        }
-
-        /* Class constructor: `Point.new` evaluates the class's field
-           declarations into a fresh object. Anything else named `.new` on
-           a non-object is a runtime error below. */
-        if (obj.type == VAL_FUNC && obj.fn &&
-            obj.fn->type == AST_CLASS_DECL && strcmp(member, "new") == 0) {
-            SubVal inst = make_object_val();
-            Env *ctor_env = env_new(env);
-            for (ASTNode *stmt = stmt_first(obj.fn->body ? obj.fn->body : obj.fn); stmt; stmt = stmt->next) {
-                if (!stmt->value) continue;
-                SubVal field = stmt->right ? eval(stmt->right, ctor_env) : NULL_VAL;
-                /* object_set stores the value without copying, so hand it
-                   a copy; the evaluated field value is freed below. */
-                object_set(inst.obj, stmt->value, val_copy(field));
-                /* object_set copies, so the evaluated value is ours. */
-                val_free(field);
-            }
-            env_free(ctor_env);
-            val_free(obj);
-            return inst;
-        }
-
-        val_free(obj);
-        runtime_error("cannot access property '%s' on %s",
-                member, type_name(obj.type));
-        return NULL_VAL;
-    }
-
-    /* ============================================================
-       Array Index Access (arr[i], str[i])
-       ============================================================ */
-    case AST_ARRAY_ACCESS: {
-        SubVal container = eval(node->left, env);
-        SubVal idx       = eval(node->right, env);
-        long long i = val_as_int(idx);
-
-        if (container.type == VAL_ARRAY && container.arr) {
-            if (i < 0) i += (long long)container.arr->count;
-            if (i < 0 || i >= container.arr->count) {
-                /* Capture the count before freeing: the error message reads
-                   it, and val_free(container) releases the array it lives in. */
-                int count = container.arr->count;
-                val_free(container);
-                val_free(idx);
-                runtime_error("array index %lld out of bounds [0, %d)",
-                        i, count);
-                return NULL_VAL;
-            }
-            SubVal result = val_copy(container.arr->items[i]);
-            val_free(container);
-            val_free(idx);
-            return result;
-        }
-
-        if (container.type == VAL_STRING) {
-            const char *str = container.sv ? container.sv : "";
-            long long slen = (long long)strlen(str);
-            if (i < 0) i += slen;
-            if (i < 0 || i >= slen) {
-                val_free(container);
-                val_free(idx);
-                runtime_error("string index %lld out of bounds", i);
-                return NULL_VAL;
-            }
-            char ch[2] = {str[i], '\0'};
-            SubVal result = make_str(ch);
-            val_free(container);
-            val_free(idx);
-            return result;
-        }
-
-        /* Object property access: obj["key"] */
-        if (container.type == VAL_OBJECT && container.obj) {
-            SubVal key_val = val_to_str(idx);
-            SubVal result = val_copy(object_get(container.obj, key_val.sv));
-            val_free(key_val);
-            val_free(container);
-            val_free(idx);
-            return result;
-        }
-
-        val_free(container);
-        val_free(idx);
-        runtime_error("cannot index into %s", type_name(container.type));
-        return NULL_VAL;
-    }
-
-    /* ============================================================
-       Ternary Expression (cond ? then : else)
-       ============================================================ */
-    case AST_TERNARY_EXPR: {
-        SubVal cond = eval(node->condition, env);
-        if (is_truthy(cond))
-            return node->left  ? eval(node->left, env) : NULL_VAL;
-        return node->right ? eval(node->right, env) : NULL_VAL;
-    }
-
-    /* ============================================================
-       Function Call (builtins + user functions + member methods)
-       ============================================================ */
-    case AST_CALL_EXPR: {
 
         /* --- Member method call: obj.method(args) --- */
         if (node->left && node->left->type == AST_MEMBER_ACCESS) {
             ASTNode *member_node = node->left;
             const char *method   = member_node->value;
             SubVal obj           = eval(member_node->left, env);
+            SubVal res           = NULL_VAL;
 
-            if (obj.type == VAL_STRING)
-                return eval_string_method(obj.sv, method, node, env);
+            if (obj.type == VAL_STRING) {
+                res = eval_string_method(obj.sv, method, node, env);
+                val_free(obj);
+                return res;
+            }
 
-            if (obj.type == VAL_ARRAY && obj.arr)
-                return eval_array_method(obj.arr, method, node, env);
+            if (obj.type == VAL_ARRAY && obj.arr) {
+                res = eval_array_method(obj.arr, method, node, env);
+                val_free(obj);
+                return res;
+            }
 
             runtime_error("cannot call method '%s' on %s",
                     method ? method : "(null)", type_name(obj.type));
+            val_free(obj);
             return NULL_VAL;
         }
 
@@ -2309,30 +1519,45 @@ SubVal eval(ASTNode *node, Env *env) {
 
         /* ==== Builtins ==== */
 
-        /* print / show: each arg on its own line.
+        /* print / show / eprint: each arg on its own line.
            An argument that failed to evaluate has no value worth showing —
            printing it would put a bare "null" under the error message. */
-        if (fn && (strcmp(fn, "print") == 0 || strcmp(fn, "show") == 0)) {
+        if (fn && (strcmp(fn, "print") == 0 || strcmp(fn, "show") == 0 ||
+                   strcmp(fn, "eprint") == 0)) {
+            FILE *out = (strcmp(fn, "eprint") == 0) ? stderr : stdout;
             for (int i = 0; i < node->child_count; i++) {
                 SubVal arg = eval(node->children[i], env);
                 if (g_runtime_aborted) { val_free(arg); return NULL_VAL; }
-                print_val(arg);
+                if (out == stdout) {
+                    print_val(arg);
+                } else {
+                    SubVal s = val_to_str(arg);
+                    fputs(s.sv ? s.sv : "", stderr);
+                    val_free(s);
+                }
                 val_free(arg);
-                printf("\n");
+                fputc('\n', out);
             }
             return NULL_VAL;
         }
 
-        /* println: all args on one line, space-separated, then newline */
-        if (fn && strcmp(fn, "println") == 0) {
+        /* println / eprintln: all args on one line, space-separated, then newline */
+        if (fn && (strcmp(fn, "println") == 0 || strcmp(fn, "eprintln") == 0)) {
+            FILE *out = (strcmp(fn, "eprintln") == 0) ? stderr : stdout;
             for (int i = 0; i < node->child_count; i++) {
                 SubVal arg = eval(node->children[i], env);
                 if (g_runtime_aborted) { val_free(arg); return NULL_VAL; }
-                if (i > 0) printf(" ");
-                print_val(arg);
+                if (i > 0) fputc(' ', out);
+                if (out == stdout) {
+                    print_val(arg);
+                } else {
+                    SubVal s = val_to_str(arg);
+                    fputs(s.sv ? s.sv : "", stderr);
+                    val_free(s);
+                }
                 val_free(arg);
             }
-            printf("\n");
+            fputc('\n', out);
             return NULL_VAL;
         }
 
@@ -2350,13 +1575,11 @@ SubVal eval(ASTNode *node, Env *env) {
         /* int: convert to integer */
         if (fn && strcmp(fn, "int") == 0) {
             if (node->child_count > 0) {
-                SubVal v = to_number(eval(node->children[0], env));
-                /* iv and fv share a union: reading iv from a float value
-                   reinterprets the double's bit pattern, which is why
-                   int(3.9) used to return 4615964438073389875. Truncate
-                   toward zero instead, matching every backend. */
-                if (v.type == VAL_FLOAT) return make_int((long long)v.fv);
-                return make_int(v.iv);
+                SubVal raw = eval(node->children[0], env);
+                SubVal v = to_number(raw);
+                long long res = (v.type == VAL_FLOAT) ? (long long)v.fv : v.iv;
+                val_free(raw);
+                return make_int(res);
             }
             return make_int(0);
         }
@@ -2364,8 +1587,11 @@ SubVal eval(ASTNode *node, Env *env) {
         /* float: convert to float */
         if (fn && strcmp(fn, "float") == 0) {
             if (node->child_count > 0) {
-                SubVal v = to_number(eval(node->children[0], env));
-                return make_float(v.type == VAL_FLOAT ? v.fv : (double)v.iv);
+                SubVal raw = eval(node->children[0], env);
+                SubVal v = to_number(raw);
+                double res = (v.type == VAL_FLOAT ? v.fv : (double)v.iv);
+                val_free(raw);
+                return make_float(res);
             }
             return make_float(0.0);
         }
@@ -2605,39 +1831,15 @@ SubVal eval(ASTNode *node, Env *env) {
             return result;
         }
 
-        /* push(arr, item) */
-        if (fn && strcmp(fn, "push") == 0 && node->child_count >= 2) {
+        /* push(arr, item) / append(arr, item) */
+        if (fn && (strcmp(fn, "push") == 0 || strcmp(fn, "append") == 0) &&
+            node->child_count >= 2) {
             int borrowed_arr = node->children[0]->type == AST_IDENTIFIER;
             SubVal arr = borrowed_arr
                 ? env_get_node(node->children[0], env, node->children[0]->value)
                 : eval(node->children[0], env);
             if (arr.type == VAL_ARRAY && arr.arr) {
                 SubVal item = eval(node->children[1], env);
-                /* The array takes ownership, so a value that is still a
-                   binding's has to be copied first -- otherwise the array and
-                   the scope both free it. */
-                if (expr_borrows_binding(node->children[1]))
-                    item = val_copy(item);
-                array_push(arr.arr, item);
-            }
-            if (!borrowed_arr)
-                val_free(arr);
-            return NULL_VAL;
-        }
-
-        /* append(arr, item) - alias for push */
-        if (fn && strcmp(fn, "append") == 0 && node->child_count >= 2) {
-            int borrowed_arr = node->children[0]->type == AST_IDENTIFIER;
-            SubVal arr = borrowed_arr
-                ? env_get_node(node->children[0], env, node->children[0]->value)
-                : eval(node->children[0], env);
-            if (arr.type == VAL_ARRAY && arr.arr) {
-                SubVal item = eval(node->children[1], env);
-                /* The array takes ownership, so a value that is still a
-                   binding's has to be copied first -- otherwise the array and
-                   the scope both free it. */
-                if (expr_borrows_binding(node->children[1]))
-                    item = val_copy(item);
                 array_push(arr.arr, item);
             }
             if (!borrowed_arr)
@@ -2854,12 +2056,47 @@ SubVal eval(ASTNode *node, Env *env) {
         if (fn && strcmp(fn, "args") == 0)
             return builtin_args();
 
-        if (fn && strcmp(fn, "object_keys") == 0) {
-            if (node->child_count < 1) runtime_error("object_keys needs an object");
+        if (fn && strcmp(fn, "ord") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("ord needs a string");
+                return NULL_VAL;
+            }
+            SubVal sv = eval(node->children[0], env);
+            if (sv.type != VAL_STRING || !sv.sv || sv.sv[0] == '\0') {
+                val_free(sv);
+                runtime_error("ord expects a non-empty string");
+                return NULL_VAL;
+            }
+            long long code = (long long)(unsigned char)sv.sv[0];
+            val_free(sv);
+            return make_int(code);
+        }
+
+        if (fn && strcmp(fn, "chr") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("chr needs an integer byte value");
+                return NULL_VAL;
+            }
+            SubVal cv = eval(node->children[0], env);
+            long long code = val_as_int(cv);
+            val_free(cv);
+            if (code < 0 || code > 255) {
+                runtime_error("chr(%lld) out of byte range [0, 255]", code);
+                return NULL_VAL;
+            }
+            char buf[2] = {(char)(unsigned char)code, '\0'};
+            return make_str(buf);
+        }
+
+        if (fn && (strcmp(fn, "object_keys") == 0 || strcmp(fn, "keys") == 0)) {
+            if (node->child_count < 1) {
+                runtime_error("%s needs an object", fn);
+                return NULL_VAL;
+            }
             SubVal ov = eval(node->children[0], env);
             SubVal result;
             if (ov.type != VAL_OBJECT || !ov.obj) {
-                runtime_error("object_keys needs an object");
+                runtime_error("%s needs an object", fn);
                 val_free(ov);
                 return NULL_VAL;
             }
@@ -2868,6 +2105,118 @@ SubVal eval(ASTNode *node, Env *env) {
                 array_push(result.arr, make_str(ov.obj->keys[i]));
             val_free(ov);
             return result;
+        }
+
+        if (fn && strcmp(fn, "has_key") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("has_key needs an object and a key");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            SubVal kv = eval(node->children[1], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                val_free(kv);
+                runtime_error("has_key needs an object");
+                return NULL_VAL;
+            }
+            SubVal ks = val_to_str(kv);
+            val_free(kv);
+            int found = object_has_key(ov.obj, ks.sv);
+            val_free(ks);
+            val_free(ov);
+            return make_bool(found);
+        }
+
+        if (fn && strcmp(fn, "read_bytes") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("read_bytes needs a path");
+                return NULL_VAL;
+            }
+            SubVal pv = eval(node->children[0], env);
+            const char *path = pv.type == VAL_STRING && pv.sv ? pv.sv : "";
+            size_t len = 0;
+            char *data = read_file_bytes(path, &len);
+            val_free(pv);
+            if (!data) return NULL_VAL;
+            SubVal result = make_array_val();
+            for (size_t i = 0; i < len; i++)
+                array_push(result.arr, make_int((long long)(unsigned char)data[i]));
+            free(data);
+            return result;
+        }
+
+        if (fn && strcmp(fn, "write_bytes") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("write_bytes needs a path and a byte array");
+                return NULL_VAL;
+            }
+            SubVal pv = eval(node->children[0], env);
+            SubVal av = eval(node->children[1], env);
+            const char *path = pv.type == VAL_STRING && pv.sv ? pv.sv : "";
+            if (av.type != VAL_ARRAY || !av.arr) {
+                val_free(pv);
+                val_free(av);
+                runtime_error("write_bytes needs a byte array");
+                return NULL_VAL;
+            }
+            size_t len = (size_t)av.arr->count;
+            unsigned char *buf = len ? malloc(len) : NULL;
+            if (len && !buf) {
+                val_free(pv);
+                val_free(av);
+                runtime_error("write_bytes: out of memory");
+                return NULL_VAL;
+            }
+            for (size_t i = 0; i < len; i++) {
+                long long b = val_as_int(av.arr->items[i]);
+                if (b < 0 || b > 255) {
+                    free(buf);
+                    val_free(pv);
+                    val_free(av);
+                    runtime_error("write_bytes: byte value %lld out of range [0, 255]", b);
+                    return NULL_VAL;
+                }
+                buf[i] = (unsigned char)b;
+            }
+            FILE *f = fopen(path, "wb");
+            if (!f) {
+                free(buf);
+                val_free(pv);
+                val_free(av);
+                runtime_error("write_bytes: cannot open '%s': %s", path, strerror(errno));
+                return NULL_VAL;
+            }
+            size_t wrote = len ? fwrite(buf, 1, len, f) : 0;
+            int failed = ferror(f);
+            fclose(f);
+            free(buf);
+            val_free(pv);
+            val_free(av);
+            if (failed || wrote != len) {
+                runtime_error("write_bytes: cannot write file");
+                return NULL_VAL;
+            }
+            return make_int((long long)wrote);
+        }
+
+        if (fn && strcmp(fn, "chmod") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("chmod needs a path and mode");
+                return NULL_VAL;
+            }
+            SubVal pv = eval(node->children[0], env);
+            SubVal mv = eval(node->children[1], env);
+            const char *path = pv.type == VAL_STRING && pv.sv ? pv.sv : "";
+            int mode = (int)val_as_int(mv);
+            val_free(mv);
+            if (chmod(path, mode) != 0) {
+                runtime_error("chmod: cannot chmod '%s': %s", path, strerror(errno));
+                val_free(pv);
+                return NULL_VAL;
+            }
+            val_free(pv);
+            return make_bool(1);
         }
 
         if (fn && strcmp(fn, "exit") == 0) {
@@ -3007,10 +2356,12 @@ SubVal eval(ASTNode *node, Env *env) {
                     for (int i = 0; i < fn_decl->child_count && i < node->child_count; i++) {
                         SubVal arg = eval(node->children[i], env);
                         env_define(fn_env, fn_decl->children[i]->value, arg);
+                        val_free(arg);
                     }
                 }
-                eval(fn_decl->body, fn_env);
-                SubVal ret = fn_env->returning ? val_copy(fn_env->ret_val) : NULL_VAL;
+                SubVal body_res = eval(fn_decl->body, fn_env);
+                val_free(body_res);
+                SubVal ret = fn_env->returning ? fn_env->ret_val : NULL_VAL;
                 if (g_provenance_enabled) {
                     char *call_text = ast_expression_text(node);
                     provenance_attach(&ret, node, call_text, ret.provenance, NULL, 0);
@@ -3025,7 +2376,841 @@ SubVal eval(ASTNode *node, Env *env) {
             runtime_error("call to unnamed expression");
         }
         return NULL_VAL;
+    
+}
+/* ================================================================
+   Main Evaluation Function
+   ================================================================ */
+
+SubVal eval(ASTNode *node, Env *env) {
+    /* Early exit on any flow-control signal */
+    if (!node || env->returning || env->breaking || env->continuing ||
+        g_exception_thrown || g_runtime_aborted)
+        return NULL_VAL;
+
+    switch (node->type) {
+
+    /* ============================================================
+       Program / Block
+       ============================================================ */
+    case AST_PROGRAM:
+    case AST_BLOCK:
+        if (node->type == AST_PROGRAM)
+            g_provenance_enabled = ast_contains_why(node);
+        return eval_block(node, env);
+
+    /* ============================================================
+       Literals
+       ============================================================ */
+    case AST_LITERAL: {
+        SubVal value;
+        if (node->data_type == TYPE_NULL) value = NULL_VAL;
+        else if (node->data_type == TYPE_STRING) value = make_str(node->value);
+        else if (node->data_type == TYPE_BOOL)
+            value = make_bool(node->value && strcmp(node->value, "true") == 0);
+        else if (node->data_type == TYPE_FLOAT)
+            value = make_float(atof(node->value ? node->value : "0"));
+        else value = make_int(sub_parse_int_literal(node->value));
+        provenance_attach(&value, node, NULL, NULL, NULL, 0);
+        return value;
     }
+
+    /* ============================================================
+       Identifier
+       ============================================================ */
+    case AST_IDENTIFIER:
+        return val_copy(env_get_node(node, env, node->value));
+
+    /* ============================================================
+       Variable / Constant Declaration
+       ============================================================ */
+    case AST_VAR_DECL:
+    case AST_CONST_DECL: {
+        SubVal val = node->right ? eval(node->right, env) : NULL_VAL;
+        if (node->right && g_provenance_enabled) {
+            char *text = ast_expression_text(node->right);
+            char *label = malloc(strlen(node->value ? node->value : "value") +
+                                 strlen(text) + 4);
+            if (label) {
+                sprintf(label, "%s = %s", node->value ? node->value : "value", text);
+                provenance_attach(&val, node, label, val.provenance, NULL, 0);
+                free(label);
+            }
+            free(text);
+        }
+        env_define(env, node->value, val);
+        return val;
+    }
+
+    case AST_WHY_EXPR: {
+        SubVal value = eval(node->right, env);
+        return make_why_value(value, node->right);
+    }
+
+    /* ============================================================
+       Assignment (= , += , -= , *= , /= , %= , **= , &= , |= , ^= , <<= , >>=)
+       ============================================================ */
+    case AST_ASSIGN_STMT: {
+        const char *op = node->value;
+        SubVal rhs = eval(node->right, env);
+
+        /* Compound helper logic shared by identifiers, array slots, object keys,
+           and member fields. Computes an owned `result` from borrowed `cur` + `rhs`. */
+        #define APPLY_COMPOUND(CUR_VAL, OUT_RES) do { \
+            SubVal _c = (CUR_VAL); \
+            if (strcmp(op, "+=") == 0 && (_c.type == VAL_STRING || rhs.type == VAL_STRING)) { \
+                SubVal _sa = val_to_str(_c), _sb = val_to_str(rhs); \
+                size_t _la = strlen(_sa.sv), _lb = strlen(_sb.sv); \
+                char *_buf = malloc(_la + _lb + 1); \
+                memcpy(_buf, _sa.sv, _la); \
+                memcpy(_buf + _la, _sb.sv, _lb + 1); \
+                val_free(_sa); val_free(_sb); \
+                (OUT_RES) = (SubVal){VAL_STRING, {.sv = _buf}, NULL}; \
+                break; \
+            } \
+            long long _ia = _c.type == VAL_FLOAT ? (long long)_c.fv : _c.iv; \
+            long long _ib = rhs.type == VAL_FLOAT ? (long long)rhs.fv : rhs.iv; \
+            int _uf = (_c.type == VAL_FLOAT || rhs.type == VAL_FLOAT); \
+            double _da = (_c.type == VAL_FLOAT) ? _c.fv : (double)_c.iv; \
+            double _db = (rhs.type == VAL_FLOAT) ? rhs.fv : (double)rhs.iv; \
+            if      (strcmp(op, "+=") == 0) (OUT_RES) = _uf ? make_float(_da + _db) : make_int(_ia + _ib); \
+            else if (strcmp(op, "-=") == 0) (OUT_RES) = _uf ? make_float(_da - _db) : make_int(_ia - _ib); \
+            else if (strcmp(op, "*=") == 0) (OUT_RES) = _uf ? make_float(_da * _db) : make_int(_ia * _ib); \
+            else if (strcmp(op, "/=") == 0) { \
+                if (_uf ? _db == 0.0 : _ib == 0) { runtime_error("division by zero"); (OUT_RES) = NULL_VAL; break; } \
+                (OUT_RES) = _uf ? make_float(_da / _db) : make_int(_ia / _ib); \
+            } else if (strcmp(op, "%=") == 0) { \
+                if (_uf ? _db == 0.0 : _ib == 0) { runtime_error("modulo by zero"); (OUT_RES) = NULL_VAL; break; } \
+                (OUT_RES) = _uf ? make_float(fmod(_da, _db)) : make_int(_ia % _ib); \
+            } else if (strcmp(op, "**=") == 0) { \
+                (OUT_RES) = _uf ? make_float(pow(_da, _db)) : make_int((long long)pow(_da, _db)); \
+            } else if (strcmp(op, "&=") == 0)  (OUT_RES) = make_int(_ia & _ib); \
+            else if (strcmp(op, "|=") == 0)  (OUT_RES) = make_int(_ia | _ib); \
+            else if (strcmp(op, "^=") == 0)  (OUT_RES) = make_int(_ia ^ _ib); \
+            else if (strcmp(op, "<<=") == 0) { \
+                if (_ib < 0 || _ib >= 64) { runtime_error("left shift by %lld out of range", _ib); (OUT_RES) = NULL_VAL; break; } \
+                (OUT_RES) = make_int(_ia << _ib); \
+            } else if (strcmp(op, ">>=") == 0) { \
+                if (_ib < 0 || _ib >= 64) { runtime_error("right shift by %lld out of range", _ib); (OUT_RES) = NULL_VAL; break; } \
+                (OUT_RES) = make_int(_ia >> _ib); \
+            } else { \
+                runtime_error("unknown assignment operator '%s'", op); \
+                (OUT_RES) = NULL_VAL; \
+            } \
+        } while (0)
+
+        /* Assignment on identifier */
+        if (node->left && node->left->type == AST_IDENTIFIER) {
+            const char *name = node->left->value;
+
+            if (op && strcmp(op, "=") == 0) {
+                if (g_provenance_enabled) {
+                    char *text = ast_expression_text(node->right);
+                    size_t n = strlen(name ? name : "value") + strlen(text) + 4;
+                    char *label = malloc(n);
+                    if (label) {
+                        snprintf(label, n, "%s = %s", name ? name : "value", text);
+                        provenance_attach(&rhs, node, label, rhs.provenance, NULL, 0);
+                        free(label);
+                    }
+                    free(text);
+                }
+                env_set_node(node->left, env, name, rhs);
+                return rhs;
+            }
+
+            SubVal cur = env_get_node(node->left, env, name);
+            SubVal result = NULL_VAL;
+            APPLY_COMPOUND(cur, result);
+            val_free(rhs);
+            if (g_runtime_aborted) { val_free(result); return NULL_VAL; }
+            env_set_node(node->left, env, name, result);
+            return result;
+        }
+
+        /* Assignment through an index: arr[i] = v, obj["key"] = v, or compound */
+        if (node->left && node->left->type == AST_ARRAY_ACCESS) {
+            SubVal target;
+            if (node->left->left->type == AST_IDENTIFIER) {
+                target = env_get_node(node->left->left, env, node->left->left->value);
+            } else {
+                target = eval(node->left->left, env);
+            }
+            if (target.type == VAL_OBJECT && target.obj) {
+                SubVal raw_k = eval(node->left->right, env);
+                SubVal key_val = val_to_str(raw_k);
+                val_free(raw_k);
+                if (op && strcmp(op, "=") != 0) {
+                    SubVal cur = object_get(target.obj, key_val.sv);
+                    SubVal result = NULL_VAL;
+                    if (!g_runtime_aborted) APPLY_COMPOUND(cur, result);
+                    val_free(rhs);
+                    if (!g_runtime_aborted)
+                        object_set(target.obj, key_val.sv, val_copy(result));
+                    val_free(key_val);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    return result;
+                }
+                object_set(target.obj, key_val.sv, val_copy(rhs));
+                val_free(key_val);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                return rhs;
+            }
+            if (target.type == VAL_ARRAY && target.arr) {
+                SubVal idx_val = eval(node->left->right, env);
+                long long idx = val_as_int(idx_val);
+                val_free(idx_val);
+                if (idx < 0) idx += (long long)target.arr->count;
+                if (idx < 0 || idx >= target.arr->count) {
+                    int count = target.arr->count;   /* read before the free below */
+                    val_free(rhs);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    runtime_error("array index %lld out of bounds [0, %d)",
+                                  idx, count);
+                    return NULL_VAL;
+                }
+                if (op && strcmp(op, "=") != 0) {
+                    SubVal *item = &target.arr->items[idx];
+                    SubVal result = NULL_VAL;
+                    APPLY_COMPOUND(*item, result);
+                    val_free(rhs);
+                    if (g_runtime_aborted) {
+                        val_free(result);
+                        if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                        return NULL_VAL;
+                    }
+                    val_free(*item);
+                    *item = val_copy(result);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    return result;
+                }
+                val_free(target.arr->items[idx]);
+                target.arr->items[idx] = val_copy(rhs);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                return rhs;
+            }
+            val_free(rhs);
+            if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+            runtime_error("cannot index-assign into %s", type_name(target.type));
+            return NULL_VAL;
+        }
+
+        /* Member assignment: obj.field = value or compound (writes objects/classes) */
+        if (node->left && node->left->type == AST_MEMBER_ACCESS) {
+            const char *member = node->left->value;
+            if (member && strcmp(member, "length") == 0) {
+                val_free(rhs);
+                runtime_error("cannot assign to read-only property 'length'");
+                return NULL_VAL;
+            }
+            SubVal target;
+            if (node->left->left->type == AST_IDENTIFIER) {
+                target = env_get_node(node->left->left, env, node->left->left->value);
+            } else {
+                target = eval(node->left->left, env);
+            }
+            if (target.type != VAL_OBJECT || !target.obj) {
+                val_free(rhs);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                runtime_error("cannot set property '%s' on %s",
+                        member ? member : "?", type_name(target.type));
+                return NULL_VAL;
+            }
+            if (op && strcmp(op, "=") != 0) {
+                SubVal cur = object_get(target.obj, member);
+                SubVal result = NULL_VAL;
+                if (!g_runtime_aborted) APPLY_COMPOUND(cur, result);
+                val_free(rhs);
+                if (!g_runtime_aborted)
+                    object_set(target.obj, member, val_copy(result));
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                return result;
+            }
+            object_set(target.obj, member, val_copy(rhs));
+            if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+            return rhs;
+        }
+        #undef APPLY_COMPOUND
+
+        /* Simple assignment fallback */
+        env_set_node(node->left, env, node->left ? node->left->value : "", rhs);
+        return rhs;
+    }
+
+    /* ============================================================
+       Binary Expression
+       ============================================================ */
+    case AST_BINARY_EXPR: {
+        SubVal result = eval_binary(node, env);
+        if (g_provenance_enabled) {
+            provenance_attach(&result, node, NULL, g_binary_left, g_binary_right, 0);
+            provenance_release(g_binary_left);
+            provenance_release(g_binary_right);
+        }
+        return result;
+    }
+
+    /* ============================================================
+       Unary Expression (-, !, +, ~, ++, --)
+       ============================================================ */
+    case AST_UNARY_EXPR: {
+        const char *op = node->value;
+
+        if (op && (strcmp(op, "++") == 0 || strcmp(op, "--") == 0)) {
+            int is_post = (node->left != NULL && node->right == NULL);
+            ASTNode *target = is_post ? node->left : node->right;
+            int delta = (op[0] == '+') ? 1 : -1;
+            if (target && target->type == AST_IDENTIFIER) {
+                const char *name = target->value;
+                SubVal cur = env_get_node(target, env, name);
+                SubVal nxt = (cur.type == VAL_FLOAT)
+                    ? make_float(cur.fv + (double)delta)
+                    : make_int(val_as_int(cur) + delta);
+                env_set_node(target, env, name, nxt);
+                if (is_post) { val_free(nxt); return cur; }
+                val_free(cur);
+                return nxt;
+            }
+            if (target && target->type == AST_ARRAY_ACCESS) {
+                SubVal container = eval(target->left, env);
+                SubVal idx = eval(target->right, env);
+                if (container.type == VAL_ARRAY && container.arr) {
+                    long long i = val_as_int(idx);
+                    val_free(idx);
+                    if (i < 0) i += (long long)container.arr->count;
+                    if (i < 0 || i >= container.arr->count) {
+                        int count = container.arr->count;   /* read before the free below */
+                        val_free(container);
+                        runtime_error("array index %lld out of bounds [0, %d)",
+                                      i, count);
+                        return NULL_VAL;
+                    }
+                    SubVal cur = val_copy(container.arr->items[i]);
+                    SubVal nxt = (cur.type == VAL_FLOAT)
+                        ? make_float(cur.fv + (double)delta)
+                        : make_int(val_as_int(cur) + delta);
+                    val_free(container.arr->items[i]);
+                    container.arr->items[i] = val_copy(nxt);
+                    val_free(container);
+                    if (is_post) { val_free(nxt); return cur; }
+                    val_free(cur);
+                    return nxt;
+                }
+                if (container.type == VAL_OBJECT && container.obj) {
+                    SubVal ks = val_to_str(idx);
+                    val_free(idx);
+                    const char *key = ks.sv ? ks.sv : "";
+                    if (!object_has_key(container.obj, key)) {
+                        val_free(ks); val_free(container);
+                        runtime_error("object property read before assignment");
+                        return NULL_VAL;
+                    }
+                    SubVal cur = object_get(container.obj, key);
+                    SubVal nxt = (cur.type == VAL_FLOAT)
+                        ? make_float(cur.fv + (double)delta)
+                        : make_int(val_as_int(cur) + delta);
+                    object_set(container.obj, key, nxt);
+                    val_free(ks);
+                    val_free(container);
+                    if (is_post) { val_free(nxt); return cur; }
+                    val_free(cur);
+                    return nxt;
+                }
+                val_free(container);
+                val_free(idx);
+                runtime_error("increment/decrement target is not assignable");
+                return NULL_VAL;
+            }
+            if (target && target->type == AST_MEMBER_ACCESS && target->value) {
+                SubVal obj = eval(target->left, env);
+                if (obj.type == VAL_OBJECT && obj.obj) {
+                    const char *key = target->value;
+                    if (!object_has_key(obj.obj, key)) {
+                        val_free(obj);
+                        runtime_error("object property read before assignment");
+                        return NULL_VAL;
+                    }
+                    SubVal cur = object_get(obj.obj, key);
+                    SubVal nxt = (cur.type == VAL_FLOAT)
+                        ? make_float(cur.fv + (double)delta)
+                        : make_int(val_as_int(cur) + delta);
+                    object_set(obj.obj, key, nxt);
+                    val_free(obj);
+                    if (is_post) { val_free(nxt); return cur; }
+                    val_free(cur);
+                    return nxt;
+                }
+                val_free(obj);
+                runtime_error("increment/decrement member target is not an object");
+                return NULL_VAL;
+            }
+        }
+
+        SubVal v = eval(node->right, env);
+
+        /* Unary minus */
+        if (op && strcmp(op, "-") == 0) {
+            SubVal res = (v.type == VAL_FLOAT) ? make_float(-v.fv) : make_int(-v.iv);
+            val_free(v);
+            return res;
+        }
+
+        /* Unary plus */
+        if (op && strcmp(op, "+") == 0) {
+            SubVal res = to_number(v);
+            val_free(v);
+            return res;
+        }
+
+        /* Logical NOT */
+        if (op && strcmp(op, "!") == 0) {
+            int t = is_truthy(v);
+            val_free(v);
+            return make_bool(!t);
+        }
+
+        /* Bitwise NOT */
+        if (op && strcmp(op, "~") == 0) {
+            long long iv = (v.type == VAL_INT ? v.iv : (long long)v.fv);
+            val_free(v);
+            return make_int(~iv);
+        }
+
+        return v;
+    }
+
+    /* ============================================================
+       If / Elif / Else
+       ============================================================ */
+    case AST_IF_STMT: {
+        SubVal cond = eval(node->condition, env);
+        int truthy = is_truthy(cond);
+        val_free(cond);
+        if (truthy)
+            return eval(node->body, env);
+        /* right is either another if (elif) or a block (else) */
+        if (node->right)
+            return eval(node->right, env);
+        return NULL_VAL;
+    }
+
+    /* ============================================================
+       While Loop
+       ============================================================ */
+    case AST_WHILE_STMT: {
+        SubVal r = NULL_VAL;
+        while (!env->returning && !g_exception_thrown && !g_runtime_aborted) {
+            SubVal c = eval(node->condition, env);
+            int truthy = is_truthy(c);
+            val_free(c);
+            if (!truthy) break;
+
+            Env *loop = env_new(env);
+            val_free(r);
+            r = eval(node->body, loop);
+            if (propagate_loop_control(loop, env)) {
+                env_free(loop);
+                break;
+            }
+            env_free(loop);
+        }
+        return r;
+    }
+
+    /* ============================================================
+       For Loop (range, string, array iteration)
+       ============================================================ */
+    case AST_FOR_STMT: {
+        if (!node->value) return NULL_VAL;
+
+        SubVal r = NULL_VAL;
+        ASTNode *range_node = (node->children && node->child_count > 0) ? node->children[0] : NULL;
+
+        if (range_node && range_node->type == AST_RANGE_EXPR) {
+            /* ---- Range iteration ---- */
+            long long start = 0, end_v = 10;
+            if (range_node->left && range_node->right) {
+                start = val_as_int(eval(range_node->left, env));
+                end_v = val_as_int(eval(range_node->right, env));
+            } else if (range_node->left) {
+                end_v = val_as_int(eval(range_node->left, env));
+            }
+            for (long long i = start; i < end_v && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
+                Env *loop = env_new(env);
+                env_define(loop, node->value, make_int(i));
+                r = eval(node->body, loop);
+                if (propagate_loop_control(loop, env)) {
+                    env_free(loop);
+                    break;
+                }
+                env_free(loop);
+            }
+        } else if (node->condition) {
+            /* ---- Collection iteration ---- */
+            SubVal collection = eval(node->condition, env);
+
+            if (collection.type == VAL_STRING) {
+                /* String iteration: each character */
+                const char *str = collection.sv ? collection.sv : "";
+                int slen = (int)strlen(str);
+                for (int i = 0; i < slen && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
+                    Env *loop = env_new(env);
+                    char ch[2] = {str[i], '\0'};
+                    env_define(loop, node->value, make_str(ch));
+                    r = eval(node->body, loop);
+                    if (propagate_loop_control(loop, env)) {
+                        env_free(loop);
+                        break;
+                    }
+                    env_free(loop);
+                }
+            } else if (collection.type == VAL_ARRAY && collection.arr) {
+                /* Array iteration */
+                for (int i = 0; i < collection.arr->count && !env->returning && !g_exception_thrown && !g_runtime_aborted; i++) {
+                    Env *loop = env_new(env);
+                    /* A copy: the loop scope owns what it is handed and frees
+                       it at the end of the iteration, so binding the array's
+                       own element freed the array out from under itself. An
+                       array of numbers survived that because freeing a number
+                       does nothing; an array of strings did not. */
+                    env_define(loop, node->value, val_copy(collection.arr->items[i]));
+                    r = eval(node->body, loop);
+                    if (propagate_loop_control(loop, env)) {
+                        env_free(loop);
+                        break;
+                    }
+                    env_free(loop);
+                }
+            } else {
+                runtime_error("cannot iterate over %s", type_name(collection.type));
+            }
+            val_free(collection);
+        }
+        return r;
+    }
+
+    /* ============================================================
+       Do-While Loop
+       ============================================================ */
+    case AST_DO_WHILE_STMT: {
+        SubVal r = NULL_VAL;
+        for (;;) {
+            Env *loop = env_new(env);
+            val_free(r);
+            r = eval(node->body, loop);
+            if (propagate_loop_control(loop, env)) {
+                env_free(loop);
+                break;
+            }
+            env_free(loop);
+            if (env->returning || g_exception_thrown || g_runtime_aborted) break;
+            SubVal cond = eval(node->condition, env);
+            int again = is_truthy(cond);
+            val_free(cond);
+            if (!again) break;
+        }
+        return r;
+    }
+
+    /* ============================================================
+       Function Declaration
+       ============================================================ */
+    case AST_FUNCTION_DECL:
+    case AST_ARROW_FUNCTION: {
+        SubVal fv = {VAL_FUNC, .fn = node};
+        if (node->value)
+            env_define(env, node->value, fv);
+        return fv;
+    }
+
+    /* ============================================================
+       Return Statement
+       ============================================================ */
+    case AST_RETURN_STMT: {
+        SubVal rv = node->right ? eval(node->right, env) : NULL_VAL;
+        env->returning = 1;
+        env->ret_val   = val_copy(rv);
+        return rv;
+    }
+
+    /* ============================================================
+       Break Statement
+       ============================================================ */
+    case AST_BREAK_STMT:
+        env->breaking = 1;
+        return NULL_VAL;
+
+    /* ============================================================
+       Continue Statement
+       ============================================================ */
+    case AST_CONTINUE_STMT:
+        env->continuing = 1;
+        return NULL_VAL;
+
+    /* ============================================================
+       Try / Catch / Throw
+       ============================================================ */
+    case AST_TRY_STMT: {
+        /* Save and reset exception state */
+        int prev_thrown = g_exception_thrown;
+        g_exception_thrown = 0;
+        SubVal prev_exception = g_exception;
+        g_exception = NULL_VAL;
+
+        /* Execute try body */
+        eval(node->body, env);
+
+        if (g_exception_thrown) {
+            /* Exception was thrown - handle catch */
+            g_exception_thrown = 0;
+            SubVal thrown_val = g_exception;
+            g_exception = prev_exception;
+
+            if (node->right && node->right->type == AST_CATCH_CLAUSE) {
+                ASTNode *catch_clause = node->right;
+                Env *catch_env = env_new(env);
+                /* Bind exception to the variable named in catch clause */
+                const char *ex_var = catch_clause->value ? catch_clause->value : "e";
+                env_define(catch_env, ex_var, thrown_val);
+                /* Execute catch handler body */
+                eval(catch_clause->body, catch_env);
+                env_free(catch_env);
+            }
+        } else {
+            g_exception = prev_exception;
+        }
+
+        /* Execute finally clause (stored in next chain) */
+        for (ASTNode *n = node->next; n; n = n->next) {
+            if (n->type == AST_FINALLY_CLAUSE && n->body) {
+                eval(n->body, env);
+                break;
+            }
+        }
+
+        /* Restore exception state */
+        g_exception_thrown = prev_thrown;
+        return NULL_VAL;
+    }
+
+    case AST_THROW_STMT: {
+        SubVal thrown = node->right ? eval(node->right, env) : NULL_VAL;
+        g_exception = thrown;
+        g_exception_thrown = 1;
+        return NULL_VAL;
+    }
+
+    /* ============================================================
+       Array Literal [1, 2, 3]
+       ============================================================ */
+    case AST_ARRAY_LITERAL: {
+        SubVal arr = make_array_val();
+        for (int i = 0; i < node->child_count; i++)
+            array_push(arr.arr, eval(node->children[i], env));
+        return arr;
+    }
+
+    /* ============================================================
+       Class Declaration
+       ------------------------------------------------------------
+       `class Point { let x = 0 }` evaluates to a constructor: the class
+       name is bound to the decl's AST node, and `Point.new` builds an
+       object by evaluating each field declaration in a fresh scope. A
+       class body holding only field declarations is what the parser
+       produces today; a method (fn) inside the body is refused with a
+       clear error rather than being silently dropped.
+       ============================================================ */
+    case AST_CLASS_DECL: {
+        if (!node->value) return NULL_VAL;
+        for (ASTNode *stmt = stmt_first(node->body ? node->body : node); stmt; stmt = stmt->next) {
+            if (stmt->type != AST_VAR_DECL && stmt->type != AST_CONST_DECL) {
+                runtime_error("class %s: only field declarations are supported "
+                              "in the interpreter so far (line %d)",
+                              node->value, stmt->line);
+                return NULL_VAL;
+            }
+        }
+        SubVal ctor = {VAL_FUNC, {.fn = node}, NULL};
+        env_define(env, node->value, ctor);
+        /* env_define stores a copy of the value, and a VAL_FUNC "copy" is
+           the same node pointer, so the definition outlives this eval. */
+        return NULL_VAL;
+    }
+
+    /* ============================================================
+       Object Literal { key: value, ... }
+       ============================================================ */
+    case AST_OBJECT_LITERAL: {
+        SubVal obj = make_object_val();
+        for (int i = 0; i < node->child_count; i++) {
+            ASTNode *child = node->children[i];
+            if (!child) continue;
+
+            /* Parser stores pairs as AST_VAR_DECL: value=key, right=expr */
+            if (child->type == AST_VAR_DECL && child->value) {
+                SubVal val = child->right ? eval(child->right, env) : NULL_VAL;
+                object_set(obj.obj, child->value, val);
+            }
+            /* Also support AST_BINARY_EXPR with ":" operator */
+            else if (child->type == AST_BINARY_EXPR &&
+                     child->value && strcmp(child->value, ":") == 0 &&
+                     child->left && child->left->type == AST_IDENTIFIER) {
+                SubVal val = eval(child->right, env);
+                object_set(obj.obj, child->left->value, val);
+            }
+            /* Fallback: evaluate key expression as string */
+            else if (child->left) {
+                SubVal raw_k = eval(child->left, env);
+                SubVal key = val_to_str(raw_k);
+                val_free(raw_k);
+                SubVal val = eval(child->right, env);
+                object_set(obj.obj, key.sv, val);
+                val_free(key);
+            }
+        }
+        return obj;
+    }
+
+    /* ============================================================
+       Member Access (obj.prop, obj.method())
+       Handles property reads for string/array .length
+       ============================================================ */
+    case AST_MEMBER_ACCESS: {
+        const char *member = node->value;
+        if (!member) return NULL_VAL;
+        SubVal obj = eval(node->left, env);
+
+        /* String property */
+        if (obj.type == VAL_STRING) {
+            if (strcmp(member, "length") == 0) {
+                SubVal result = make_int((long long)strlen(obj.sv ? obj.sv : ""));
+                val_free(obj);
+                return result;
+            }
+        }
+
+        /* Array property */
+        if (obj.type == VAL_ARRAY && obj.arr) {
+            if (strcmp(member, "length") == 0) {
+                SubVal result = make_int((long long)obj.arr->count);
+                val_free(obj);
+                return result;
+            }
+        }
+
+        /* Object property: .length is the property count, as len() is */
+        if (obj.type == VAL_OBJECT && obj.obj) {
+            if (strcmp(member, "length") == 0) {
+                SubVal result = make_int((long long)obj.obj->count);
+                val_free(obj);
+                return result;
+            }
+            SubVal result = val_copy(object_get(obj.obj, member));
+            val_free(obj);
+            return result;
+        }
+
+        /* Class constructor: `Point.new` evaluates the class's field
+           declarations into a fresh object. Anything else named `.new` on
+           a non-object is a runtime error below. */
+        if (obj.type == VAL_FUNC && obj.fn &&
+            obj.fn->type == AST_CLASS_DECL && strcmp(member, "new") == 0) {
+            SubVal inst = make_object_val();
+            Env *ctor_env = env_new(env);
+            for (ASTNode *stmt = stmt_first(obj.fn->body ? obj.fn->body : obj.fn); stmt; stmt = stmt->next) {
+                if (!stmt->value) continue;
+                SubVal field = stmt->right ? eval(stmt->right, ctor_env) : NULL_VAL;
+                /* object_set stores the value without copying, so hand it
+                   a copy; the evaluated field value is freed below. */
+                object_set(inst.obj, stmt->value, val_copy(field));
+                /* object_set copies, so the evaluated value is ours. */
+                val_free(field);
+            }
+            env_free(ctor_env);
+            val_free(obj);
+            return inst;
+        }
+
+        val_free(obj);
+        runtime_error("cannot access property '%s' on %s",
+                member, type_name(obj.type));
+        return NULL_VAL;
+    }
+
+    /* ============================================================
+       Array Index Access (arr[i], str[i])
+       ============================================================ */
+    case AST_ARRAY_ACCESS: {
+        SubVal container = eval(node->left, env);
+        SubVal idx       = eval(node->right, env);
+        long long i = val_as_int(idx);
+
+        if (container.type == VAL_ARRAY && container.arr) {
+            if (i < 0) i += (long long)container.arr->count;
+            if (i < 0 || i >= container.arr->count) {
+                /* Capture the count before freeing: the error message reads
+                   it, and val_free(container) releases the array it lives in. */
+                int count = container.arr->count;
+                val_free(container);
+                val_free(idx);
+                runtime_error("array index %lld out of bounds [0, %d)",
+                        i, count);
+                return NULL_VAL;
+            }
+            SubVal result = val_copy(container.arr->items[i]);
+            val_free(container);
+            val_free(idx);
+            return result;
+        }
+
+        if (container.type == VAL_STRING) {
+            const char *str = container.sv ? container.sv : "";
+            long long slen = (long long)strlen(str);
+            if (i < 0) i += slen;
+            if (i < 0 || i >= slen) {
+                val_free(container);
+                val_free(idx);
+                runtime_error("string index %lld out of bounds", i);
+                return NULL_VAL;
+            }
+            char ch[2] = {str[i], '\0'};
+            SubVal result = make_str(ch);
+            val_free(container);
+            val_free(idx);
+            return result;
+        }
+
+        /* Object property access: obj["key"] */
+        if (container.type == VAL_OBJECT && container.obj) {
+            SubVal key_val = val_to_str(idx);
+            SubVal result = val_copy(object_get(container.obj, key_val.sv));
+            val_free(key_val);
+            val_free(container);
+            val_free(idx);
+            return result;
+        }
+
+        val_free(container);
+        val_free(idx);
+        runtime_error("cannot index into %s", type_name(container.type));
+        return NULL_VAL;
+    }
+
+    /* ============================================================
+       Ternary Expression (cond ? then : else)
+       ============================================================ */
+    case AST_TERNARY_EXPR: {
+        SubVal cond = eval(node->condition, env);
+        if (is_truthy(cond))
+            return node->left  ? eval(node->left, env) : NULL_VAL;
+        return node->right ? eval(node->right, env) : NULL_VAL;
+    }
+
+    /* ============================================================
+       Function Call (builtins + user functions + member methods)
+       ============================================================ */
+    case AST_CALL_EXPR:
+        return eval_call_expr(node, env);
 
     /* ============================================================
        Catch / Finally clauses (handled by AST_TRY_STMT)

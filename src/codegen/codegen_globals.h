@@ -23,7 +23,7 @@
 
 #include "../include/sub_compiler.h"
 
-#define GLOBALS_MAX 256
+#define GLOBALS_MAX 4096
 
 typedef struct {
     ASTNode *decls[GLOBALS_MAX];   /* the AST_VAR_DECL / AST_CONST_DECL nodes */

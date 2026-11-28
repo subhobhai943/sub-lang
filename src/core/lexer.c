@@ -385,6 +385,32 @@ static Token scan_number(Lexer *L) {
         return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
     }
 
+    /* Binary: 0b... */
+    if (peek(L) == '0' && (peek_next(L) == 'b' || peek_next(L) == 'B')) {
+        advance(L); advance(L);       /* 0b */
+        if (peek(L) != '0' && peek(L) != '1')
+            lex_error(L, "Expected binary digits after '0b'");
+        while (peek(L) == '0' || peek(L) == '1')
+            advance(L);
+        if (isdigit((unsigned char)peek(L)))
+            lex_error(L, "Invalid digit in binary literal");
+        int len = (int)(L->ptr - start);
+        return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+    }
+
+    /* Octal: 0o... */
+    if (peek(L) == '0' && (peek_next(L) == 'o' || peek_next(L) == 'O')) {
+        advance(L); advance(L);       /* 0o */
+        if (peek(L) < '0' || peek(L) > '7')
+            lex_error(L, "Expected octal digits after '0o'");
+        while (peek(L) >= '0' && peek(L) <= '7')
+            advance(L);
+        if (isdigit((unsigned char)peek(L)))
+            lex_error(L, "Invalid digit in octal literal");
+        int len = (int)(L->ptr - start);
+        return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+    }
+
     /* Decimal integer or float */
     while (isdigit((unsigned char)peek(L)))
         advance(L);
@@ -470,7 +496,11 @@ static Token scan_operator_or_punct(Lexer *L) {
         }
         case '*': {
             if (n == '=') { advance(L); return make_token(TOKEN_OPERATOR, "*=", L->line, start_col); }
-            if (n == '*') { advance(L); return make_token(TOKEN_OPERATOR, "**", L->line, start_col); }
+            if (n == '*') {
+                advance(L);
+                if (peek(L) == '=') { advance(L); return make_token(TOKEN_OPERATOR, "**=", L->line, start_col); }
+                return make_token(TOKEN_OPERATOR, "**", L->line, start_col);
+            }
             return make_token(TOKEN_OPERATOR, "*", L->line, start_col);
         }
         case '/': {
@@ -492,12 +522,20 @@ static Token scan_operator_or_punct(Lexer *L) {
         }
         case '<': {
             if (n == '=') { advance(L); return make_token(TOKEN_OPERATOR, "<=", L->line, start_col); }
-            if (n == '<') { advance(L); return make_token(TOKEN_OPERATOR, "<<", L->line, start_col); }
+            if (n == '<') {
+                advance(L);
+                if (peek(L) == '=') { advance(L); return make_token(TOKEN_OPERATOR, "<<=", L->line, start_col); }
+                return make_token(TOKEN_OPERATOR, "<<", L->line, start_col);
+            }
             return make_token(TOKEN_OPERATOR, "<", L->line, start_col);
         }
         case '>': {
             if (n == '=') { advance(L); return make_token(TOKEN_OPERATOR, ">=", L->line, start_col); }
-            if (n == '>') { advance(L); return make_token(TOKEN_OPERATOR, ">>", L->line, start_col); }
+            if (n == '>') {
+                advance(L);
+                if (peek(L) == '=') { advance(L); return make_token(TOKEN_OPERATOR, ">>=", L->line, start_col); }
+                return make_token(TOKEN_OPERATOR, ">>", L->line, start_col);
+            }
             return make_token(TOKEN_OPERATOR, ">", L->line, start_col);
         }
         case '&': {

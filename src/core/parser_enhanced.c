@@ -218,6 +218,19 @@ static void skip_separators(ParserState *state) {
     }
 }
 
+static bool peek_after_separators_is(ParserState *state, TokenType a, TokenType b) {
+    if (!state || !state->tokens) return false;
+    int i = state->current;
+    while (i < state->token_count &&
+           (state->tokens[i].type == TOKEN_NEWLINE ||
+            state->tokens[i].type == TOKEN_SEMICOLON)) {
+        i++;
+    }
+    if (i >= state->token_count) return false;
+    TokenType t = state->tokens[i].type;
+    return t == a || t == b;
+}
+
 /* Type parsing helpers */
 static DataType data_type_from_token(Token *tok) {
     if (!tok) return TYPE_UNKNOWN;
@@ -260,7 +273,12 @@ static ASTNode* parse_primary(ParserState *state) {
     if (match(state, TOKEN_NUMBER)) {
         ASTNode *node = create_node(AST_LITERAL, tok, tok->value);
         if (!node) return NULL;
-        node->data_type = strchr(tok->value, '.') ? TYPE_FLOAT : TYPE_INT;
+        bool is_f = false;
+        if (sub_classify_number_literal(tok->value, &is_f, NULL)) {
+            node->data_type = is_f ? TYPE_FLOAT : TYPE_INT;
+        } else {
+            node->data_type = strchr(tok->value, '.') ? TYPE_FLOAT : TYPE_INT;
+        }
         advance(state);
         return node;
     }
@@ -323,11 +341,13 @@ static ASTNode* parse_primary(ParserState *state) {
                 if (match(state, TOKEN_COMMA)) {
                     advance(state);
                     skip_separators(state);
+                    if (match(state, TOKEN_RBRACKET)) break;
                     continue;
                 }
                 break;
             }
         }
+        skip_separators(state);
         expect(state, TOKEN_RBRACKET, "Expected ']' after array literal");
         return array;
     }
@@ -346,6 +366,7 @@ static ASTNode* parse_primary(ParserState *state) {
                 if (match(state, TOKEN_IDENTIFIER) || match(state, TOKEN_STRING_LITERAL)) {
                     advance(state);
                     expect(state, TOKEN_COLON, "Expected ':' after object key");
+                    skip_separators(state);
                     ASTNode *value = parse_expression(state);
                     pair = create_node(AST_VAR_DECL, key_tok, key_tok->value);
                     if (!pair) {
@@ -369,11 +390,13 @@ static ASTNode* parse_primary(ParserState *state) {
                 if (match(state, TOKEN_COMMA)) {
                     advance(state);
                     skip_separators(state);
+                    if (match(state, TOKEN_RBRACE)) break;
                     continue;
                 }
                 break;
             }
         }
+        skip_separators(state);
         expect(state, TOKEN_RBRACE, "Expected '}' after object literal");
         return obj;
     }
@@ -707,6 +730,7 @@ static ASTNode* parse_logical_and(ParserState *state) {
     while (check_operator(state, "&&")) {
         Token *op = current_token(state);
         advance(state);
+        skip_separators(state);
         ASTNode *right = parse_bitwise_shift(state);
         ASTNode *node = create_node(AST_BINARY_EXPR, op, op->value);
         if (!node) {
@@ -726,6 +750,7 @@ static ASTNode* parse_logical_or(ParserState *state) {
     while (check_operator(state, "||")) {
         Token *op = current_token(state);
         advance(state);
+        skip_separators(state);
         ASTNode *right = parse_logical_and(state);
         ASTNode *node = create_node(AST_BINARY_EXPR, op, op->value);
         if (!node) {
@@ -1091,6 +1116,9 @@ static ASTNode* parse_if(ParserState *state) {
     skip_separators(state);
 
     if_node->body = parse_block(state, true);
+    if (peek_after_separators_is(state, TOKEN_ELIF, TOKEN_ELSE)) {
+        skip_separators(state);
+    }
 
     if (match(state, TOKEN_ELIF)) {
         if_node->right = parse_if(state);

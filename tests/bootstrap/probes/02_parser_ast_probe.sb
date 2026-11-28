@@ -1,0 +1,94 @@
+# Probe 02: mutually recursive recursive-descent parser building nested
+# mutable AST objects and evaluating with null leaf checks & reference mutation.
+
+fn cur_tok(st) {
+    if st.pos >= len(st.toks) { return null }
+    return st.toks[st.pos]
+}
+
+fn advance(st) {
+    let t = cur_tok(st)
+    if t != null { st.pos = st.pos + 1 }
+    return t
+}
+
+fn make_lit(v) {
+    return {kind: "lit", val: v, op: null, left: null, right: null}
+}
+
+fn make_bin(op, l, r) {
+    return {kind: "bin", val: 0, op: op, left: l, right: r}
+}
+
+fn parse_factor(st) {
+    let t = cur_tok(st)
+    if t == null { return make_lit(0) }
+    if t == "(" {
+        advance(st)
+        let inner = parse_expr(st)
+        if cur_tok(st) == ")" { advance(st) }
+        return inner
+    }
+    if t == "-" {
+        advance(st)
+        return make_bin("-", make_lit(0), parse_factor(st))
+    }
+    advance(st)
+    return make_lit(int(t))
+}
+
+fn parse_term(st) {
+    let node = parse_factor(st)
+    while cur_tok(st) == "*" || cur_tok(st) == "/" {
+        let op = advance(st)
+        let rhs = parse_factor(st)
+        node = make_bin(op, node, rhs)
+    }
+    return node
+}
+
+fn parse_expr(st) {
+    let node = parse_term(st)
+    while cur_tok(st) == "+" || cur_tok(st) == "-" {
+        let op = advance(st)
+        let rhs = parse_term(st)
+        node = make_bin(op, node, rhs)
+    }
+    return node
+}
+
+fn rewrite_negatives(node) {
+    if node == null { return 0 }
+    if node.kind == "lit" && node.val < 0 {
+        node.val = 0 - node.val
+    }
+    if node.left != null { rewrite_negatives(node.left) }
+    if node.right != null { rewrite_negatives(node.right) }
+    return 1
+}
+
+fn eval_ast(node) {
+    if node.kind == "lit" { return node.val }
+    let lv = eval_ast(node.left)
+    let rv = eval_ast(node.right)
+    if node.op == "+" { return lv + rv }
+    if node.op == "-" { return lv - rv }
+    if node.op == "*" { return lv * rv }
+    return lv / rv
+}
+
+fn format_ast(node) {
+    if node.kind == "lit" { return str(node.val) }
+    return "(" + node.op + " " + format_ast(node.left) + " " + format_ast(node.right) + ")"
+}
+
+let st = {toks: ["(", "3", "+", "4", "*", "5", ")", "-", "10", "/", "2", "+", "-0"], pos: 0}
+let ast = parse_expr(st)
+println(format_ast(ast))
+println(eval_ast(ast))
+
+let st2 = {toks: ["2", "*", "(", "6", "+", "4", ")", "-", "3"], pos: 0}
+let ast2 = parse_expr(st2)
+rewrite_negatives(ast2)
+println(format_ast(ast2))
+println(eval_ast(ast2))

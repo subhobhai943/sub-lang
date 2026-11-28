@@ -50,6 +50,8 @@ DataType infer_elem_type(ASTNode *expr);
    backends that store object values as tagged 64-bit slots. */
 void prop_record(const char *var_name, const char *prop_name, DataType t);
 DataType obj_prop_type(const char *var_name, const char *prop_name);
+void prop_elem_record(const char *var_name, const char *prop_name, DataType elem);
+DataType obj_prop_elem_type(const char *var_name, const char *prop_name);
 
 /* Clear the object-property table; call once per program generation so a
    previous program's properties do not leak into this one's. */

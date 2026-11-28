@@ -106,6 +106,18 @@ void e_movzx_r_mem8(Buf *b, int dst, int base, int32_t disp) {
     modrm_mem(b, dst, base, disp);
 }
 
+void e_movzx_r_mem16(Buf *b, int dst, int base, int32_t disp) {
+    rex(b, 1, dst, base);
+    buf_u8(b, 0x0F); buf_u8(b, 0xB7);
+    modrm_mem(b, dst, base, disp);
+}
+
+void e_mov_r32_mem(Buf *b, int dst, int base, int32_t disp) {
+    rex(b, 0, dst, base);
+    buf_u8(b, 0x8B);
+    modrm_mem(b, dst, base, disp);
+}
+
 void e_mov_mem8_r(Buf *b, int base, int32_t disp, int src) {
     /* An explicit REX is required to reach the low byte of rsi/rdi/rsp/rbp;
        without it those encodings mean ah/ch/dh/bh instead. */
@@ -170,6 +182,16 @@ static void alu_ri(Buf *b, int ext, int dst, int32_t imm) {
 
 void e_add_r_imm(Buf *b, int dst, int32_t imm) { if (imm) alu_ri(b, 0, dst, imm); }
 void e_sub_r_imm(Buf *b, int dst, int32_t imm) { if (imm) alu_ri(b, 5, dst, imm); }
+
+size_t e_sub_r_imm32_patch(Buf *b, int dst) {
+    rex(b, 1, 0, dst);
+    buf_u8(b, 0x81);
+    modrm_rr(b, 5, dst);
+    size_t site = b->len;
+    buf_u32(b, 0);
+    return site;
+}
+
 void e_and_r_imm(Buf *b, int dst, int32_t imm) { alu_ri(b, 4, dst, imm); }
 void e_cmp_r_imm(Buf *b, int dst, int32_t imm) { alu_ri(b, 7, dst, imm); }
 
@@ -186,6 +208,21 @@ void e_sar_r_imm8(Buf *b, int dst, uint8_t n) {
 void e_shr_r_imm8(Buf *b, int dst, uint8_t n) {
     rex(b, 1, 0, dst);
     buf_u8(b, 0xC1); modrm_rr(b, 5, dst); buf_u8(b, n);
+}
+
+void e_shl_r_cl(Buf *b, int dst) {
+    rex(b, 1, 0, dst);
+    buf_u8(b, 0xD3); modrm_rr(b, 4, dst);
+}
+
+void e_sar_r_cl(Buf *b, int dst) {
+    rex(b, 1, 0, dst);
+    buf_u8(b, 0xD3); modrm_rr(b, 7, dst);
+}
+
+void e_shr_r_cl(Buf *b, int dst) {
+    rex(b, 1, 0, dst);
+    buf_u8(b, 0xD3); modrm_rr(b, 5, dst);
 }
 
 /* ---------------- Unary and division ---------------- */

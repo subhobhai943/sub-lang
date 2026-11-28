@@ -85,6 +85,7 @@ test_hello.c
 /*.c
 /*.go
 !tests/*.py
+!tests/bootstrap/*.py
 !examples/*.py
 
 # installer/ is hand-written packaging source, not transpiler output. The

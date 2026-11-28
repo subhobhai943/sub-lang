@@ -105,14 +105,17 @@ static void here(size_t site) { e_patch_rel32(T, site, C->text.len); }
 /* Class declarations, so `Point.new` can find its field defaults wherever
    the class was declared. The registry points into the program AST and owns
    nothing; it is rebuilt per compilation. */
-#define MAX_NATIVE_CLASSES 64
-static ASTNode *g_native_classes[MAX_NATIVE_CLASSES];
-static int g_native_class_count;
+static ASTNode **g_native_classes;
+static int g_native_class_count, g_native_class_cap;
 
 static void native_classes_collect(ASTNode *n) {
-    if (!n || g_native_class_count >= MAX_NATIVE_CLASSES) return;
-    if (n->type == AST_CLASS_DECL)
+    if (!n) return;
+    if (n->type == AST_CLASS_DECL) {
+        if (g_native_class_count == g_native_class_cap)
+            g_native_classes = grow(g_native_classes, &g_native_class_cap,
+                                    sizeof(ASTNode *));
         g_native_classes[g_native_class_count++] = n;
+    }
     native_classes_collect(n->body);
     native_classes_collect(n->left);
     native_classes_collect(n->right);
@@ -289,16 +292,19 @@ static int builtin_fixed_type(const char *name, DataType *out) {
     static const struct { const char *n; DataType t; } tab[] = {
         {"str", TYPE_STRING}, {"to_string", TYPE_STRING}, {"upper", TYPE_STRING},
         {"lower", TYPE_STRING}, {"trim", TYPE_STRING}, {"type", TYPE_STRING},
+        {"chr", TYPE_STRING}, {"ord", TYPE_INT},
         {"int", TYPE_INT}, {"len", TYPE_INT}, {"floor", TYPE_INT},
         {"ceil", TYPE_INT}, {"round", TYPE_INT},
         {"float", TYPE_FLOAT}, {"sqrt", TYPE_FLOAT},
         {"print", TYPE_VOID}, {"println", TYPE_VOID}, {"show", TYPE_VOID},
+        {"eprint", TYPE_VOID}, {"eprintln", TYPE_VOID},
         {"read_file", TYPE_STRING}, {"sha256", TYPE_STRING}, {"write_file", TYPE_INT},
-        {"append_file", TYPE_INT}, {"file_exists", TYPE_BOOL},
-        {"is_dir", TYPE_BOOL}, {"mkdir", TYPE_BOOL}, {"list_dir", TYPE_ARRAY},
-        {"remove", TYPE_BOOL}, {"rename", TYPE_BOOL}, {"env", TYPE_STRING},
-        {"args", TYPE_ARRAY}, {"exec", TYPE_OBJECT}, {"object_keys", TYPE_ARRAY},
-        {"exit", TYPE_VOID},
+        {"append_file", TYPE_INT}, {"read_bytes", TYPE_ARRAY}, {"write_bytes", TYPE_INT},
+        {"file_exists", TYPE_BOOL}, {"is_dir", TYPE_BOOL}, {"mkdir", TYPE_BOOL},
+        {"list_dir", TYPE_ARRAY}, {"remove", TYPE_BOOL}, {"rename", TYPE_BOOL},
+        {"chmod", TYPE_BOOL}, {"env", TYPE_STRING}, {"args", TYPE_ARRAY},
+        {"exec", TYPE_OBJECT}, {"keys", TYPE_ARRAY}, {"object_keys", TYPE_ARRAY},
+        {"has_key", TYPE_BOOL}, {"exit", TYPE_VOID},
         {NULL, TYPE_UNKNOWN}
     };
     for (int i = 0; tab[i].n; i++)
@@ -321,16 +327,13 @@ static DataType ty(ASTNode *n) {
     case AST_OBJECT_LITERAL:
         return TYPE_OBJECT;
     case AST_ARRAY_ACCESS: {
-        /* obj["k"] has the property's recorded type, not an array element
-           type. Falls back through infer_expr_type, which consults the
-           same property registry the other backends use. */
-        if (n->left && infer_expr_type(n->left) == TYPE_OBJECT)
+        DataType lt = n->left ? ty(n->left) : TYPE_UNKNOWN;
+        if (lt == TYPE_OBJECT || (n->left && infer_expr_type(n->left) == TYPE_OBJECT))
             return infer_expr_type(n);
+        if (lt == TYPE_STRING) return TYPE_STRING;
         return elem_type_of(n->left);
     }
     case AST_MEMBER_ACCESS:
-        /* .length is an int; obj.field is the property's recorded type;
-           ClassName.new is an object. */
         if (n->value && !strcmp(n->value, "length")) return TYPE_INT;
         if (n->value && !strcmp(n->value, "new")) return TYPE_OBJECT;
         return infer_expr_type(n);
@@ -342,6 +345,9 @@ static DataType ty(ASTNode *n) {
     case AST_BINARY_EXPR: {
         const char *op = n->value;
         if (is_cmp_op(op) || is_logic_op(op)) return TYPE_BOOL;
+        if (op && (!strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^") ||
+                   !strcmp(op, "<<") || !strcmp(op, ">>")))
+            return TYPE_INT;
         DataType lt = ty(n->left), rt = ty(n->right);
         if (op && !strcmp(op, "+") && (lt == TYPE_STRING || rt == TYPE_STRING))
             return TYPE_STRING;
@@ -355,6 +361,7 @@ static DataType ty(ASTNode *n) {
     case AST_UNARY_EXPR: {
         const char *op = n->value;
         if (op && (!strcmp(op, "!") || !strcmp(op, "not"))) return TYPE_BOOL;
+        if (op && !strcmp(op, "~")) return TYPE_INT;
         return ty(n->right ? n->right : n->left);
     }
     case AST_TERNARY_EXPR: {
@@ -394,8 +401,6 @@ static DataType ty(ASTNode *n) {
 static DataType elem_type_of(ASTNode *n) {
     if (!n) return TYPE_INT;
     if (n->type == AST_ARRAY_LITERAL) {
-        /* `let out = []` says nothing on its own; the shared inference pass
-           writes what the pushes into it revealed onto the literal. */
         if (n->child_count == 0 && n->elem_type != TYPE_UNKNOWN &&
             n->elem_type != TYPE_AUTO)
             return n->elem_type;
@@ -407,11 +412,12 @@ static DataType elem_type_of(ASTNode *n) {
             if (t == e) continue;
             if ((t == TYPE_INT && e == TYPE_FLOAT) ||
                 (t == TYPE_FLOAT && e == TYPE_INT)) { t = TYPE_FLOAT; continue; }
-            nc_fail(C, "an array mixing %s and %s elements is not supported by "
-                       "the native backend (line %d)",
-                    t == TYPE_STRING ? "text" : "numbers",
-                    e == TYPE_STRING ? "text" : "numbers", n->line);
-            return TYPE_INT;
+            return TYPE_GENERIC;
+        }
+        if (t == TYPE_INT || t == TYPE_BOOL) {
+            for (int i = 0; i < n->child_count; i++) {
+                if (expr_is_null_literal(n->children[i])) return TYPE_GENERIC;
+            }
         }
         return t == TYPE_UNKNOWN ? TYPE_INT : t;
     }
@@ -421,10 +427,17 @@ static DataType elem_type_of(ASTNode *n) {
         DataType t = infer_elem_type_of_var(n->value);
         if (t != TYPE_UNKNOWN) return t;
     }
-    /* split() builds an array of strings, and a user function that returns an
-       array carries what it holds on its declaration. */
+    if (n->type == AST_MEMBER_ACCESS || n->type == AST_ARRAY_ACCESS) {
+        DataType t = infer_elem_type(n);
+        if (t != TYPE_UNKNOWN && t != TYPE_AUTO) return t;
+    }
     if (n->type == AST_CALL_EXPR && n->value) {
-        if (!strcmp(n->value, "split")) return TYPE_STRING;
+        if (!strcmp(n->value, "split") || !strcmp(n->value, "keys") ||
+            !strcmp(n->value, "object_keys") || !strcmp(n->value, "args") ||
+            !strcmp(n->value, "list_dir"))
+            return TYPE_STRING;
+        if (!strcmp(n->value, "read_bytes") || !strcmp(n->value, "range"))
+            return TYPE_INT;
         ASTNode *decl = fn_find(n->value);
         if (decl && decl->elem_type != TYPE_UNKNOWN &&
             decl->elem_type != TYPE_AUTO)
@@ -433,14 +446,24 @@ static DataType elem_type_of(ASTNode *n) {
     return TYPE_INT;
 }
 
-/* The tag stored in an array header, so the runtime can print elements. */
-static int array_kind(DataType elem) {
-    switch (elem) {
-    case TYPE_FLOAT:  return AK_FLOAT;
-    case TYPE_STRING: return AK_STRING;
-    case TYPE_BOOL:   return AK_BOOL;
-    default:          return AK_INT;
+static int vk_from_type(DataType t) {
+    switch (t) {
+    case TYPE_FLOAT:   return VK_FLOAT;
+    case TYPE_STRING:  return VK_STRING;
+    case TYPE_BOOL:    return VK_BOOL;
+    case TYPE_NULL:    return VK_NULL;
+    case TYPE_ARRAY:   return VK_ARRAY;
+    case TYPE_OBJECT:  return VK_OBJECT;
+    case TYPE_GENERIC: return VK_DYNAMIC;
+    default:           return VK_INT;
     }
+}
+
+/* The tag stored in an array header, so the runtime can format/push elements. */
+static int array_kind(DataType elem) {
+    if (elem == TYPE_GENERIC || elem == TYPE_UNKNOWN || elem == TYPE_AUTO)
+        return elem == TYPE_GENERIC ? AK_DYNAMIC : AK_INT;
+    return vk_from_type(elem);
 }
 
 /* An unresolved type is compiled as an integer: that is what the semantic
@@ -491,20 +514,51 @@ static void fail_unsupported(ASTNode *n, const char *what) {
                    "(node kind %d, line %d)", what, (int)n->type, n->line);
 }
 
-static int native_system_builtin(const char *name) {
-    static const char *names[] = {
-        "read_file", "sha256", "write_file", "append_file", "file_exists", "is_dir",
-        "mkdir", "list_dir", "remove", "rename", "env", "args", "exit",
-        "exec", "object_keys", "net_fetch", "net_post", "net_download", NULL
-    };
-    for (int i = 0; names[i]; i++)
-        if (name && strcmp(name, names[i]) == 0) return 1;
+static int is_unresolved_obj_read(ASTNode *n) {
+    if (!n) return 0;
+    if (n->type == AST_ARRAY_ACCESS && n->left &&
+        (ty(n->left) == TYPE_OBJECT || infer_expr_type(n->left) == TYPE_OBJECT)) {
+        DataType t = infer_expr_type(n);
+        return (t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_GENERIC || t == TYPE_NULL);
+    }
+    if (n->type == AST_MEMBER_ACCESS && n->left && n->value &&
+        strcmp(n->value, "length") != 0 && strcmp(n->value, "new") != 0 &&
+        (ty(n->left) == TYPE_OBJECT || ty(n->left) == TYPE_GENERIC ||
+         infer_expr_type(n->left) == TYPE_OBJECT)) {
+        DataType t = infer_expr_type(n);
+        return (t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_GENERIC || t == TYPE_NULL);
+    }
     return 0;
 }
 
-/* ----------------------------------------------------------------
-   Conversions - `from` is in RAX, leave the `want` form in RAX
-   ---------------------------------------------------------------- */
+static int is_obj_slot_expr(ASTNode *n) {
+    if (!n) return 0;
+    if (n->type == AST_ARRAY_ACCESS && n->left &&
+        (ty(n->left) == TYPE_OBJECT || infer_expr_type(n->left) == TYPE_OBJECT))
+        return 1;
+    if (n->type == AST_MEMBER_ACCESS && n->left && n->value &&
+        strcmp(n->value, "length") != 0 && strcmp(n->value, "new") != 0 &&
+        (ty(n->left) == TYPE_OBJECT || ty(n->left) == TYPE_GENERIC ||
+         infer_expr_type(n->left) == TYPE_OBJECT))
+        return 1;
+    return 0;
+}
+
+/* Evaluate base object -> RDI and key string -> RSI. */
+static void gen_obj_base_and_key(ASTNode *n) {
+    gen_expr(n->left);
+    e_push(T, RAX);
+    if (n->type == AST_MEMBER_ACCESS) {
+        nc_load_cstr(C, RSI, n->value ? n->value : "");
+    } else if (n->right && n->right->type == AST_LITERAL &&
+               n->right->data_type == TYPE_STRING && n->right->value) {
+        nc_load_cstr(C, RSI, n->right->value);
+    } else {
+        gen_as(n->right, TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+    }
+    e_pop(T, RDI);
+}
 
 static void convert(DataType from, DataType want, ASTNode *src) {
     from = concrete(from);
@@ -521,6 +575,11 @@ static void convert(DataType from, DataType want, ASTNode *src) {
         e_cvttsd2si(T, RAX, XMM0);
         return;
     }
+    if (want == TYPE_INT && from == TYPE_STRING) {
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_STRTOL);
+        return;
+    }
     if (want == TYPE_INT && from == TYPE_BOOL) return;
     if (want == TYPE_BOOL && (from == TYPE_INT)) return;
 
@@ -533,6 +592,13 @@ static void convert(DataType from, DataType want, ASTNode *src) {
         else                         nc_call_rt(C, RT_I2S);
         return;
     }
+    if (from == TYPE_NULL) {
+        if (want == TYPE_FLOAT)  { e_mov_r_imm64(T, RAX, NULL_F64); return; }
+        if (want == TYPE_STRING) { nc_load_cstr(C, RAX, "null"); return; }
+        return;
+    }
+    if ((from == TYPE_GENERIC || want == TYPE_GENERIC) && want != TYPE_FLOAT)
+        return;
     if (from == TYPE_ARRAY || want == TYPE_ARRAY) {
         nc_fail(C, "an array cannot be used as a number here (line %d)",
                 src ? src->line : 0);
@@ -546,27 +612,52 @@ static void convert(DataType from, DataType want, ASTNode *src) {
     nc_fail(C, "unsupported conversion at line %d", src ? src->line : 0);
 }
 
-/* Bind an array-valued expression: everything but a fresh literal is copied,
-   because binding a SUB array copies it. A literal has no other owner yet,
-   so copying it would be pure waste. */
+/* Bind a value expression with D3 reference semantics: arrays and objects
+   share references across bindings and function calls cleanly. */
 static void gen_bind(ASTNode *n, DataType want) {
     gen_as(n, want);
-    if (concrete(want) == TYPE_ARRAY && n && n->type != AST_ARRAY_LITERAL) {
-        e_mov_r_r(T, RDI, RAX);
-        nc_call_rt(C, RT_ARR_COPY);
-    }
 }
 
 static void gen_as(ASTNode *n, DataType want) {
     DataType have = ty(n);
-    /* `null` in a numeric context is the NaN sentinel, not zero, so that a
-       nullable function's result can be told apart from a real 0.0. */
-    if (expr_is_null_literal(n) && concrete(want) == TYPE_FLOAT) {
-        e_mov_r_imm64(T, RAX, NULL_F64);
+    if (expr_is_null_literal(n)) {
+        DataType cw = concrete(want);
+        if (cw == TYPE_FLOAT)  e_mov_r_imm64(T, RAX, NULL_F64);
+        else if (cw == TYPE_STRING) nc_load_cstr(C, RAX, "null");
+        else e_xor_r_r(T, RAX, RAX);
+        return;
+    }
+    if (concrete(want) == TYPE_STRING && is_unresolved_obj_read(n)) {
+        gen_obj_base_and_key(n);
+        nc_call_rt(C, RT_OBJ_GETS);
         return;
     }
     gen_expr(n);
     convert(have, want, n);
+}
+
+/* Evaluate `v` converted to `target_t`, returning value in RAX and runtime VK_* in RDX. */
+static void gen_expr_with_vk(ASTNode *v, DataType target_t) {
+    if (v && expr_is_null_literal(v)) {
+        if (concrete(target_t) == TYPE_FLOAT) e_mov_r_imm64(T, RAX, NULL_F64);
+        else e_xor_r_r(T, RAX, RAX);
+        e_mov_r_imm64(T, RDX, VK_NULL);
+        return;
+    }
+    if (is_unresolved_obj_read(v)) {
+        gen_obj_base_and_key(v);
+        e_push(T, RDI); e_push(T, RSI);
+        nc_call_rt(C, RT_OBJ_GET_KIND);
+        e_pop(T, RSI); e_pop(T, RDI);
+        e_push(T, RAX);
+        nc_call_rt(C, RT_OBJ_GET);
+        e_pop(T, RDX);
+        return;
+    }
+    DataType eff = (target_t != TYPE_UNKNOWN && target_t != TYPE_AUTO && target_t != TYPE_GENERIC)
+                       ? target_t : ty(v);
+    gen_as(v, eff);
+    e_mov_r_imm64(T, RDX, (uint64_t)vk_from_type(eff));
 }
 
 /* ----------------------------------------------------------------
@@ -589,16 +680,71 @@ static void gen_literal(ASTNode *n) {
         e_mov_r_imm64(T, RAX, bits);
         return;
     }
-    e_mov_r_imm64(T, RAX, (uint64_t)strtoll(v, NULL, 10));
+    e_mov_r_imm64(T, RAX, (uint64_t)sub_parse_int_literal(v));
 }
 
 /* ----------------------------------------------------------------
    Conditions
    ---------------------------------------------------------------- */
 
-/* Leave 0 or 1 in RAX for the truthiness of `n`, matching the interpreter:
-   a string is true when it is non-empty, a number when it is non-zero. */
 static void gen_truth(ASTNode *n) {
+    if (is_unresolved_obj_read(n)) {
+        gen_obj_base_and_key(n);
+        e_push(T, RDI); e_push(T, RSI);
+        nc_call_rt(C, RT_OBJ_GET_KIND);
+        e_pop(T, RSI); e_pop(T, RDI);
+        e_push(T, RAX);                      /* kind */
+        nc_call_rt(C, RT_OBJ_GET);           /* val in RAX */
+        e_pop(T, RCX);                       /* kind in RCX */
+
+        e_cmp_r_imm(T, RCX, VK_NULL);
+        size_t is_null = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_STRING);
+        size_t is_str = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_ARRAY);
+        size_t is_arr = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_OBJECT);
+        size_t is_obj = e_jcc(T, CC_E);
+
+        /* int/bool/float raw non-zero check */
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+        size_t done_p = e_jmp(T);
+
+        here(is_str);
+        e_test_r_r(T, RAX, RAX);
+        size_t sn = e_jcc(T, CC_E);
+        e_movzx_r_mem8(T, RAX, RAX, 0);
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+        size_t done_s = e_jmp(T);
+
+        here(is_arr);
+        e_test_r_r(T, RAX, RAX);
+        size_t an = e_jcc(T, CC_E);
+        e_mov_r_mem(T, RAX, RAX, ARR_COUNT);
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+        size_t done_a = e_jmp(T);
+
+        here(is_obj);
+        e_test_r_r(T, RAX, RAX);
+        size_t on = e_jcc(T, CC_E);
+        e_mov_r_mem(T, RAX, RAX, OBJ_COUNT);
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+        size_t done_o = e_jmp(T);
+
+        here(is_null); here(sn); here(an); here(on);
+        e_xor_r_r(T, RAX, RAX);
+        here(done_p); here(done_s); here(done_a); here(done_o);
+        return;
+    }
+
     DataType t = concrete(ty(n));
     gen_expr(n);
     if (t == TYPE_INT || t == TYPE_BOOL) {
@@ -609,12 +755,23 @@ static void gen_truth(ASTNode *n) {
         e_movq_x_r(T, XMM0, RAX);
         e_xorpd(T, XMM1, XMM1);
         e_ucomisd(T, XMM0, XMM1);
-        e_setcc(T, CC_NE, RAX);          /* != 0, and NaN is unordered */
-        e_setcc(T, CC_P, RCX);           /* ... which counts as true too */
+        e_setcc(T, CC_NE, RAX);
+        e_setcc(T, CC_P, RCX);
         e_or_r_r(T, RAX, RCX);
         e_movzx_r_r8(T, RAX, RAX);
     } else if (t == TYPE_ARRAY) {
+        e_test_r_r(T, RAX, RAX);
+        size_t az = e_jcc(T, CC_E);
         e_mov_r_mem(T, RAX, RAX, ARR_COUNT);
+        here(az);
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+    } else if (t == TYPE_OBJECT) {
+        e_test_r_r(T, RAX, RAX);
+        size_t oz = e_jcc(T, CC_E);
+        e_mov_r_mem(T, RAX, RAX, OBJ_COUNT);
+        here(oz);
         e_test_r_r(T, RAX, RAX);
         e_setcc(T, CC_NE, RAX);
         e_movzx_r_r8(T, RAX, RAX);
@@ -663,6 +820,36 @@ static int gen_null_compare(ASTNode *n) {
     else return 0;
 
     int eq = !strcmp(op, "==");
+    if (is_obj_slot_expr(val)) {
+        gen_obj_base_and_key(val);
+        e_push(T, RDI); e_push(T, RSI);
+        nc_call_rt(C, RT_OBJ_GET_KIND);
+        e_pop(T, RSI); e_pop(T, RDI);
+        e_push(T, RAX);
+        nc_call_rt(C, RT_OBJ_GET);
+        e_pop(T, RCX);                       /* kind */
+        e_cmp_r_imm(T, RCX, VK_NULL);
+        size_t is_null = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_STRING);
+        size_t chk_ptr1 = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_ARRAY);
+        size_t chk_ptr2 = e_jcc(T, CC_E);
+        e_cmp_r_imm(T, RCX, VK_OBJECT);
+        size_t chk_ptr3 = e_jcc(T, CC_E);
+        /* VK_INT / VK_BOOL / VK_FLOAT (unless NaN, treat int/bool 0 != null) */
+        e_mov_r_imm64(T, RAX, eq ? 0 : 1);
+        size_t done1 = e_jmp(T);
+        here(chk_ptr1); here(chk_ptr2); here(chk_ptr3);
+        e_test_r_r(T, RAX, RAX);
+        e_setcc(T, eq ? CC_E : CC_NE, RAX);
+        e_movzx_r_r8(T, RAX, RAX);
+        size_t done2 = e_jmp(T);
+        here(is_null);
+        e_mov_r_imm64(T, RAX, eq ? 1 : 0);
+        here(done1); here(done2);
+        return 1;
+    }
+
     DataType vt = concrete(ty(val));
     gen_expr(val);
     if (vt == TYPE_FLOAT) {
@@ -709,6 +896,34 @@ static void gen_binary(ASTNode *n) {
             return;
         }
         if (is_cmp_op(op)) {
+            int l_unres = is_unresolved_obj_read(n->left);
+            int r_unres = is_unresolved_obj_read(n->right);
+            if ((!strcmp(op, "==") || !strcmp(op, "!=")) && (l_unres ^ r_unres)) {
+                ASTNode *slot_node = l_unres ? n->left : n->right;
+                ASTNode *str_node  = l_unres ? n->right : n->left;
+                gen_as(str_node, TYPE_STRING);
+                e_push(T, RAX);
+                gen_obj_base_and_key(slot_node);
+                e_push(T, RDI); e_push(T, RSI);
+                nc_call_rt(C, RT_OBJ_GET_KIND);
+                e_pop(T, RSI); e_pop(T, RDI);
+                e_push(T, RAX);
+                nc_call_rt(C, RT_OBJ_GET);
+                e_pop(T, RCX);               /* kind */
+                e_pop(T, RSI);               /* other string */
+                e_cmp_r_imm(T, RCX, VK_STRING);
+                size_t not_str = e_jcc(T, CC_NE);
+                e_mov_r_r(T, RDI, RAX);
+                nc_call_rt(C, RT_STRCMP);
+                e_cmp_r_imm(T, RAX, 0);
+                e_setcc(T, cmp_cc(op, 0), RAX);
+                e_movzx_r_r8(T, RAX, RAX);
+                size_t done = e_jmp(T);
+                here(not_str);
+                e_mov_r_imm64(T, RAX, !strcmp(op, "!=") ? 1 : 0);
+                here(done);
+                return;
+            }
             gen_as(n->left, TYPE_STRING);
             e_push(T, RAX);
             gen_as(n->right, TYPE_STRING);
@@ -722,6 +937,28 @@ static void gen_binary(ASTNode *n) {
         }
         nc_fail(C, "operator '%s' is not defined for strings (line %d)",
                 op, n->line);
+        return;
+    }
+
+    if (!strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^") ||
+        !strcmp(op, "<<") || !strcmp(op, ">>")) {
+        gen_as(n->left, TYPE_INT);
+        e_push(T, RAX);
+        gen_as(n->right, TYPE_INT);
+        e_mov_r_r(T, RCX, RAX);
+        e_pop(T, RAX);
+        if (!strcmp(op, "&"))      e_and_r_r(T, RAX, RCX);
+        else if (!strcmp(op, "|")) e_or_r_r(T, RAX, RCX);
+        else if (!strcmp(op, "^")) e_xor_r_r(T, RAX, RCX);
+        else {
+            e_cmp_r_imm(T, RCX, 64);
+            size_t ok = e_jcc(T, CC_B);
+            nc_load_cstr(C, RDI, "shift count out of range [0, 64)");
+            nc_call_rt(C, RT_DIE);
+            here(ok);
+            if (!strcmp(op, "<<")) e_shl_r_cl(T, RAX);
+            else                   e_sar_r_cl(T, RAX);
+        }
         return;
     }
 
@@ -799,16 +1036,100 @@ static void gen_binary(ASTNode *n) {
    Unary operators
    ---------------------------------------------------------------- */
 
+static void gen_add_one(DataType t, int is_dec) {
+    if (t == TYPE_FLOAT) {
+        e_mov_r_imm64(T, RCX, 0x3FF0000000000000ULL); /* 1.0 */
+        e_movq_x_r(T, XMM1, RCX);
+        e_movq_x_r(T, XMM0, RAX);
+        if (is_dec) e_subsd(T, XMM0, XMM1);
+        else        e_addsd(T, XMM0, XMM1);
+        e_movq_r_x(T, RAX, XMM0);
+    } else {
+        if (is_dec) e_sub_r_imm(T, RAX, 1);
+        else        e_add_r_imm(T, RAX, 1);
+    }
+}
+
+static void gen_incdec(ASTNode *n) {
+    int is_dec = (n->value && n->value[0] == '-');
+    int is_post = (n->left != NULL && n->right == NULL);
+    ASTNode *target = is_post ? n->left : n->right;
+    if (!target) { fail_unsupported(n, "expression"); return; }
+
+    if (target->type == AST_IDENTIFIER) {
+        Local *l = loc_find(target->value);
+        if (!l) {
+            nc_fail(C, "'%s' is used before assignment (line %d)",
+                    target->value ? target->value : "?", n->line);
+            return;
+        }
+        var_load(RAX, l);
+        if (is_post) e_push(T, RAX);
+        gen_add_one(l->type, is_dec);
+        var_store(l, RAX);
+        if (is_post) e_pop(T, RAX);
+        return;
+    }
+    if (target->type == AST_ARRAY_ACCESS && infer_expr_type(target->left) != TYPE_OBJECT) {
+        DataType elem = elem_type_of(target->left);
+        gen_expr(target->left);
+        e_push(T, RAX);                      /* arr */
+        gen_as(target->right, TYPE_INT);
+        e_push(T, RAX);                      /* idx */
+        e_mov_r_mem(T, RDI, RSP, 8);
+        e_mov_r_mem(T, RSI, RSP, 0);
+        nc_call_rt(C, RT_ARR_GET);
+        if (is_post) e_push(T, RAX);         /* old val */
+        gen_add_one(elem, is_dec);
+        if (!is_post) e_push(T, RAX);        /* new val */
+        e_mov_r_r(T, RDX, RAX);
+        e_mov_r_mem(T, RDI, RSP, 16);
+        e_mov_r_mem(T, RSI, RSP, 8);
+        e_mov_r_imm64(T, RCX, (uint64_t)vk_from_type(elem));
+        nc_call_rt(C, RT_ARR_SET);
+        e_pop(T, RAX);
+        e_add_r_imm(T, RSP, 16);
+        return;
+    }
+    if (is_obj_slot_expr(target)) {
+        DataType vt = ty(target);
+        gen_obj_base_and_key(target);
+        e_push(T, RDI); e_push(T, RSI);
+        nc_call_rt(C, RT_OBJ_GET);
+        if (is_post) e_push(T, RAX);
+        gen_add_one(vt, is_dec);
+        if (!is_post) e_push(T, RAX);
+        e_mov_r_r(T, RDX, RAX);
+        e_mov_r_mem(T, RDI, RSP, 16);
+        e_mov_r_mem(T, RSI, RSP, 8);
+        e_mov_r_imm64(T, RCX, (uint64_t)vk_from_type(vt));
+        nc_call_rt(C, RT_OBJ_SET);
+        e_pop(T, RAX);
+        e_add_r_imm(T, RSP, 16);
+        return;
+    }
+    nc_fail(C, "increment/decrement target is not assignable (line %d)", n->line);
+}
+
 static void gen_unary(ASTNode *n) {
     ASTNode *v = n->right ? n->right : n->left;
     const char *op = n->value ? n->value : "-";
 
+    if (!strcmp(op, "++") || !strcmp(op, "--")) {
+        gen_incdec(n);
+        return;
+    }
     if (!strcmp(op, "!") || !strcmp(op, "not")) {
         gen_truth(v);
         e_xor_r_r(T, RCX, RCX);
         e_cmp_r_imm(T, RAX, 0);
         e_setcc(T, CC_E, RAX);
         e_movzx_r_r8(T, RAX, RAX);
+        return;
+    }
+    if (!strcmp(op, "~")) {
+        gen_as(v, TYPE_INT);
+        e_not_r(T, RAX);
         return;
     }
     if (!strcmp(op, "+")) { gen_expr(v); return; }
@@ -837,39 +1158,54 @@ static const int ARG_REGS[6] = { RDI, RSI, RDX, RCX, R8, R9 };
 
 static void gen_user_call(ASTNode *n, ASTNode *decl) {
     int argc = n->child_count;
-    if (argc > 6) {
-        nc_fail(C, "the native backend supports at most 6 arguments; "
-                   "'%s' takes %d (line %d)", n->value, argc, n->line);
-        return;
-    }
     if (argc > decl->child_count) argc = decl->child_count;
 
+    if (argc <= 6) {
+        for (int i = 0; i < argc; i++) {
+            DataType pt = decl->children[i]->data_type;
+            gen_bind(n->children[i], concrete(pt));
+            e_push(T, RAX);
+        }
+        for (int i = argc - 1; i >= 0; i--) e_pop(T, ARG_REGS[i]);
+        nc_call_fn(C, n->value);
+        return;
+    }
+
+    int extra_bytes = ((argc - 6) * 8 + 15) & ~15;
+    int save_bytes = 48; /* 6 * 8, 16-byte aligned */
+    e_sub_r_imm(T, RSP, save_bytes + extra_bytes);
     for (int i = 0; i < argc; i++) {
         DataType pt = decl->children[i]->data_type;
         gen_bind(n->children[i], concrete(pt));
-        e_push(T, RAX);
+        int32_t off = (i < 6) ? (8 * i) : (save_bytes + 8 * (i - 6));
+        e_mov_mem_r(T, RSP, off, RAX);
     }
-    for (int i = argc - 1; i >= 0; i--) e_pop(T, ARG_REGS[i]);
+    for (int i = 0; i < 6; i++)
+        e_mov_r_mem(T, ARG_REGS[i], RSP, 8 * i);
+    e_add_r_imm(T, RSP, save_bytes);
     nc_call_fn(C, n->value);
+    e_add_r_imm(T, RSP, extra_bytes);
 }
 
-/* print / show put each argument on its own line; println puts them all on
-   one line separated by spaces. */
-static void gen_print(ASTNode *n, int one_line) {
+/* print/show/println and eprint/eprintln write to stdout or stderr. */
+static void gen_print_fd(ASTNode *n, int one_line, int to_stderr) {
+    RtId wr  = to_stderr ? RT_EWRITE : RT_WRITE;
+    RtId ps  = to_stderr ? RT_EPUTS  : RT_PUTS;
+    RtId psn = to_stderr ? RT_EPUTSN : RT_PUTSN;
     for (int i = 0; i < n->child_count; i++) {
         if (one_line && i > 0) {
             nc_load_cstr(C, RDI, " ");
             e_mov_r_imm64(T, RSI, 1);
-            nc_call_rt(C, RT_WRITE);
+            nc_call_rt(C, wr);
         }
         gen_as(n->children[i], TYPE_STRING);
         e_mov_r_r(T, RDI, RAX);
-        nc_call_rt(C, one_line ? RT_PUTSN : RT_PUTS);
+        nc_call_rt(C, one_line ? psn : ps);
     }
     if (one_line) {
         nc_load_cstr(C, RDI, "\n");
         e_mov_r_imm64(T, RSI, 1);
-        nc_call_rt(C, RT_WRITE);
+        nc_call_rt(C, wr);
     }
 }
 
@@ -945,16 +1281,12 @@ static void gen_call(ASTNode *n) {
     const char *fn = n->value;
     if (!fn) { nc_fail(C, "call with no callee (line %d)", n->line); return; }
 
-    if (!strcmp(fn, "print") || !strcmp(fn, "show")) { gen_print(n, 0); return; }
-    if (!strcmp(fn, "println"))                      { gen_print(n, 1); return; }
+    if (!strcmp(fn, "print") || !strcmp(fn, "show")) { gen_print_fd(n, 0, 0); return; }
+    if (!strcmp(fn, "println"))                      { gen_print_fd(n, 1, 0); return; }
+    if (!strcmp(fn, "eprint"))                       { gen_print_fd(n, 0, 1); return; }
+    if (!strcmp(fn, "eprintln"))                     { gen_print_fd(n, 1, 1); return; }
 
     ASTNode *a0 = n->child_count > 0 ? n->children[0] : NULL;
-
-    if (native_system_builtin(fn)) {
-        nc_fail(C, "%s() is not supported by the native backend; "
-                   "use the C backend instead (line %d)", fn, n->line);
-        return;
-    }
 
     if (!strcmp(fn, "str") || !strcmp(fn, "to_string")) {
         if (!a0) { nc_load_cstr(C, RAX, ""); return; }
@@ -963,8 +1295,137 @@ static void gen_call(ASTNode *n) {
     if (!strcmp(fn, "int"))   { if (a0) gen_as(a0, TYPE_INT);   else e_xor_r_r(T, RAX, RAX); return; }
     if (!strcmp(fn, "float")) { if (a0) gen_as(a0, TYPE_FLOAT); else e_xor_r_r(T, RAX, RAX); return; }
 
+    if (!strcmp(fn, "ord") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_ORD);
+        return;
+    }
+    if (!strcmp(fn, "chr") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_CHR);
+        return;
+    }
+    if ((!strcmp(fn, "keys") || !strcmp(fn, "object_keys")) && a0) {
+        gen_expr(a0);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_OBJ_KEYS);
+        return;
+    }
+    if (!strcmp(fn, "has_key") && n->child_count >= 2) {
+        gen_expr(a0);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_OBJ_HAS);
+        return;
+    }
+    if (!strcmp(fn, "args")) {
+        nc_call_rt(C, RT_ARGS);
+        return;
+    }
+    if (!strcmp(fn, "env") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_ENV);
+        return;
+    }
+    if (!strcmp(fn, "exit")) {
+        if (a0) gen_as(a0, TYPE_INT);
+        else e_xor_r_r(T, RAX, RAX);
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_imm64(T, RAX, 231);          /* sys_exit_group */
+        e_syscall(T);
+        return;
+    }
+    if (!strcmp(fn, "read_file") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_READ_FILE);
+        return;
+    }
+    if ((!strcmp(fn, "write_file") || !strcmp(fn, "append_file")) && n->child_count >= 2) {
+        int is_app = (!strcmp(fn, "append_file"));
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        e_mov_r_imm64(T, RDX, (uint64_t)is_app);
+        nc_call_rt(C, RT_WRITE_FILE);
+        return;
+    }
+    if (!strcmp(fn, "read_bytes") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_READ_BYTES);
+        return;
+    }
+    if (!strcmp(fn, "write_bytes") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_expr(n->children[1]);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_WRITE_BYTES);
+        return;
+    }
+    if ((!strcmp(fn, "file_exists") || !strcmp(fn, "is_dir")) && a0) {
+        int want_dir = (!strcmp(fn, "is_dir"));
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_imm64(T, RSI, (uint64_t)want_dir);
+        nc_call_rt(C, RT_FILE_EXISTS);
+        return;
+    }
+    if (!strcmp(fn, "mkdir") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_MKDIR);
+        return;
+    }
+    if (!strcmp(fn, "list_dir") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_LIST_DIR);
+        return;
+    }
+    if (!strcmp(fn, "remove") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_REMOVE);
+        return;
+    }
+    if (!strcmp(fn, "rename") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_RENAME);
+        return;
+    }
+    if (!strcmp(fn, "chmod") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_INT);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_CHMOD);
+        return;
+    }
+
     if (!strcmp(fn, "len")) {
-        DataType at = concrete(ty(a0));
+        DataType at = ty(a0);
+        if (at == TYPE_OBJECT || infer_expr_type(a0) == TYPE_OBJECT) {
+            gen_expr(a0);
+            e_mov_r_r(T, RDI, RAX);
+            nc_call_rt(C, RT_OBJ_LEN);
+            return;
+        }
+        at = concrete(at);
         if (at == TYPE_ARRAY) {
             gen_expr(a0);
             e_mov_r_mem(T, RAX, RAX, ARR_COUNT);
@@ -989,7 +1450,7 @@ static void gen_call(ASTNode *n) {
         }
         gen_expr(a0);
         e_push(T, RAX);
-        gen_as(n->children[1], elem_type_of(a0));
+        gen_expr_with_vk(n->children[1], elem_type_of(a0));
         e_mov_r_r(T, RSI, RAX);
         e_pop(T, RDI);
         nc_call_rt(C, RT_ARR_PUSH);
@@ -1123,11 +1584,36 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "type")) {
-        DataType t = concrete(ty(a0));
+        if (a0 && is_unresolved_obj_read(a0)) {
+            gen_obj_base_and_key(a0);
+            nc_call_rt(C, RT_OBJ_GET_KIND);
+            e_cmp_r_imm(T, RAX, VK_STRING); size_t is_s = e_jcc(T, CC_E);
+            e_cmp_r_imm(T, RAX, VK_FLOAT);  size_t is_f = e_jcc(T, CC_E);
+            e_cmp_r_imm(T, RAX, VK_BOOL);   size_t is_b = e_jcc(T, CC_E);
+            e_cmp_r_imm(T, RAX, VK_NULL);   size_t is_n = e_jcc(T, CC_E);
+            e_cmp_r_imm(T, RAX, VK_ARRAY);  size_t is_a = e_jcc(T, CC_E);
+            e_cmp_r_imm(T, RAX, VK_OBJECT); size_t is_o = e_jcc(T, CC_E);
+            nc_load_cstr(C, RAX, "int");    size_t d0 = e_jmp(T);
+            here(is_s); nc_load_cstr(C, RAX, "string"); size_t d1 = e_jmp(T);
+            here(is_f); nc_load_cstr(C, RAX, "float");  size_t d2 = e_jmp(T);
+            here(is_b); nc_load_cstr(C, RAX, "bool");   size_t d3 = e_jmp(T);
+            here(is_n); nc_load_cstr(C, RAX, "null");   size_t d4 = e_jmp(T);
+            here(is_a); nc_load_cstr(C, RAX, "array");  size_t d5 = e_jmp(T);
+            here(is_o); nc_load_cstr(C, RAX, "object");
+            here(d0); here(d1); here(d2); here(d3); here(d4); here(d5);
+            return;
+        }
+        DataType rt = ty(a0);
+        if (rt == TYPE_NULL || (a0 && expr_is_null_literal(a0))) {
+            nc_load_cstr(C, RAX, "null"); return;
+        }
+        DataType t = concrete(rt);
         nc_load_cstr(C, RAX,
                      t == TYPE_STRING ? "string" :
                      t == TYPE_FLOAT  ? "float"  :
-                     t == TYPE_BOOL   ? "bool"   : "int");
+                     t == TYPE_BOOL   ? "bool"   :
+                     t == TYPE_ARRAY  ? "array"  :
+                     t == TYPE_OBJECT ? "object" : "int");
         return;
     }
 
@@ -1141,6 +1627,8 @@ static void gen_call(ASTNode *n) {
 /* ----------------------------------------------------------------
    Expressions
    ---------------------------------------------------------------- */
+
+static ASTNode *block_first(ASTNode *n);
 
 static void gen_expr(ASTNode *n) {
     if (!n || C->failed) return;
@@ -1170,7 +1658,7 @@ static void gen_expr(ASTNode *n) {
         nc_call_rt(C, RT_ARR_NEW);
         e_push(T, RAX);
         for (int i = 0; i < n->child_count; i++) {
-            gen_as(n->children[i], elem);
+            gen_expr_with_vk(n->children[i], elem);
             e_mov_r_r(T, RSI, RAX);
             e_mov_r_mem(T, RDI, RSP, 0);
             nc_call_rt(C, RT_ARR_PUSH);
@@ -1180,24 +1668,19 @@ static void gen_expr(ASTNode *n) {
     }
 
     case AST_ARRAY_ACCESS: {
-        /* obj["key"]: string index reads a property. Non-literal or
-           non-string keys on an object are refused rather than guessed. */
-        if (infer_expr_type(n->left) == TYPE_OBJECT) {
-            if (!n->right || n->right->type != AST_LITERAL ||
-                n->right->data_type != TYPE_STRING || !n->right->value) {
-                nc_fail(C, "object indexing needs a literal string key "
-                           "(line %d)", n->line);
-                break;
-            }
-            DataType vt = ty(n);
-            gen_expr(n->left);
-            e_mov_r_r(T, RDI, RAX);
-            nc_load_cstr(C, RSI, n->right->value);
-            /* A property with no recorded static type could hold anything;
-               GETS renders whatever the slot actually holds, so the value
-               prints as what it is instead of as a raw pointer. */
-            nc_call_rt(C, (vt == TYPE_UNKNOWN || vt == TYPE_STRING)
-                             ? RT_OBJ_GETS : RT_OBJ_GET);
+        DataType lt = n->left ? ty(n->left) : TYPE_UNKNOWN;
+        if (lt == TYPE_OBJECT || (n->left && infer_expr_type(n->left) == TYPE_OBJECT)) {
+            gen_obj_base_and_key(n);
+            nc_call_rt(C, RT_OBJ_GET);
+            break;
+        }
+        if (lt == TYPE_STRING) {
+            gen_as(n->left, TYPE_STRING);
+            e_push(T, RAX);
+            gen_as(n->right, TYPE_INT);
+            e_mov_r_r(T, RSI, RAX);
+            e_pop(T, RDI);
+            nc_call_rt(C, RT_CHARAT);
             break;
         }
         gen_expr(n->left);
@@ -1213,11 +1696,9 @@ static void gen_expr(ASTNode *n) {
         const char *m = n->value;
         if (!m || !n->left) { fail_unsupported(n, "expression"); break; }
 
-        /* s.length on a string, a.length on an array keep their existing
-           meaning; o.length on an object is the property count. */
         DataType base = ty(n->left);
         if (!strcmp(m, "length")) {
-            if (base == TYPE_OBJECT) {
+            if (base == TYPE_OBJECT || infer_expr_type(n->left) == TYPE_OBJECT) {
                 gen_expr(n->left);
                 e_mov_r_r(T, RDI, RAX);
                 nc_call_rt(C, RT_OBJ_LEN);
@@ -1232,9 +1713,6 @@ static void gen_expr(ASTNode *n) {
             break;
         }
 
-        /* ClassName.new: a fresh object with the class's field defaults.
-           The class table is built from AST_CLASS_DECL by
-           native_classes_collect(). */
         if (!strcmp(m, "new") && n->left->type == AST_IDENTIFIER) {
             ASTNode *cls = native_class_lookup(n->left->value);
             if (!cls) {
@@ -1242,10 +1720,7 @@ static void gen_expr(ASTNode *n) {
                         n->left->value ? n->left->value : "?", n->line);
                 break;
             }
-            /* Instance with the class's declared field defaults, matching
-               the interpreter and the C backend. A method (fn) in the body
-               is refused rather than silently dropped. */
-            for (ASTNode *f = cls->body ? cls->body->body : NULL; f; f = f->next) {
+            for (ASTNode *f = block_first(cls->body); f; f = f->next) {
                 if (f->type != AST_VAR_DECL && f->type != AST_CONST_DECL) {
                     nc_fail(C, "class %s: only field declarations are "
                                "supported (line %d)", cls->value ? cls->value : "?", f->line);
@@ -1255,32 +1730,27 @@ static void gen_expr(ASTNode *n) {
             if (C->failed) break;
             e_mov_r_imm64(T, RDI, 8);
             nc_call_rt(C, RT_OBJ_NEW);
-            e_push(T, RAX);                          /* instance on the stack */
-            for (ASTNode *f = cls->body ? cls->body->body : NULL; f; f = f->next) {
+            e_push(T, RAX);
+            for (ASTNode *f = block_first(cls->body); f; f = f->next) {
                 if ((f->type == AST_VAR_DECL || f->type == AST_CONST_DECL) &&
-                    f->value && f->right) {
-                    DataType ft = ty(f->right);
-                    gen_as(f->right, ft);
+                    f->value) {
+                    if (f->right) gen_expr_with_vk(f->right, ty(f->right));
+                    else { e_xor_r_r(T, RAX, RAX); e_mov_r_imm64(T, RDX, VK_NULL); }
+                    e_mov_r_r(T, RCX, RDX);          /* vk  */
                     e_mov_r_r(T, RDX, RAX);          /* val */
                     nc_load_cstr(C, RSI, f->value);  /* key */
-                    e_mov_r_mem(T, RDI, RSP, 0);    /* obj from its stack slot */
-                    e_mov_r_imm64(T, RCX, (uint64_t)(ft == TYPE_STRING ? 1 : ft == TYPE_FLOAT ? 2 : ft == TYPE_BOOL ? 3 : 0));
+                    e_mov_r_mem(T, RDI, RSP, 0);
                     nc_call_rt(C, RT_OBJ_SET);
                 }
             }
-            e_pop(T, RAX);                           /* the instance */
+            e_pop(T, RAX);
             break;
         }
 
-        /* obj.field: read the property. Unknown-typed properties go
-           through GETS so the value is rendered per its runtime kind. */
-        if (base == TYPE_OBJECT || infer_expr_type(n->left) == TYPE_OBJECT) {
-            DataType vt = ty(n);
-            gen_expr(n->left);
-            e_mov_r_r(T, RDI, RAX);
-            nc_load_cstr(C, RSI, m);
-            nc_call_rt(C, (vt == TYPE_UNKNOWN || vt == TYPE_STRING)
-                             ? RT_OBJ_GETS : RT_OBJ_GET);
+        if (base == TYPE_OBJECT || base == TYPE_GENERIC ||
+            infer_expr_type(n->left) == TYPE_OBJECT) {
+            gen_obj_base_and_key(n);
+            nc_call_rt(C, RT_OBJ_GET);
             break;
         }
 
@@ -1289,28 +1759,34 @@ static void gen_expr(ASTNode *n) {
     }
 
     case AST_OBJECT_LITERAL: {
-        /* Build the object at runtime, one set per pair, exactly like the
-           C backend. Parser stores pairs as AST_VAR_DECL (value=key,
-           right=expr). Non-literal keys are refused: the runtime stores
-           C strings. */
         e_mov_r_imm64(T, RDI, 8);
         nc_call_rt(C, RT_OBJ_NEW);
-        e_push(T, RAX);                      /* object lives on the stack */
+        e_push(T, RAX);
         for (int i = 0; i < n->child_count; i++) {
             ASTNode *pair = n->children[i];
-            if (!pair || pair->type != AST_VAR_DECL || !pair->value || !pair->right) {
-                nc_fail(C, "object literals need literal keys (line %d)", n->line);
+            if (!pair) continue;
+            if (pair->type == AST_VAR_DECL && pair->value && pair->right) {
+                gen_expr_with_vk(pair->right, ty(pair->right));
+                e_mov_r_r(T, RCX, RDX);
+                e_mov_r_r(T, RDX, RAX);
+                nc_load_cstr(C, RSI, pair->value);
+                e_mov_r_mem(T, RDI, RSP, 0);
+                nc_call_rt(C, RT_OBJ_SET);
+            } else if (pair->left && pair->right) {
+                gen_as(pair->left, TYPE_STRING);
+                e_push(T, RAX);
+                gen_expr_with_vk(pair->right, ty(pair->right));
+                e_mov_r_r(T, RCX, RDX);
+                e_mov_r_r(T, RDX, RAX);
+                e_pop(T, RSI);
+                e_mov_r_mem(T, RDI, RSP, 0);
+                nc_call_rt(C, RT_OBJ_SET);
+            } else {
+                nc_fail(C, "object literal entry invalid (line %d)", n->line);
                 break;
             }
-            DataType vt = ty(pair->right);
-            gen_as(pair->right, vt);
-            e_mov_r_r(T, RDX, RAX);          /* val */
-            nc_load_cstr(C, RSI, pair->value);
-            e_mov_r_mem(T, RDI, RSP, 0);    /* obj from its stack slot */
-            e_mov_r_imm64(T, RCX, (uint64_t)(vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : vt == TYPE_BOOL ? 3 : 0));
-            nc_call_rt(C, RT_OBJ_SET);
         }
-        e_pop(T, RAX);                       /* the object */
+        e_pop(T, RAX);
         break;
     }
 
@@ -1486,14 +1962,50 @@ static void gen_for(ASTNode *n) {
                       n->children[0]->type == AST_RANGE_EXPR)
                      ? n->children[0] : NULL;
 
-    /* `for x in <array>`: the array and the index live in hidden slots so
-       they survive the body, which is free to reassign anything visible. */
-    /* An unknown collection type is taken to be an array. A function that is
-       imported but never called has no call site to infer its parameter from,
-       and refusing to compile it would make importing a module cost more than
-       using it. Strings are the only other thing `for x in y` accepts and
-       this backend does not support iterating one either way. */
     DataType coll = n->condition ? ty(n->condition) : TYPE_UNKNOWN;
+    if (!range && n->condition && coll == TYPE_STRING) {
+        int str_s, len_s, idx_s, var_s;
+        {
+            Local *s = loc_add_hidden("str");
+            Local *ln = loc_add_hidden("slen");
+            Local *i = loc_add_hidden("idx");
+            Local *v = loc_declare(n->value ? n->value : "ch", TYPE_STRING);
+            v->type = TYPE_STRING;
+            str_s = s->slot; len_s = ln->slot; idx_s = i->slot; var_s = v->slot;
+        }
+        gen_as(n->condition, TYPE_STRING);
+        e_mov_mem_r(T, RBP, disp(str_s), RAX);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_STRLEN);
+        e_mov_mem_r(T, RBP, disp(len_s), RAX);
+        e_xor_r_r(T, RAX, RAX);
+        e_mov_mem_r(T, RBP, disp(idx_s), RAX);
+
+        LoopCtx lc; loop_enter(&lc);
+        size_t top = C->text.len;
+        e_mov_r_mem(T, RCX, RBP, disp(idx_s));
+        e_mov_r_mem(T, RAX, RBP, disp(len_s));
+        e_cmp_r_r(T, RCX, RAX);
+        size_t out = e_jcc(T, CC_GE);
+
+        e_mov_r_mem(T, RDI, RBP, disp(str_s));
+        e_mov_r_r(T, RSI, RCX);
+        nc_call_rt(C, RT_CHARAT);
+        e_mov_mem_r(T, RBP, disp(var_s), RAX);
+
+        gen_block(n->body);
+
+        size_t step = C->text.len;
+        e_mov_r_mem(T, RAX, RBP, disp(idx_s));
+        e_add_r_imm(T, RAX, 1);
+        e_mov_mem_r(T, RBP, disp(idx_s), RAX);
+        size_t back = e_jmp(T); e_patch_rel32(T, back, top);
+        here(out);
+        loop_leave(&lc, step, C->text.len);
+        loc_release(mark);
+        return;
+    }
+
     if (!range && n->condition &&
         (coll == TYPE_ARRAY || coll == TYPE_UNKNOWN)) {
         DataType elem = elem_type_of(n->condition);
@@ -1589,6 +2101,110 @@ static void gen_return(ASTNode *n) {
     push_site(&F.rets, &F.nrets, &F.crets, e_jmp(T));
 }
 
+/* Compute `cur <op> rhs`, where `cur` (typed `cur_t`) is pushed at [RSP].
+   Pops `cur` and leaves the result in RAX, storing its resulting type in *out_t. */
+static void gen_compound_rhs(const char *op, ASTNode *lhs, DataType cur_t,
+                             ASTNode *rhs, DataType *out_t) {
+    DataType ct = concrete(cur_t);
+    DataType rt = ty(rhs);
+
+    if (!strcmp(op, "+=") && (ct == TYPE_STRING || rt == TYPE_STRING)) {
+        if (ct != TYPE_STRING) {
+            e_pop(T, RAX);
+            convert(cur_t, TYPE_STRING, lhs);
+            e_push(T, RAX);
+        }
+        gen_as(rhs, TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_CONCAT);
+        *out_t = TYPE_STRING;
+        return;
+    }
+
+    if (!strcmp(op, "&=") || !strcmp(op, "|=") || !strcmp(op, "^=") ||
+        !strcmp(op, "<<=") || !strcmp(op, ">>=")) {
+        if (ct == TYPE_FLOAT) {
+            e_pop(T, RAX);
+            e_movq_x_r(T, XMM0, RAX);
+            e_cvttsd2si(T, RAX, XMM0);
+            e_push(T, RAX);
+        }
+        gen_as(rhs, TYPE_INT);
+        e_mov_r_r(T, RCX, RAX);
+        e_pop(T, RAX);
+        if (!strcmp(op, "&="))      e_and_r_r(T, RAX, RCX);
+        else if (!strcmp(op, "|=")) e_or_r_r(T, RAX, RCX);
+        else if (!strcmp(op, "^=")) e_xor_r_r(T, RAX, RCX);
+        else {
+            e_cmp_r_imm(T, RCX, 64);
+            size_t ok = e_jcc(T, CC_B);
+            nc_load_cstr(C, RDI, "shift count out of range [0, 64)");
+            nc_call_rt(C, RT_DIE);
+            here(ok);
+            if (!strcmp(op, "<<=")) e_shl_r_cl(T, RAX);
+            else                    e_sar_r_cl(T, RAX);
+        }
+        *out_t = TYPE_INT;
+        return;
+    }
+
+    if (!strcmp(op, "**=")) {
+        int as_int = (ct == TYPE_INT && concrete(rt) == TYPE_INT &&
+                      !exponent_is_negative(rhs));
+        DataType t = as_int ? TYPE_INT : TYPE_FLOAT;
+        if (t == TYPE_FLOAT && ct != TYPE_FLOAT) {
+            e_pop(T, RAX);
+            e_cvtsi2sd(T, XMM0, RAX);
+            e_movq_r_x(T, RAX, XMM0);
+            e_push(T, RAX);
+        }
+        gen_as(rhs, t);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, as_int ? RT_IPOW : RT_FPOW);
+        *out_t = t;
+        return;
+    }
+
+    DataType common = num_merge(ct, concrete(rt));
+    int isf = (common == TYPE_FLOAT);
+    if (isf && ct != TYPE_FLOAT) {
+        e_pop(T, RAX);
+        e_cvtsi2sd(T, XMM0, RAX);
+        e_movq_r_x(T, RAX, XMM0);
+        e_push(T, RAX);
+    }
+    gen_as(rhs, common);
+    e_mov_r_r(T, RCX, RAX);
+    e_pop(T, RAX);
+    *out_t = common;
+
+    if (!strcmp(op, "/=")) {
+        e_mov_r_r(T, RDI, RAX); e_mov_r_r(T, RSI, RCX);
+        nc_call_rt(C, isf ? RT_FDIV : RT_IDIV);
+        return;
+    }
+    if (!strcmp(op, "%=")) {
+        e_mov_r_r(T, RDI, RAX); e_mov_r_r(T, RSI, RCX);
+        nc_call_rt(C, isf ? RT_FMOD : RT_IMOD);
+        return;
+    }
+    if (isf) {
+        e_movq_x_r(T, XMM0, RAX); e_movq_x_r(T, XMM1, RCX);
+        if (!strcmp(op, "+="))      e_addsd(T, XMM0, XMM1);
+        else if (!strcmp(op, "-=")) e_subsd(T, XMM0, XMM1);
+        else if (!strcmp(op, "*=")) e_mulsd(T, XMM0, XMM1);
+        else { nc_fail(C, "compound operator '%s' is not supported (line %d)", op, rhs ? rhs->line : 0); return; }
+        e_movq_r_x(T, RAX, XMM0);
+        return;
+    }
+    if (!strcmp(op, "+="))      e_add_r_r(T, RAX, RCX);
+    else if (!strcmp(op, "-=")) e_sub_r_r(T, RAX, RCX);
+    else if (!strcmp(op, "*=")) e_imul_r_r(T, RAX, RCX);
+    else nc_fail(C, "compound operator '%s' is not supported (line %d)", op, rhs ? rhs->line : 0);
+}
+
 static void gen_stmt(ASTNode *n) {
     if (!n || C->failed) return;
     switch (n->type) {
@@ -1608,13 +2224,16 @@ static void gen_stmt(ASTNode *n) {
 
     case AST_VAR_DECL:
     case AST_CONST_DECL: {
-        /* ty() knows about array literals where the semantic pass does not,
-           so it wins when it says the initialiser is an array. */
         DataType rt = ty(n->right);
-        DataType t = concrete(rt == TYPE_ARRAY ? TYPE_ARRAY
-                              : (n->data_type != TYPE_UNKNOWN &&
-                                 n->data_type != TYPE_AUTO)
-                                ? n->data_type : rt);
+        DataType vt = (n->data_type != TYPE_UNKNOWN && n->data_type != TYPE_AUTO &&
+                       n->data_type != TYPE_NULL) ? n->data_type : rt;
+        if (vt == TYPE_UNKNOWN || vt == TYPE_AUTO || vt == TYPE_NULL) {
+            ASTNode probe; memset(&probe, 0, sizeof(probe));
+            probe.type = AST_IDENTIFIER; probe.value = n->value; probe.data_type = vt;
+            DataType it = infer_expr_type(&probe);
+            if (it != TYPE_UNKNOWN && it != TYPE_AUTO && it != TYPE_NULL) vt = it;
+        }
+        DataType t = concrete(rt == TYPE_ARRAY ? TYPE_ARRAY : vt);
         /* At the top level this declaration *is* the global's, so it fills
            in the BSS cell the functions already resolve to. Anywhere else a
            `let` of the same name is a new local. */
@@ -1640,69 +2259,118 @@ static void gen_stmt(ASTNode *n) {
         break;
     }
 
-    case AST_ASSIGN_STMT:
+    case AST_ASSIGN_STMT: {
+        const char *op = n->value ? n->value : "=";
+        int is_plain = (strcmp(op, "=") == 0);
+
+        /* arr[i] or obj[k] */
         if (n->left && n->left->type == AST_ARRAY_ACCESS) {
             ASTNode *acc = n->left;
-            /* obj["key"] = v */
-            if (infer_expr_type(acc->left) == TYPE_OBJECT) {
-                if (!acc->right || acc->right->type != AST_LITERAL ||
-                    acc->right->data_type != TYPE_STRING || !acc->right->value) {
-                    nc_fail(C, "object index assignment needs a literal "
-                               "string key (line %d)", n->line);
-                    break;
+            if (ty(acc->left) == TYPE_OBJECT || infer_expr_type(acc->left) == TYPE_OBJECT) {
+                gen_obj_base_and_key(acc);
+                e_push(T, RDI); e_push(T, RSI);
+                if (is_plain) {
+                    DataType vt = ty(n->right);
+                    gen_expr_with_vk(n->right, vt);
+                    e_mov_r_r(T, RCX, RDX);
+                    e_mov_r_r(T, RDX, RAX);
+                } else {
+                    e_mov_r_mem(T, RDI, RSP, 8);
+                    e_mov_r_mem(T, RSI, RSP, 0);
+                    nc_call_rt(C, RT_OBJ_GET);
+                    e_push(T, RAX);
+                    DataType out_t = TYPE_INT;
+                    gen_compound_rhs(op, acc, ty(acc), n->right, &out_t);
+                    e_mov_r_imm64(T, RCX, (uint64_t)vk_from_type(out_t));
+                    e_mov_r_r(T, RDX, RAX);
                 }
-                DataType vt = ty(n->right);
-                gen_expr(acc->left);
-                e_push(T, RAX);                  /* object */
-                gen_as(n->right, vt);
-                e_mov_r_r(T, RDX, RAX);          /* val */
-                nc_load_cstr(C, RSI, acc->right->value);
-                e_mov_r_mem(T, RDI, RSP, 0);    /* obj */
-                e_mov_r_imm64(T, RCX, (uint64_t)(vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : vt == TYPE_BOOL ? 3 : 0));
+                e_pop(T, RSI); e_pop(T, RDI);
+                e_push(T, RDX);
                 nc_call_rt(C, RT_OBJ_SET);
-                e_pop(T, RAX);                   /* object back as the value */
+                e_pop(T, RAX);
                 break;
             }
             if (concrete(ty(acc->left)) != TYPE_ARRAY) {
                 nc_fail(C, "indexed assignment needs an array (line %d)", n->line);
                 break;
             }
+            DataType elem = elem_type_of(acc->left);
             gen_expr(acc->left);
-            e_push(T, RAX);
+            e_push(T, RAX);                      /* arr */
             gen_as(acc->right, TYPE_INT);
-            e_push(T, RAX);
-            gen_as(n->right, elem_type_of(acc->left));
-            e_mov_r_r(T, RDX, RAX);
+            e_push(T, RAX);                      /* idx */
+            if (is_plain) {
+                gen_expr_with_vk(n->right, elem);
+                e_mov_r_r(T, RCX, RDX);
+                e_mov_r_r(T, RDX, RAX);
+            } else {
+                e_mov_r_mem(T, RDI, RSP, 8);
+                e_mov_r_mem(T, RSI, RSP, 0);
+                nc_call_rt(C, RT_ARR_GET);
+                e_push(T, RAX);
+                DataType out_t = elem;
+                gen_compound_rhs(op, acc, elem, n->right, &out_t);
+                e_mov_r_imm64(T, RCX, (uint64_t)vk_from_type(out_t));
+                e_mov_r_r(T, RDX, RAX);
+            }
             e_pop(T, RSI);
             e_pop(T, RDI);
+            e_push(T, RDX);
             nc_call_rt(C, RT_ARR_SET);
+            e_pop(T, RAX);
             break;
         }
-        /* obj.field = v */
+
+        /* obj.field = v or compound */
         if (n->left && n->left->type == AST_MEMBER_ACCESS &&
-            infer_expr_type(n->left->left) == TYPE_OBJECT) {
+            (ty(n->left->left) == TYPE_OBJECT || infer_expr_type(n->left->left) == TYPE_OBJECT)) {
             const char *key = n->left->value;
             if (!key) { nc_fail(C, "member assignment needs a name (line %d)", n->line); break; }
-            DataType vt = ty(n->right);
-            gen_expr(n->left->left);
-            e_push(T, RAX);                      /* object */
-            gen_as(n->right, vt);
-            e_mov_r_r(T, RDX, RAX);              /* val */
-            nc_load_cstr(C, RSI, key);
-            e_mov_r_mem(T, RDI, RSP, 0);        /* obj */
-            e_mov_r_imm64(T, RCX, (uint64_t)(vt == TYPE_STRING ? 1 : vt == TYPE_FLOAT ? 2 : vt == TYPE_BOOL ? 3 : 0));
+            gen_obj_base_and_key(n->left);
+            e_push(T, RDI); e_push(T, RSI);
+            if (is_plain) {
+                DataType vt = ty(n->right);
+                gen_expr_with_vk(n->right, vt);
+                e_mov_r_r(T, RCX, RDX);
+                e_mov_r_r(T, RDX, RAX);
+            } else {
+                e_mov_r_mem(T, RDI, RSP, 8);
+                e_mov_r_mem(T, RSI, RSP, 0);
+                nc_call_rt(C, RT_OBJ_GET);
+                e_push(T, RAX);
+                DataType out_t = TYPE_INT;
+                gen_compound_rhs(op, n->left, ty(n->left), n->right, &out_t);
+                e_mov_r_imm64(T, RCX, (uint64_t)vk_from_type(out_t));
+                e_mov_r_r(T, RDX, RAX);
+            }
+            e_pop(T, RSI); e_pop(T, RDI);
+            e_push(T, RDX);
             nc_call_rt(C, RT_OBJ_SET);
-            e_pop(T, RAX);                       /* object back as the value */
+            e_pop(T, RAX);
             break;
         }
-        if (n->left && n->left->type == AST_IDENTIFIER)
-            gen_assign_to(n->left->value, n->right, n->line);
-        else if (n->value)
-            gen_assign_to(n->value, n->right, n->line);
-        else
-            nc_fail(C, "only assignment to a plain variable is supported "
-                       "(line %d)", n->line);
+
+        const char *name = (n->left && n->left->type == AST_IDENTIFIER) ? n->left->value : n->value;
+        if (!name) {
+            nc_fail(C, "only assignment to a plain variable is supported (line %d)", n->line);
+            break;
+        }
+        if (is_plain) {
+            gen_assign_to(name, n->right, n->line);
+        } else {
+            Local *l = loc_find(name);
+            if (!l) {
+                nc_fail(C, "assignment to undeclared '%s' (line %d)", name, n->line);
+                break;
+            }
+            var_load(RAX, l);
+            e_push(T, RAX);
+            DataType out_t = l->type;
+            gen_compound_rhs(op, n->left, l->type, n->right, &out_t);
+            var_store(l, RAX);
+        }
         break;
+    }
 
     case AST_IF_STMT:    gen_if(n);    break;
     case AST_WHILE_STMT: gen_while(n); break;
@@ -1717,8 +2385,6 @@ static void gen_stmt(ASTNode *n) {
         break;
 
     case AST_CONTINUE_STMT: {
-        /* A switch is breakable but not continuable, so `continue` inside a
-           case belongs to whatever loop encloses the switch. */
         LoopCtx *l = F.loop;
         while (l && l->is_switch) l = l->prev;
         if (!l) { nc_fail(C, "continue outside a loop (line %d)", n->line); break; }
@@ -1727,7 +2393,11 @@ static void gen_stmt(ASTNode *n) {
     }
 
     case AST_CALL_EXPR:
-        gen_call(n);
+    case AST_UNARY_EXPR:
+    case AST_BINARY_EXPR:
+    case AST_ARRAY_ACCESS:
+    case AST_MEMBER_ACCESS:
+        gen_expr(n);
         break;
 
     default:
@@ -1739,13 +2409,8 @@ static void gen_stmt(ASTNode *n) {
 /* ----------------------------------------------------------------
    Function emission
    ----------------------------------------------------------------
-   Frame size is not known until the body has been walked, because locals are
-   discovered as they are declared. The prologue therefore reserves a fixed,
-   generous slab rather than being patched afterwards; a SUB function with
-   more than MAX_SLOTS distinct names is rejected instead of silently
-   overflowing its frame. */
-
-#define MAX_SLOTS 256
+   Frame size is patched in place once the whole body has been walked so
+   functions with arbitrarily many local variables/slots work without limit. */
 
 static void reset_fn(DataType ret, int nullable) {
     for (int i = 0; i < F.nloc; i++) free(F.locals[i].name);
@@ -1763,41 +2428,36 @@ static void emit_function(ASTNode *fn, const char *name) {
     nc_define_fn(C, name);
     e_push(T, RBP);
     e_mov_r_r(T, RBP, RSP);
-    e_sub_r_imm(T, RSP, 8 * MAX_SLOTS);
+    size_t frame_site = e_sub_r_imm32_patch(T, RSP);
 
     if (fn) {
-        int argc = fn->child_count > 6 ? 6 : fn->child_count;
-        for (int i = 0; i < argc; i++) {
+        for (int i = 0; i < fn->child_count; i++) {
             ASTNode *p = fn->children[i];
-            /* Left unknown rather than defaulted to int when the parameter
-               has no inferred type, so that a use site can still tell "no
-               information" from "an integer". */
             Local *l = loc_declare(p->value, concrete(p->data_type));
             l->type = p->data_type != TYPE_UNKNOWN ? concrete(p->data_type)
                                                    : TYPE_UNKNOWN;
-            /* An array parameter also carries what is in the array, or every
-               element is read back as an integer -- which turns a float into
-               its bit pattern. */
             if (l->type == TYPE_ARRAY && p->elem_type != TYPE_UNKNOWN)
                 l->elem = p->elem_type;
-            e_mov_mem_r(T, RBP, slot_disp(l), ARG_REGS[i]);
+            if (i < 6) {
+                e_mov_mem_r(T, RBP, slot_disp(l), ARG_REGS[i]);
+            } else {
+                e_mov_r_mem(T, RAX, RBP, 16 + 8 * (i - 6));
+                e_mov_mem_r(T, RBP, slot_disp(l), RAX);
+            }
         }
-        if (fn->child_count > 6)
-            nc_fail(C, "'%s' has %d parameters; the native backend supports 6",
-                    name, fn->child_count);
         gen_block(fn->body);
     }
 
-    /* value returned when control reaches the end without a `return` */
     if (F.ret_type == TYPE_FLOAT && F.ret_nullable)
         e_mov_r_imm64(T, RAX, NULL_F64);
     else
         e_xor_r_r(T, RAX, RAX);
 
     for (int i = 0; i < F.nrets; i++) e_patch_rel32(T, F.rets[i], C->text.len);
-    if (F.peak > MAX_SLOTS)
-        nc_fail(C, "'%s' declares %d names; the native backend supports %d",
-                name, F.peak, MAX_SLOTS);
+    {
+        uint32_t frame_bytes = (uint32_t)(((F.peak ? F.peak : 1) * 8 + 15) & ~15);
+        memcpy(T->data + frame_site, &frame_bytes, 4);
+    }
 
     e_leave(T);
     e_ret(T);
@@ -1810,16 +2470,17 @@ static void emit_main(ASTNode *program) {
     nc_define_fn(C, "__sub_main");
     e_push(T, RBP);
     e_mov_r_r(T, RBP, RSP);
-    e_sub_r_imm(T, RSP, 8 * MAX_SLOTS);
+    size_t frame_site = e_sub_r_imm32_patch(T, RSP);
 
     for (ASTNode *s = block_first(program); s; s = s->next)
         if (s->type != AST_FUNCTION_DECL) gen_stmt(s);
 
     e_xor_r_r(T, RAX, RAX);
     for (int i = 0; i < F.nrets; i++) e_patch_rel32(T, F.rets[i], C->text.len);
-    if (F.peak > MAX_SLOTS)
-        nc_fail(C, "the program declares %d top-level names; the native "
-                   "backend supports %d", F.peak, MAX_SLOTS);
+    {
+        uint32_t frame_bytes = (uint32_t)(((F.peak ? F.peak : 1) * 8 + 15) & ~15);
+        memcpy(T->data + frame_site, &frame_bytes, 4);
+    }
     e_leave(T);
     e_ret(T);
     reset_fn(TYPE_INT, 0);
@@ -1848,7 +2509,13 @@ static void globals_bind(ASTNode *program) {
             return;
         }
         DataType t = d->data_type;
-        if (t == TYPE_UNKNOWN || t == TYPE_AUTO) t = infer_expr_type(d->right);
+        if (t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_NULL) t = infer_expr_type(d->right);
+        if (t == TYPE_UNKNOWN || t == TYPE_AUTO || t == TYPE_NULL) {
+            ASTNode probe; memset(&probe, 0, sizeof(probe));
+            probe.type = AST_IDENTIFIER; probe.value = d->value; probe.data_type = t;
+            DataType it = infer_expr_type(&probe);
+            if (it != TYPE_UNKNOWN && it != TYPE_AUTO && it != TYPE_NULL) t = it;
+        }
         Local *l = &GLOB[NGLOB];
         l->name   = strdup(d->value ? d->value : "_");
         l->slot   = NGLOB;
@@ -1875,13 +2542,26 @@ int x64_native_compile(ASTNode *program, const char *out_path,
     fn_register(program);
     globals_bind(program);
 
-    /* The entry stub sits at offset 0 so the ELF entry point is simply the
-       start of the text: point the heap at the BSS, run the program, exit. */
+    /* The entry stub sits at offset 0: capture Linux kernel startup argc/argv/envp
+       from [RSP] without modifying RSP, point the bump heap at BSS, run main, exit. */
+    e_mov_r_mem(T, RAX, RSP, 0);               /* RAX = argc */
+    e_mov_r_imm64(T, R11, X64_G_ARGC);
+    e_mov_mem_r(T, R11, 0, RAX);
+    e_mov_r_r(T, RCX, RSP);
+    e_add_r_imm(T, RCX, 8);                    /* RCX = argv */
+    e_mov_r_imm64(T, R11, X64_G_ARGV);
+    e_mov_mem_r(T, R11, 0, RCX);
+    e_add_r_imm(T, RAX, 1);
+    e_shl_r_imm8(T, RAX, 3);
+    e_add_r_r(T, RCX, RAX);                    /* RCX = envp */
+    e_mov_r_imm64(T, R11, X64_G_ENVP);
+    e_mov_mem_r(T, R11, 0, RCX);
+
     e_mov_r_imm64(T, R11, X64_G_HEAPPTR);
     e_mov_r_imm64(T, RAX, X64_HEAP_START);
     e_mov_mem_r(T, R11, 0, RAX);
     nc_call_fn(C, "__sub_main");
-    e_mov_r_imm64(T, RAX, 60);           /* exit_group */
+    e_mov_r_imm64(T, RAX, 231);                /* sys_exit_group */
     e_xor_r_r(T, RDI, RDI);
     e_syscall(T);
 

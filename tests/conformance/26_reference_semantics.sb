@@ -1,0 +1,31 @@
+# Reference semantics for arrays and objects (D3):
+# Assignment and function calls alias the same underlying collection.
+
+fn bump_array(a) {
+    a[0] = a[0] + 10
+    push(a, 4)
+}
+
+fn bump_object(o) {
+    o.count = o.count + 1
+    o["tag"] = "mutated"
+    push(o.items, "added")
+}
+
+let nums = [1, 2, 3]
+let alias = nums
+alias[1] = 20
+println(nums)
+bump_array(nums)
+println(nums)
+println(alias)
+
+let obj = {count: 5, tag: "init", items: ["base"]}
+let obj_alias = obj
+obj_alias.count = 10
+println(obj.count)
+bump_object(obj)
+println(obj.count)
+println(obj["tag"])
+println(obj_alias["tag"])
+println(obj.items)
