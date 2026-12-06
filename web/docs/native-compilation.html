@@ -156,13 +156,16 @@ $ ./program</code></pre>
 
     <h2>Platform Support</h2>
     <table>
-      <tr><th>Platform</th><th>Native backend</th><th>C fallback</th></tr>
-      <tr><td>x86-64 Linux</td><td>✓ (direct ELF emission)</td><td>✓</td></tr>
-      <tr><td>x86-64 macOS</td><td>—</td><td>✓</td></tr>
-      <tr><td>ARM64 macOS</td><td>—</td><td>✓</td></tr>
-      <tr><td>x86-64 Windows</td><td>—</td><td>✓</td></tr>
-      <tr><td>x86-64 FreeBSD</td><td>—</td><td>✓</td></tr>
-      <tr><td>Other</td><td>—</td><td>✓ (if C compiler available)</td></tr>
+      <tr><th>Platform</th><th>Native backend (zero GCC)</th><th>C fallback</th></tr>
+      <tr><td>x86-64 Linux (<code>x86_64-linux</code>)</td><td>✓ (direct ELF64 + regalloc)</td><td>✓</td></tr>
+      <tr><td>ARM64 Linux (<code>aarch64-linux</code>)</td><td>✓ (direct ELF64 via NIR)</td><td>✓</td></tr>
+      <tr><td>ARM32 Linux (<code>arm32-linux</code>)</td><td>✓ (direct ELF32 via NIR)</td><td>✓</td></tr>
+      <tr><td>RISC-V 64 Linux (<code>riscv64-linux</code>)</td><td>✓ (direct ELF64 via NIR)</td><td>✓</td></tr>
+      <tr><td>RISC-V 32 Linux (<code>riscv32-linux</code>)</td><td>✓ (direct ELF32 via NIR)</td><td>✓</td></tr>
+      <tr><td>x86-32 Linux (<code>x86-linux</code>)</td><td>✓ (direct ELF32 via NIR)</td><td>✓</td></tr>
+      <tr><td>ARM64 / x86-64 macOS</td><td>Cross-compiles to Linux ELF via <code>--target</code></td><td>✓ (host binaries)</td></tr>
+      <tr><td>x86-64 Windows</td><td>Cross-compiles to Linux ELF via <code>--target</code></td><td>✓ (host binaries)</td></tr>
+      <tr><td>x86-64 FreeBSD</td><td>Cross-compiles to Linux ELF via <code>--target</code></td><td>✓ (host binaries)</td></tr>
     </table>
 
     <h2>Binary Size</h2>
@@ -189,7 +192,7 @@ hello: ELF 64-bit LSB executable, x86-64, statically linked, stripped</code></pr
       <img src="../assets/sub-lang-logo-mark.png" alt="" width="32" height="32">
       <div>
         <strong>SUB Language</strong>
-        <span>Simple Universal Builder · <span id="footerVersion">v1.0.11</span> · MIT License</span>
+        <span>Simple Universal Builder · <span id="footerVersion">v1.0.12</span> · MIT License</span>
       </div>
     </div>
     <ul class="footer-links">

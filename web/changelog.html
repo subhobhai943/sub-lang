@@ -76,22 +76,35 @@
     <h1>Changelog</h1>
     <p>Release notes for SUB. This page mirrors <code>docs/RELEASE_NOTES.md</code> in the repository — that file is the authoritative source. Each release includes all three tools: <code>subi</code> (interpreter), <code>subc</code> (native compiler), and <code>sub</code> (transpiler).</p>
 
-    <!-- Unreleased -->
+    <!-- v1.0.12 -->
     <div class="changelog-entry">
-      <span class="changelog-version">Unreleased</span>
+      <span class="changelog-version">v1.0.12</span>
 
-      <h3>Added</h3>
+      <p>Major compiler, interpreter, and multi-architecture native codegen release: zero-GCC static ELF compilation across six CPU architectures, a retargetable NIR optimizer, x86-64 register allocation and runtime optimizations, and a bytecode VM for <code>subi</code>.</p>
+
+      <h3>Zero-GCC native compiler for 6 CPU architectures</h3>
       <ul>
-        <li>New stdlib modules: <code>path</code> (path_join, dirname, basename, extension, stem, is_absolute, normalize), <code>format</code> (fmt, pad_number, repeat_char, table_row, table_rule), <code>testing</code> (assert, assert_eq, assert_ne, assert_true, assert_false, test, summary), <code>encoding</code> (hex_encode, hex_decode, url_encode), <code>collections</code> (set_union, set_intersection, set_difference, set_has, peek, peek_front)</li>
-        <li><code>math</code>: <code>sign_float</code>, <code>clamp_float</code>, <code>modulo</code>, <code>cbrt</code></li>
-        <li><code>strings</code>: <code>is_alpha</code>, <code>is_digit</code>, <code>is_numeric</code>, <code>snake_case</code>, <code>camel_case</code>, <code>slugify</code>, <code>escape_html</code>, <code>indent</code>, <code>is_palindrome</code>, <code>common_prefix</code>, <code>common_suffix</code></li>
-        <li><code>io</code>: <code>progress</code>, <code>plain</code></li>
+        <li><code>subc</code> now emits static Linux ELF32/ELF64 binaries directly with no C compiler, assembler, or linker for <code>x86_64-linux</code>, <code>aarch64-linux</code>, <code>arm32-linux</code>, <code>riscv64-linux</code>, <code>riscv32-linux</code>, and <code>x86-linux</code> via <code>--target &lt;arch&gt;-linux</code>.</li>
       </ul>
 
-      <h3>Fixed</h3>
+      <h3>Native compiler optimizations</h3>
       <ul>
-        <li>Parser now returns NULL on syntax errors; <code>sub</code>/<code>subc</code>/<code>subi</code> abort with a non-zero exit instead of generating output</li>
-        <li><code>append()</code> is now recognized by semantic analysis (an undocumented alias for <code>push()</code>)</li>
+        <li><strong>Retargetable NIR optimizer</strong>: BFS dead-function and runtime tree-shaking (62%–88% smaller AArch64 binaries), constant propagation/folding, algebraic simplification, store-load forwarding, copy propagation, and dead-jump elimination.</li>
+        <li><strong>x86-64 register allocation &amp; runtime</strong>: callee-saved register allocation (<code>RBX</code>, <code>R12</code>–<code>R15</code>), global-to-local promotion, fused compare-and-branch, direct <code>lea</code> argument passing, leaf-function inlining, 8-byte SWAR <code>strlen</code>, <code>rep movsb</code> <code>memcpy</code>, and leaf fast paths for arrays and objects — delivering 1.3x–10x faster native benchmarks.</li>
+        <li><strong>Multi-arch backend optimizations</strong>: 8-byte word-copy <code>memcpy</code>, object pointer-equality fast paths, AArch64 <code>MOVN</code> negative immediates, and fused compare-and-branch on AArch64 and RISC-V 64.</li>
+      </ul>
+
+      <h3>Bytecode VM &amp; toolchain performance</h3>
+      <ul>
+        <li>Added a computed-goto bytecode VM in <code>subi</code> with superinstructions, inline object property caches, zero-allocation call frames, string interning, and amortized O(1) string appends (with automatic fallback for <code>why</code>, <code>try</code>/<code>catch</code>, and closures).</li>
+        <li>O(1) resolved environment lookups in the interpreter and linear-time string builders across the compiler and transpilers.</li>
+      </ul>
+
+      <h3>Standard library &amp; packaging</h3>
+      <ul>
+        <li>New stdlib modules: <code>path</code>, <code>format</code>, <code>testing</code>, <code>encoding</code>, <code>collections</code>, <code>fs</code>, <code>hash</code>, <code>json</code>, and <code>semver</code>, plus new helpers in <code>math</code>, <code>strings</code>, and <code>io</code>.</li>
+        <li>Parser now returns NULL on syntax errors so <code>sub</code>/<code>subc</code>/<code>subi</code> abort cleanly, and <code>append()</code> is recognized by semantic analysis.</li>
+        <li>Updated the Windows <code>.msi</code> installer to bundle all 13 standard library modules alongside updated Arch, Alpine, and RPM package metadata.</li>
       </ul>
     </div>
 
@@ -202,7 +215,7 @@
       <img src="assets/sub-lang-logo-mark.png" alt="" width="32" height="32">
       <div>
         <strong>SUB Language</strong>
-        <span>Simple Universal Builder · <span id="footerVersion">v1.0.11</span> · MIT License</span>
+        <span>Simple Universal Builder · <span id="footerVersion">v1.0.12</span> · MIT License</span>
       </div>
     </div>
     <ul class="footer-links">

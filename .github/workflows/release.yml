@@ -79,6 +79,9 @@ jobs:
       - name: Native backend needs no toolchain
         run: python3 tests/native_backend.py
 
+      - name: Multi-architecture native backends need no toolchain
+        run: python3 tests/test_native_all_arches.py
+
   # ─────────────────────────────────────────────
   # 1. Build Linux & macOS binaries
   # ─────────────────────────────────────────────
@@ -440,6 +443,6 @@ jobs:
       - name: Release Summary
         run: |
           echo "✅ Release ${{ needs.verify.outputs.version }} created successfully!"
-          echo "📦 Artifacts: Linux (x86_64, arm64) tarballs + .deb, macOS (arm64) tarball, Windows MSI"
-          echo "🔧 Tools: sub (transpiler), subc (native compiler), subi (interpreter)"
+          echo "📦 Artifacts: Linux (x86_64, arm64) tarballs + .deb + .rpm, macOS (arm64) .pkg + tarball, FreeBSD (amd64) .pkg + tarball, Windows (x86_64) MSI"
+          echo "🔧 Tools: sub (transpiler), subc (6-arch native compiler), subi (bytecode VM & interpreter)"
           echo "🔗 View release: https://github.com/${{ github.repository }}/releases/tag/${{ needs.verify.outputs.version }}"

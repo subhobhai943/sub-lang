@@ -86,8 +86,8 @@ Description: SUB programming language toolchain
  This package installs three tools:
  .
   * subi - the interpreter and REPL, and the language specification
-  * subc - the native compiler; on x86-64 it emits machine code and writes
-    the ELF itself, with no C toolchain involved
+  * subc - the native compiler; emits static ELF machine code directly for
+    x86-64, AArch64, ARM32, RISC-V 64/32, and x86-32 with no C toolchain
   * sub  - the transpiler, to thirteen other languages
  .
  gcc is recommended, not required: subc only needs a C compiler for the

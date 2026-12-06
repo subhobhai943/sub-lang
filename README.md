@@ -15,7 +15,7 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" />
   </a>
-  <img src="https://img.shields.io/badge/version-1.0.11-brightgreen" alt="Version 1.0.9" />
+  <img src="https://img.shields.io/badge/version-1.0.12-brightgreen" alt="Version 1.0.12" />
   <img src="https://img.shields.io/badge/transpiles%20to-13%20languages-orange" alt="Transpiles to 13 languages" />
 </p>
 
@@ -25,6 +25,8 @@
 
 ---
 
+> **v1.0.12** — Zero-GCC static ELF native compilation across six CPU architectures (`x86_64`, `aarch64`, `arm32`, `riscv64`, `riscv32`, `x86`), a retargetable NIR optimizer with dead-code tree-shaking (62%–88% smaller cross binaries), x86-64 register allocation and runtime optimizations (1.3x–10x faster native binaries), and a computed-goto bytecode VM for `subi`.
+>
 > **v1.0.10** — FreeBSD joins the family: a native pkg(8) package built on a real FreeBSD VM, plus a plain FreeBSD archive for the universal installer. Installers for every supported platform: a branded Windows `.msi` with a licence page, `.deb` and `.rpm` packages for Linux, macOS `.pkg`, FreeBSD pkg, Arch PKGBUILD, Alpine APKBUILD, AppImage, and a universal `curl | sh` installer. All of them put the tools on your `PATH`, install the standard library where `import` finds it, ship `man` pages, and give `.sb` files an icon.
 >
 > **v1.0.8** — Native compiler that emits x86-64 machine code itself (no C compiler required), direct AST interpreter (`subi`), multi-target transpiler (`sub`), classes, and UI component declarations. (v1.0.8 also shipped embed blocks, which have since been removed from the language.)
@@ -67,7 +69,7 @@
 
 **SUB (Simple Universal Builder)** is a clean, versatile programming language designed for developer productivity and maximum portability:
 
-- 🚀 **Native Compilation**: `subc` emits x86-64 machine code and writes the ELF executable itself. No assembler, no linker, no C compiler, no libc - a compiled SUB program is a self-contained static binary a few kilobytes in size.
+- 🚀 **Native Compilation**: `subc` emits machine code and static ELF executables itself for 6 CPU architectures (`x86_64`, `aarch64`, `arm32`, `riscv64`, `riscv32`, `x86`) — no assembler, no linker, no C compiler, no libc.
 - 🔄 **Multi-Target Transpilation**: Generates idiomatic code in Python, JavaScript, TypeScript, C, C++, Rust, Go, Java, Kotlin, Swift, Ruby, x86-64 Assembly, and CSS.
 - ⚡ **Direct AST Interpretation**: Run `.sb` programs instantly or interactively in REPL mode via `subi`.
 - 🎨 **Minimal, Expressive Syntax**: One canonical spelling per idea - `let`, `fn`, `null`, and brace-delimited `{}` blocks. Older spellings still compile, with a deprecation note.
@@ -230,7 +232,7 @@ Executes SUB source code on the fly:
 All three tools accept `--help` and `--version`:
 
 ```bash
-./sub --version     # sub 1.0.9
+./sub --version     # sub 1.0.12
 ./subc --help
 ./subi --help
 ```

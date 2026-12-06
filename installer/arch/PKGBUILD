@@ -1,6 +1,6 @@
 # Maintainer: 
 pkgname=sub-lang
-pkgver=1.0.9
+pkgver=1.0.12
 pkgrel=1
 pkgdesc="SUB programming language toolchain — interpreter, native compiler, and multi-target transpiler"
 arch=('x86_64')

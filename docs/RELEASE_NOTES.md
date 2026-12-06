@@ -1,5 +1,40 @@
 # Release Notes
 
+## v1.0.12
+
+Major compiler, interpreter, and multi-architecture native codegen release: zero-GCC static ELF native compilation across six CPU architectures, a retargetable NIR optimizer, x86-64 register allocation and runtime optimizations, and a bytecode VM for `subi`.
+
+### Zero-GCC native compiler for 6 CPU architectures
+
+`subc` now compiles `.sb` programs directly to static Linux ELF executables with no C compiler, assembler, or linker across six CPU architectures via a shared Native IR (`NIR`) and static ELF32/ELF64 writer:
+
+- `x86_64-linux` (`amd64-linux`)
+- `aarch64-linux` (`arm64-linux`)
+- `arm32-linux` (`arm-linux`, `armv7-linux`)
+- `riscv64-linux` (`riscv-linux`)
+- `riscv32-linux`
+- `x86-linux` (`i386-linux`)
+
+Cross-compile from any host OS with `subc program.sb --target <arch>-linux -o out`.
+
+### Native compiler optimizations (1.3x–10x faster, 62%–88% smaller cross binaries)
+
+- **Retargetable NIR optimizer**: BFS dead-function and runtime tree-shaking (shrinking AArch64 ELF binaries by 62%–88%), intra-block constant propagation and folding, algebraic simplifications, store-load forwarding, copy propagation, and dead-jump elimination.
+- **Multi-architecture backends & runtime**: 8-byte word-copy `memcpy`, pointer-equality fast paths for object property access, AArch64 `MOVN` single-instruction negative immediates, and fused compare-and-branch lowering on AArch64 and RISC-V 64.
+- **x86-64 register allocation & codegen**: callee-saved register allocation (`RBX`, `R12`–`R15`), global-to-local promotion, constant folding, compact immediate encodings, power-of-2 shift strength reduction, fused compare-and-branch, direct argument passing (`lea`), and pure leaf-function inlining.
+- **x86-64 runtime**: page-safe 8-byte SWAR `strlen`, `rep movsb` `memcpy`, leaf fast paths for array `push` and object lookups/writes, plus fixes for a missing callee-saved register spill in `obj_new` and the loop bound check in `arr_contains`.
+- **Benchmarks (x86-64 native)**: `func_calls` 80.0ms → 8.0ms (10x), `loop20m` 122.3ms → 22.3ms (5.5x), `object_ops` 75.4ms → 25.1ms (3.0x), `string_ops` 2768.5ms → 1223.4ms (2.3x), `fib` 49.9ms → 22.7ms (2.2x), `array_ops` 36.5ms → 28.1ms (1.3x).
+
+### Bytecode VM & toolchain performance
+
+- **`subi` bytecode VM**: computed-goto stack virtual machine with superinstructions, inline object property caches, zero-allocation call frames, string interning, and amortized O(1) string appends (automatically falling back to the tree-walking interpreter for `why` provenance, `try`/`catch`, and closures).
+- **Compiler & transpiler scaling**: O(1) resolved environment lookups in the interpreter, linear-time string builders, and hash-table symbol lookups across the frontend and transpilers.
+
+### Standard library & packaging
+
+- Expanded standard library modules: `path`, `format`, `testing`, `encoding`, `collections`, `fs`, `hash`, `json`, and `semver`, plus new helpers in `math`, `strings`, and `io`.
+- Updated Windows `.msi` (`installer/windows/sub-lang.wxs`) to ship all 13 standard library modules, updated Arch `PKGBUILD`, Alpine `APKBUILD`, RPM spec changelog, and added zero-GCC multi-architecture verification to the release workflow.
+
 ## v1.0.11
 
 Fixes the Windows regression-test failures (the C backend and the

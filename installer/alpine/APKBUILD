@@ -1,7 +1,7 @@
 # Contributor: Maintainer <maintainer@example.com>
 # Maintainer: Maintainer <maintainer@example.com>
 pkgname=sub-lang
-pkgver=1.0.9
+pkgver=1.0.12
 pkgrel=0
 pkgdesc="SUB programming language toolchain"
 url="https://github.com/subhobhai943/sub-lang"
