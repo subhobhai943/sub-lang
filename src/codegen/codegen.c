@@ -25,7 +25,7 @@ typedef struct {
     size_t capacity;
 } StringBuilder;
 
-static StringBuilder* sb_create() {
+static StringBuilder* sb_create(void) {
     StringBuilder *sb = malloc(sizeof(StringBuilder));
     if (!sb) return NULL;
     sb->capacity = 4096;

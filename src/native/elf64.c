@@ -20,7 +20,9 @@
 #include "x64.h"
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/stat.h>
+#endif
 
 #define EHDR_SIZE   64
 #define PHDR_SIZE   56

@@ -12,27 +12,37 @@
 int x64_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size);
 
 const char *native_host_target(void) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__linux__)
+#  if defined(__x86_64__) || defined(_M_X64)
     return "x86_64-linux";
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#  elif defined(__aarch64__) || defined(_M_ARM64)
     return "aarch64-linux";
-#elif defined(__arm__) || defined(_M_ARM)
+#  elif defined(__arm__) || defined(_M_ARM)
     return "arm32-linux";
-#elif defined(__riscv) && (__riscv_xlen == 64)
+#  elif defined(__riscv) && (__riscv_xlen == 64)
     return "riscv64-linux";
-#elif defined(__riscv) && (__riscv_xlen == 32)
+#  elif defined(__riscv) && (__riscv_xlen == 32)
     return "riscv32-linux";
-#elif defined(__i386__) || defined(_M_IX86)
+#  elif defined(__i386__) || defined(_M_IX86)
     return "x86-linux";
+#  else
+    return NULL;
+#  endif
 #else
-    return "x86_64-linux";
+    /* Built-in emitters generate static Linux ELF binaries; non-Linux hosts
+       use --target <arch>-linux for zero-GCC cross-compilation, or --via-c /
+       default auto mode for host-native executables. */
+    return NULL;
 #endif
 }
 
 int native_compile_target(ASTNode *p, const char *out, char *err, size_t n, const char *tname) {
     const char *t = (tname && *tname) ? tname : native_host_target();
     if (!t) {
-        if (err && n) snprintf(err, n, "no native backend for this host");
+        if (err && n)
+            snprintf(err, n,
+                     "native backend is not available for this host "
+                     "(use --target <arch>-linux to cross-compile, or omit --native)");
         return 1;
     }
 

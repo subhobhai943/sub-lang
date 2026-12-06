@@ -5,7 +5,9 @@
 #include "elf_writer.h"
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/stat.h>
+#endif
 
 #define PT_LOAD 1u
 #define PF_X    1u

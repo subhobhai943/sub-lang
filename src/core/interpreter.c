@@ -2437,10 +2437,12 @@ SubVal eval(ASTNode *node, Env *env) {
         SubVal val = node->right ? eval(node->right, env) : NULL_VAL;
         if (node->right && g_provenance_enabled) {
             char *text = ast_expression_text(node->right);
-            char *label = malloc(strlen(node->value ? node->value : "value") +
-                                 strlen(text) + 4);
+            size_t label_sz = strlen(node->value ? node->value : "value") +
+                              strlen(text) + 4;
+            char *label = malloc(label_sz);
             if (label) {
-                sprintf(label, "%s = %s", node->value ? node->value : "value", text);
+                snprintf(label, label_sz, "%s = %s",
+                         node->value ? node->value : "value", text);
                 provenance_attach(&val, node, label, val.provenance, NULL, 0);
                 free(label);
             }

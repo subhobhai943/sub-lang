@@ -68,7 +68,7 @@ static LocalSymbolEntry* lookup_symbol_entry(LocalSymbolTable *table, const char
 // Symbol Table Management
 // ========================================
 
-static LocalSymbolTable* create_symbol_table() {
+static LocalSymbolTable* create_symbol_table(void) {
     LocalSymbolTable *table = calloc(1, sizeof(LocalSymbolTable));
     if (!table) {
         fprintf(stderr, "Semantic error: Failed to allocate symbol table\n");

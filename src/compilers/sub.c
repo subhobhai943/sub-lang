@@ -379,8 +379,9 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         char why[256] = "";
+        const char *linux_target = native_host_target() ? native_host_target() : "x86_64-linux";
         printf("\nEmitting standalone native machine code (no C compiler)...\n");
-        if (native_compile(ast, base_name, why, sizeof(why)) == 0) {
+        if (native_compile_target(ast, base_name, why, sizeof(why), linux_target) == 0) {
             printf("\u2705 Native machine code compiled directly: ./%s\n", base_name);
         } else {
             fprintf(stderr, "Native compilation failed: %s\n", why);

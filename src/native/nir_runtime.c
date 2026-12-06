@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "nir.h"
+#include "windows_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,15 +362,60 @@ static void build_f2s(NirModule *m) {
     nir_ret(f, V0);
     nir_label(f, L_not_inf);
 
-    /* Split integer + 6-digit rounded fractional part:
-       scaled = (int64)(x * 1e6 + 0.5), ip = scaled / 1e6, fp = scaled % 1e6 */
+    /* Choose fractional precision to match %.6g (6 significant digits) */
+    int s_ndig = nir_new_local(f), s_scale = nir_new_local(f), s_fscale = nir_new_local(f);
+    int L_sc1 = nir_new_label(f), L_sc2 = nir_new_label(f), L_sc3 = nir_new_label(f);
+    int L_sc4 = nir_new_label(f), L_sc5 = nir_new_label(f), L_sc6 = nir_new_label(f);
+    nir_imm(f, V1, 6); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 1000000); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(1000000.0)); nir_st_loc(f, s_fscale, V1);
+
     nir_ld_loc(f, V0, s_x);
-    nir_imm(f, V1, dbl_bits(1000000.0));
+    nir_imm(f, V1, dbl_bits(1.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc6);
+    nir_imm(f, V1, 5); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 100000); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(100000.0)); nir_st_loc(f, s_fscale, V1);
+
+    nir_imm(f, V1, dbl_bits(10.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc1);
+    nir_imm(f, V1, 4); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 10000); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(10000.0)); nir_st_loc(f, s_fscale, V1);
+    nir_label(f, L_sc1);
+
+    nir_imm(f, V1, dbl_bits(100.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc2);
+    nir_imm(f, V1, 3); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 1000); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(1000.0)); nir_st_loc(f, s_fscale, V1);
+    nir_label(f, L_sc2);
+
+    nir_imm(f, V1, dbl_bits(1000.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc3);
+    nir_imm(f, V1, 2); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 100); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(100.0)); nir_st_loc(f, s_fscale, V1);
+    nir_label(f, L_sc3);
+
+    nir_imm(f, V1, dbl_bits(10000.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc4);
+    nir_imm(f, V1, 1); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 10); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(10.0)); nir_st_loc(f, s_fscale, V1);
+    nir_label(f, L_sc4);
+
+    nir_imm(f, V1, dbl_bits(100000.0)); nir_bin(f, NIR_FLT, V2, V0, V1); nir_jnz(f, V2, L_sc5);
+    nir_imm(f, V1, 0); nir_st_loc(f, s_ndig, V1);
+    nir_imm(f, V1, 1); nir_st_loc(f, s_scale, V1);
+    nir_imm(f, V1, dbl_bits(1.0)); nir_st_loc(f, s_fscale, V1);
+    nir_label(f, L_sc5);
+    nir_label(f, L_sc6);
+
+    /* Split integer + rounded fractional part:
+       scaled = (int64)(x * fscale + 0.5), ip = scaled / scale, fp = scaled % scale */
+    nir_ld_loc(f, V0, s_x);
+    nir_ld_loc(f, V1, s_fscale);
     nir_bin(f, NIR_FMUL, V0, V0, V1);
     nir_imm(f, V1, dbl_bits(0.5));
     nir_bin(f, NIR_FADD, V0, V0, V1);
     nir_un(f, NIR_F2I, V0, V0);
-    nir_imm(f, V1, 1000000);
+    nir_ld_loc(f, V1, s_scale);
     nir_bin(f, NIR_UDIV, V2, V0, V1);
     nir_bin(f, NIR_UMOD, V3, V0, V1);
     nir_st_loc(f, s_ip, V2);
@@ -397,15 +443,18 @@ static void build_f2s(NirModule *m) {
     nir_ret(f, V0);
 
     nir_label(f, L_frac);
-    /* Format 6 fractional digits into heap buf of 16 bytes: ".dddddd\0" */
+    /* Format s_ndig fractional digits into heap buf of 16 bytes: ".ddd...\0" */
     nir_imm(f, V0, 16);
     rt_call1(f, m, NRT_ALLOC, V0, V0);
     nir_st_loc(f, s_out, V0);
     nir_imm(f, V1, '.');
     nir_st8(f, V0, 0, V1);
-    nir_imm(f, V1, 0);
-    nir_st8(f, V0, 7, V1);
-    nir_imm(f, V1, 6);
+    nir_ld_loc(f, V1, s_ndig);
+    nir_imm(f, V2, 1);
+    nir_bin(f, NIR_ADD, V2, V1, V2);
+    nir_bin(f, NIR_ADD, V2, V0, V2);
+    nir_imm(f, V3, 0);
+    nir_st8(f, V2, 0, V3);
     nir_st_loc(f, s_idx, V1);
 
     nir_label(f, L_floop);
@@ -428,7 +477,7 @@ static void build_f2s(NirModule *m) {
 
     /* Strip trailing zeros */
     nir_label(f, L_trim);
-    nir_imm(f, V0, 6);
+    nir_ld_loc(f, V0, s_ndig);
     nir_st_loc(f, s_idx, V0);
     int L_tloop = nir_new_label(f);
     nir_label(f, L_tloop);
@@ -727,7 +776,8 @@ static void build_charat(NirModule *m) {
     nir_imm(f, V3, 0); nir_st8(f, V0, 1, V3);
     nir_ret(f, V0);
     nir_label(f, L_oob);
-    nir_rodata(f, V0, nir_intern_str(m, ""));
+    nir_rodata(f, V0, nir_intern_str(m, "RuntimeError: char_at index out of range\n"));
+    rt_call1(f, m, NRT_DIE, V0, V0);
     nir_ret(f, V0);
 }
 
@@ -1103,13 +1153,16 @@ static void build_arrays(NirModule *m) {
         nir_ld64(f, V0, V2, 0);
         nir_ret(f, V0);
     }
-    /* ARR_GET(arr, idx) -> val */
+    /* ARR_GET(arr, idx) -> val (negative idx counts from end) */
     {
         NirFunc *f = &m->funcs[m->rt_id[NRT_ARR_GET]];
-        int L_oob = nir_new_label(f), L_ok = nir_new_label(f);
+        int L_pos = nir_new_label(f), L_oob = nir_new_label(f), L_ok = nir_new_label(f);
         nir_ld_loc(f, V0, 0); nir_ld_loc(f, V1, 1);
         nir_ld64(f, V2, V0, NIR_ARR_COUNT);
         nir_imm(f, V3, 0);
+        nir_bin(f, NIR_GE, V4, V1, V3); nir_jnz(f, V4, L_pos);
+        nir_bin(f, NIR_ADD, V1, V1, V2);
+        nir_label(f, L_pos);
         nir_bin(f, NIR_LT, V4, V1, V3); nir_jnz(f, V4, L_oob);
         nir_bin(f, NIR_GE, V4, V1, V2); nir_jz(f, V4, L_ok);
         nir_label(f, L_oob);
@@ -1122,13 +1175,16 @@ static void build_arrays(NirModule *m) {
         nir_ld64(f, V0, V2, 0);
         nir_ret(f, V0);
     }
-    /* ARR_SET(arr, idx, val) -> val */
+    /* ARR_SET(arr, idx, val) -> val (negative idx counts from end) */
     {
         NirFunc *f = &m->funcs[m->rt_id[NRT_ARR_SET]];
-        int L_oob = nir_new_label(f), L_ok = nir_new_label(f);
+        int L_pos = nir_new_label(f), L_oob = nir_new_label(f), L_ok = nir_new_label(f);
         nir_ld_loc(f, V0, 0); nir_ld_loc(f, V1, 1);
         nir_ld64(f, V2, V0, NIR_ARR_COUNT);
         nir_imm(f, V3, 0);
+        nir_bin(f, NIR_GE, V4, V1, V3); nir_jnz(f, V4, L_pos);
+        nir_bin(f, NIR_ADD, V1, V1, V2);
+        nir_label(f, L_pos);
         nir_bin(f, NIR_LT, V4, V1, V3); nir_jnz(f, V4, L_oob);
         nir_bin(f, NIR_GE, V4, V1, V2); nir_jz(f, V4, L_ok);
         nir_label(f, L_oob);

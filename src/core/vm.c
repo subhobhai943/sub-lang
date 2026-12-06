@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "vm.h"
+#include "windows_compat.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>

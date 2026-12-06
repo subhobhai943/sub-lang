@@ -212,12 +212,21 @@ int compile_to_native(const char *input_file, const char *output_name,
     if (!ast) return 1;
 
     char out_with_ext[512];
-    with_exe_suffix(output_name, out_with_ext, sizeof(out_with_ext));
+    if (g_native_target) {
+        /* Explicit cross-target (e.g. --target aarch64-linux): never append
+           host .exe suffix on Windows. */
+        snprintf(out_with_ext, sizeof(out_with_ext), "%s", output_name);
+    } else {
+        with_exe_suffix(output_name, out_with_ext, sizeof(out_with_ext));
+    }
 
     int rc = 1;
     int used_native = 0;
 
-    if (backend != BACKEND_VIA_C) {
+    if (backend == BACKEND_VIA_C) {
+        rc = build_via_c(ast, out_with_ext, verbose, opt_level);
+    } else if (g_native_target != NULL || backend == BACKEND_NATIVE) {
+        /* Explicit --target or --native: never invoke a C compiler. */
         if (verbose) printf("[4/4] Emitting native machine code...\n");
         char why[256] = "";
         if (native_compile_target(ast, out_with_ext, why, sizeof(why), g_native_target) == 0) {
@@ -227,13 +236,28 @@ int compile_to_native(const char *input_file, const char *output_name,
             fprintf(stderr, "%s\n", why);
             if (g_native_target)
                 fprintf(stderr, "Cross-compiling to %s failed.\n", g_native_target);
-            else
-                fprintf(stderr, "Pass --via-c explicitly if you want to build through an external C compiler.\n");
             parser_free_ast(ast); lexer_free_tokens(tokens, ntok); free(source);
             return 1;
         }
     } else {
-        rc = build_via_c(ast, out_with_ext, verbose, opt_level);
+        /* BACKEND_AUTO: emit native machine code directly on Linux hosts with
+           zero GCC; automatically fall back to C on non-Linux hosts or when a
+           program uses a construct not handled by the native emitter (e.g.
+           net_fetch on aarch64). */
+        const char *host_target = native_host_target();
+        if (host_target != NULL) {
+            if (verbose) printf("[4/4] Emitting native machine code (%s)...\n", host_target);
+            char why[256] = "";
+            if (native_compile_target(ast, out_with_ext, why, sizeof(why), host_target) == 0) {
+                rc = 0;
+                used_native = 1;
+            } else {
+                if (verbose) fprintf(stderr, "Native backend declined (%s); falling back to C.\n", why);
+                rc = build_via_c(ast, out_with_ext, verbose, opt_level);
+            }
+        } else {
+            rc = build_via_c(ast, out_with_ext, verbose, opt_level);
+        }
     }
 
     parser_free_ast(ast);
@@ -491,7 +515,8 @@ int main(int argc, char *argv[]) {
             char bin_name[512];
             snprintf(bin_name, sizeof(bin_name), "%s", base_name);
             char why[256] = "";
-            if (native_compile(ast, bin_name, why, sizeof(why)) == 0) {
+            const char *linux_target = native_host_target() ? native_host_target() : "x86_64-linux";
+            if (native_compile_target(ast, bin_name, why, sizeof(why), linux_target) == 0) {
                 printf("\u2705 Native machine code compiled directly: ./%s (no C compiler used)\n", bin_name);
             } else {
                 fprintf(stderr, "Native compilation failed: %s\n", why);

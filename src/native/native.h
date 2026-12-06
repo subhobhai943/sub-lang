@@ -12,9 +12,14 @@
 #include "sub_compiler.h"
 #include <stddef.h>
 
-/* Built-in retargetable machine-code backends are always available on all
-   hosts (enabling both native builds and zero-toolchain cross-compilation). */
+/* Direct host execution via the built-in static ELF backends is available on
+   Linux hosts. Explicit --target <arch>-linux cross-compilation remains
+   available on every host OS with zero C compiler or assembler dependency. */
+#if defined(__linux__)
 #define SUB_NATIVE_BACKEND 1
+#else
+#define SUB_NATIVE_BACKEND 0
+#endif
 
 /* Compile `program` straight to a static executable at `out_path`, with no
    assembler, linker, or C compiler involved. Returns 0 on success; on failure

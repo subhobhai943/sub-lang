@@ -9,6 +9,7 @@
 #include "codegen_globals.h"
 #include "codegen_infer.h"
 #include "codegen_switch.h"
+#include "windows_compat.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,16 +252,27 @@ static DataType elem_type_of(LowerCtx *L, ASTNode *n) {
     if (n->type == AST_IDENTIFIER) {
         NVar *v = loc_find(L, n->value);
         if (v && v->elem != TYPE_UNKNOWN && v->elem != TYPE_AUTO) return v->elem;
+        DataType vt = infer_elem_type_of_var(n->value);
+        if (vt != TYPE_UNKNOWN && vt != TYPE_AUTO) return vt;
     }
-    if (n->type == AST_ARRAY_LITERAL && n->child_count > 0) {
-        DataType e = infer_node_type(L, n->children[0]);
-        if (e != TYPE_UNKNOWN && e != TYPE_AUTO) return e;
+    if (n->type == AST_ARRAY_LITERAL) {
+        if (n->child_count == 0 && n->elem_type != TYPE_UNKNOWN && n->elem_type != TYPE_AUTO)
+            return n->elem_type;
+        if (n->child_count > 0) {
+            DataType e = infer_node_type(L, n->children[0]);
+            if (e != TYPE_UNKNOWN && e != TYPE_AUTO) return e;
+        }
     }
     if (n->type == AST_CALL_EXPR && n->value) {
-        if (!strcmp(n->value, "split") || !strcmp(n->value, "object_keys")) return TYPE_STRING;
+        if (!strcmp(n->value, "split") || !strcmp(n->value, "keys") ||
+            !strcmp(n->value, "object_keys") || !strcmp(n->value, "args") ||
+            !strcmp(n->value, "list_dir"))
+            return TYPE_STRING;
+        if (!strcmp(n->value, "read_bytes") || !strcmp(n->value, "range"))
+            return TYPE_INT;
         if (!strcmp(n->value, "slice") && n->child_count >= 1) return elem_type_of(L, n->children[0]);
         NFn *fn = fn_find(L, n->value);
-        if (fn && fn->ret_elem != TYPE_UNKNOWN) return fn->ret_elem;
+        if (fn && fn->ret_elem != TYPE_UNKNOWN && fn->ret_elem != TYPE_AUTO) return fn->ret_elem;
     }
     DataType ie = infer_elem_type(n);
     if (ie != TYPE_UNKNOWN && ie != TYPE_AUTO) return ie;
@@ -1324,7 +1336,10 @@ static void gen_stmt(LowerCtx *L, ASTNode *n) {
         const char *name = n->value;
         DataType decl_t = (n->data_type != TYPE_UNKNOWN && n->data_type != TYPE_AUTO)
                           ? n->data_type : (n->right ? infer_node_type(L, n->right) : TYPE_INT);
-        DataType elem = n->right ? elem_type_of(L, n->right) : TYPE_INT;
+        DataType shared_elem = (name && concrete(decl_t) == TYPE_ARRAY)
+                               ? infer_elem_type_of_var(name) : TYPE_UNKNOWN;
+        DataType elem = (shared_elem != TYPE_UNKNOWN && shared_elem != TYPE_AUTO)
+                        ? shared_elem : (n->right ? elem_type_of(L, n->right) : TYPE_INT);
         if (n->right) gen_as(L, n->right, concrete(decl_t));
         else          nir_imm(L->F, V0, 0);
         /* Top-level declarations in main become globals if already registered */
@@ -1630,13 +1645,16 @@ static void collect_decls(LowerCtx *L, ASTNode *n) {
         DataType rt = n->data_type;
         if (rt == TYPE_UNKNOWN || rt == TYPE_AUTO) rt = infer_return_type(n->body);
         fn->ret_type = (rt == TYPE_UNKNOWN || rt == TYPE_AUTO || rt == TYPE_VOID) ? TYPE_INT : rt;
-        fn->ret_elem = TYPE_INT;
+        fn->ret_elem = (n->elem_type != TYPE_UNKNOWN && n->elem_type != TYPE_AUTO)
+                       ? n->elem_type : TYPE_INT;
         for (int i = 0; i < nparams; i++) {
             ASTNode *p = n->children[i];
             DataType pt = (p && p->data_type != TYPE_UNKNOWN && p->data_type != TYPE_AUTO)
                           ? p->data_type : param_type_of(n->value, i);
             fn->param_types[i] = (pt == TYPE_UNKNOWN || pt == TYPE_AUTO) ? TYPE_INT : pt;
-            DataType pe = (p && p->value) ? infer_elem_type_of_var(p->value) : TYPE_UNKNOWN;
+            DataType pe = (p && p->elem_type != TYPE_UNKNOWN && p->elem_type != TYPE_AUTO)
+                          ? p->elem_type
+                          : ((p && p->value) ? infer_elem_type_of_var(p->value) : TYPE_UNKNOWN);
             fn->param_elems[i] = (pe == TYPE_UNKNOWN || pe == TYPE_AUTO) ? TYPE_INT : pe;
         }
         return;
@@ -1657,7 +1675,9 @@ static void collect_top_globals(LowerCtx *L, ASTNode *program) {
             if (s && (s->type == AST_VAR_DECL || s->type == AST_CONST_DECL) && s->value) {
                 DataType t = (s->data_type != TYPE_UNKNOWN && s->data_type != TYPE_AUTO)
                              ? s->data_type : (s->right ? infer_node_type(L, s->right) : TYPE_INT);
-                glb_add(L, s->value, concrete(t), s->right ? elem_type_of(L, s->right) : TYPE_INT);
+                DataType se = (concrete(t) == TYPE_ARRAY) ? infer_elem_type_of_var(s->value) : TYPE_UNKNOWN;
+                DataType el = (se != TYPE_UNKNOWN && se != TYPE_AUTO) ? se : (s->right ? elem_type_of(L, s->right) : TYPE_INT);
+                glb_add(L, s->value, concrete(t), el);
             }
         }
     } else {
@@ -1665,7 +1685,9 @@ static void collect_top_globals(LowerCtx *L, ASTNode *program) {
             if ((s->type == AST_VAR_DECL || s->type == AST_CONST_DECL) && s->value) {
                 DataType t = (s->data_type != TYPE_UNKNOWN && s->data_type != TYPE_AUTO)
                              ? s->data_type : (s->right ? infer_node_type(L, s->right) : TYPE_INT);
-                glb_add(L, s->value, concrete(t), s->right ? elem_type_of(L, s->right) : TYPE_INT);
+                DataType se = (concrete(t) == TYPE_ARRAY) ? infer_elem_type_of_var(s->value) : TYPE_UNKNOWN;
+                DataType el = (se != TYPE_UNKNOWN && se != TYPE_AUTO) ? se : (s->right ? elem_type_of(L, s->right) : TYPE_INT);
+                glb_add(L, s->value, concrete(t), el);
             }
         }
     }

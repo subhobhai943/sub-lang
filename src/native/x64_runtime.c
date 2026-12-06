@@ -14,6 +14,7 @@
    ======================================== */
 
 #include "x64_internal.h"
+#include "windows_compat.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

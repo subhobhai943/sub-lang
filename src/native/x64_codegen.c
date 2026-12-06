@@ -25,6 +25,7 @@
 #include "../codegen/codegen_globals.h"
 #include "sub_compiler.h"
 #include "codegen_infer.h"
+#include "windows_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
