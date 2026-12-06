@@ -128,3 +128,4 @@ cal
 # must come after the blanket *.html / *.css / *.js rules above so that
 # git's last-match-wins evaluation lets web/ through.
 !web/**
+!server.js
