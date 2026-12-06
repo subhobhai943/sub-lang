@@ -15,7 +15,7 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" />
   </a>
-  <img src="https://img.shields.io/badge/version-1.0.9-brightgreen" alt="Version 1.0.9" />
+  <img src="https://img.shields.io/badge/version-1.0.11-brightgreen" alt="Version 1.0.9" />
   <img src="https://img.shields.io/badge/transpiles%20to-13%20languages-orange" alt="Transpiles to 13 languages" />
 </p>
 
