@@ -346,6 +346,14 @@ size_t e_call(Buf *b) {
     return site;
 }
 
+size_t e_call_rip_rel32(Buf *b) {
+    buf_u8(b, 0xFF);
+    buf_u8(b, 0x15);
+    size_t site = b->len;
+    buf_u32(b, 0);
+    return site;
+}
+
 /* A rel32 is measured from the end of the instruction, which is exactly where
    the four displacement bytes stop. */
 void e_patch_rel32(Buf *b, size_t site, size_t target) {

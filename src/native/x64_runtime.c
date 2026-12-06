@@ -52,6 +52,15 @@ void nc_call_fn(NCtx *c, const char *name) {
     c->fnfix_n++;
 }
 
+void nc_call_win(NCtx *c, int win_api_id) {
+    size_t site = e_call_rip_rel32(T);
+    if (c->winfix_n == c->winfix_cap)
+        c->winfix = grow(c->winfix, &c->winfix_cap, sizeof(RtFix));
+    c->winfix[c->winfix_n].site = site;
+    c->winfix[c->winfix_n].id   = win_api_id;
+    c->winfix_n++;
+}
+
 void nc_define_fn(NCtx *c, const char *name) {
     if (c->fns_n == c->fns_cap)
         c->fns = grow(c->fns, &c->fns_cap, sizeof(FnDef));
@@ -132,6 +141,16 @@ void nc_load_data(NCtx *c, int reg, size_t rodata_off) {
     c->dfix_n++;
 }
 
+void nc_load_bss(NCtx *c, int reg, size_t bss_off) {
+    e_mov_r_imm64(T, reg, 0);
+    size_t site = c->text.len - 8;
+    if (c->bfix_n == c->bfix_cap)
+        c->bfix = grow(c->bfix, &c->bfix_cap, sizeof(DataFix));
+    c->bfix[c->bfix_n].site = site;
+    c->bfix[c->bfix_n].off  = bss_off;
+    c->bfix_n++;
+}
+
 void nc_load_cstr(NCtx *c, int reg, const char *s) {
     nc_load_data(c, reg, nc_intern_str(c, s));
 }
@@ -176,10 +195,19 @@ void nc_resolve(NCtx *c, size_t rodata_off) {
     }
     free(ftab);
 
-    uint64_t base = X64_TEXT_BASE + elf64_text_offset() + rodata_off;
-    for (int i = 0; i < c->dfix_n; i++) {
-        uint64_t addr = base + c->dfix[i].off;
-        memcpy(c->text.data + c->dfix[i].site, &addr, 8);
+    if (c->os != X64_OS_WINDOWS) {
+        size_t hdr_off = (c->os == X64_OS_ANDROID)
+                             ? elf64_android_text_offset()
+                             : elf64_text_offset();
+        uint64_t base = X64_TEXT_BASE + hdr_off + rodata_off;
+        for (int i = 0; i < c->dfix_n; i++) {
+            uint64_t addr = base + c->dfix[i].off;
+            memcpy(c->text.data + c->dfix[i].site, &addr, 8);
+        }
+        for (int i = 0; i < c->bfix_n; i++) {
+            uint64_t addr = X64_BSS_BASE + c->bfix[i].off;
+            memcpy(c->text.data + c->bfix[i].site, &addr, 8);
+        }
     }
 }
 
@@ -206,7 +234,7 @@ static void emit_alloc(NCtx *c) {
     /* Nothing is ever freed. SUB programs are short-lived and the heap is
        64 MB of lazily-faulted zero pages, so a bump pointer buys simplicity
        at a cost that has not yet mattered. */
-    e_mov_r_imm64(T, R11, X64_G_HEAPPTR);
+    nc_load_bss(c, R11, 0);
     e_mov_r_mem(T, RAX, R11, 0);
     e_add_r_imm(T, RDI, 15);
     e_and_r_imm(T, RDI, -16);
@@ -2506,9 +2534,9 @@ static void emit_chr(NCtx *c) {
 /* Arguments from the Linux startup stack saved at X64_G_ARGC / X64_G_ARGV. */
 static void emit_args_safe(NCtx *c) {
     e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14);
-    e_mov_r_imm64(T, R11, X64_G_ARGC);
+    nc_load_bss(c, R11, 8);
     e_mov_r_mem(T, R12, R11, 0);
-    e_mov_r_imm64(T, R11, X64_G_ARGV);
+    nc_load_bss(c, R11, 16);
     e_mov_r_mem(T, R13, R11, 0);
 
     e_mov_r_r(T, RDI, R12);
@@ -2554,7 +2582,7 @@ static void emit_env(NCtx *c) {
     e_mov_r_r(T, R12, RDI);              /* name */
     nc_call_rt(c, RT_STRLEN);
     e_mov_r_r(T, R13, RAX);              /* name_len */
-    e_mov_r_imm64(T, R11, X64_G_ENVP);
+    nc_load_bss(c, R11, 24);
     e_mov_r_mem(T, R14, R11, 0);         /* envp */
 
     size_t outer = T->len;
@@ -3367,7 +3395,7 @@ static void emit_exec(NCtx *c) {
     e_mov_r_r(T, RDI, RAX);              /* "/bin/sh" */
     e_mov_r_r(T, RSI, RSP);
     e_add_r_imm(T, RSI, 16);             /* argv */
-    e_mov_r_imm64(T, R11, X64_G_ENVP);
+    nc_load_bss(c, R11, 24);
     e_mov_r_mem(T, RDX, R11, 0);         /* envp */
     e_mov_r_imm64(T, RAX, 59);           /* sys_execve */
     e_syscall(T);
@@ -4034,10 +4062,11 @@ static void emit_net_http(NCtx *c) {
    ---------------------------------------------------------------- */
 
 void nc_emit_runtime(NCtx *c) {
+    int win = (c->os == X64_OS_WINDOWS);
     struct { RtId id; void (*fn)(NCtx *); } routines[] = {
-        { RT_ALLOC,       emit_alloc   },
-        { RT_WRITE,       emit_write   },
-        { RT_EWRITE,      emit_ewrite  },
+        { RT_ALLOC,       win ? emit_win_alloc      : emit_alloc   },
+        { RT_WRITE,       win ? emit_win_write      : emit_write   },
+        { RT_EWRITE,      win ? emit_win_ewrite     : emit_ewrite  },
         { RT_STRLEN,      emit_strlen  },
         { RT_PUTSN,       emit_putsn   },
         { RT_PUTS,        emit_puts    },
@@ -4060,7 +4089,7 @@ void nc_emit_runtime(NCtx *c) {
         { RT_JOIN,        emit_join    },
         { RT_ORD,         emit_ord     },
         { RT_CHR,         emit_chr     },
-        { RT_DIE,         emit_die     },
+        { RT_DIE,         win ? emit_win_die        : emit_die     },
         { RT_IDIV,        emit_idiv    },
         { RT_IMOD,        emit_imod    },
         { RT_IPOW,        emit_ipow    },
@@ -4088,22 +4117,22 @@ void nc_emit_runtime(NCtx *c) {
         { RT_OBJ_KEYS,    emit_obj_keys },
         { RT_OBJ_LEN,     emit_obj_len },
         { RT_OBJ_STR,     emit_obj_str },
-        { RT_ARGS,        emit_args_safe },
-        { RT_ENV,         emit_env     },
-        { RT_READ_FILE,   emit_read_file },
-        { RT_WRITE_FILE,  emit_write_file },
-        { RT_READ_BYTES,  emit_read_bytes },
-        { RT_WRITE_BYTES, emit_write_bytes },
-        { RT_FILE_EXISTS, emit_file_exists },
-        { RT_MKDIR,       emit_mkdir   },
-        { RT_LIST_DIR,    emit_list_dir },
-        { RT_REMOVE,      emit_remove  },
-        { RT_RENAME,      emit_rename  },
-        { RT_CHMOD,       emit_chmod   },
+        { RT_ARGS,        win ? emit_win_args       : emit_args_safe },
+        { RT_ENV,         win ? emit_win_env        : emit_env     },
+        { RT_READ_FILE,   win ? emit_win_read_file  : emit_read_file },
+        { RT_WRITE_FILE,  win ? emit_win_write_file : emit_write_file },
+        { RT_READ_BYTES,  win ? emit_win_read_bytes : emit_read_bytes },
+        { RT_WRITE_BYTES, win ? emit_win_write_bytes: emit_write_bytes },
+        { RT_FILE_EXISTS, win ? emit_win_file_exists: emit_file_exists },
+        { RT_MKDIR,       win ? emit_win_mkdir      : emit_mkdir   },
+        { RT_LIST_DIR,    win ? emit_win_list_dir   : emit_list_dir },
+        { RT_REMOVE,      win ? emit_win_remove     : emit_remove  },
+        { RT_RENAME,      win ? emit_win_rename     : emit_rename  },
+        { RT_CHMOD,       win ? emit_win_chmod      : emit_chmod   },
         { RT_STRTOD,      emit_strtod  },
-        { RT_EXEC,        emit_exec    },
+        { RT_EXEC,        win ? emit_win_exec       : emit_exec    },
         { RT_SHA256,      emit_sha256  },
-        { RT_NET_HTTP,    emit_net_http },
+        { RT_NET_HTTP,    win ? emit_win_net_http   : emit_net_http },
     };
     int n = (int)(sizeof(routines) / sizeof(routines[0]));
     for (int i = 0; i < n; i++) {

@@ -371,7 +371,7 @@ int main(int argc, char *argv[]) {
     printf("\n\u2713 Compilation successful!\n");
     printf("\u2713 Output written to: %s\n", output_file);
     
-    // If it is a Linux platform target, compile directly to native machine code (zero GCC!)
+    // If it is a Linux or Windows platform target, compile directly to native machine code (zero GCC/MinGW!)
     if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_LINUX) {
         if (strstr(base_name, "..") != NULL) {
             fprintf(stderr, "Error: Output name contains path traversal: '%s'\n", base_name);
@@ -379,15 +379,30 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         char why[256] = "";
-        const char *linux_target = native_host_target() ? native_host_target() : "x86_64-linux";
+        const char *ht = native_host_target();
+        const char *linux_target = (ht && strstr(ht, "-linux")) ? ht : "x86_64-linux";
         printf("\nEmitting standalone native machine code (no C compiler)...\n");
         if (native_compile_target(ast, base_name, why, sizeof(why), linux_target) == 0) {
             printf("\u2705 Native machine code compiled directly: ./%s\n", base_name);
         } else {
             fprintf(stderr, "Native compilation failed: %s\n", why);
         }
-    } else if (target->kind == TARGET_KIND_PLATFORM &&
-        (target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
+    } else if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_WINDOWS) {
+        if (strstr(base_name, "..") != NULL) {
+            fprintf(stderr, "Error: Output name contains path traversal: '%s'\n", base_name);
+            free(source); lexer_free_tokens(tokens, token_count); parser_free_ast(ast); free(output_code);
+            return 1;
+        }
+        char exe_name[300];
+        snprintf(exe_name, sizeof(exe_name), "%s.exe", base_name);
+        char why[256] = "";
+        printf("\nEmitting standalone Windows PE32+ executable (no C compiler/MinGW)...\n");
+        if (native_compile_target(ast, exe_name, why, sizeof(why), "x86_64-windows") == 0) {
+            printf("\u2705 Native Windows executable compiled directly: %s\n", exe_name);
+        } else {
+            fprintf(stderr, "Native Windows compilation failed: %s\n", why);
+        }
+    } else if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_MACOS) {
         printf("\nNext steps:\n");
         printf("  Compile %s with your platform C compiler or use `subc` for direct native builds.\n", output_file);
     } else {

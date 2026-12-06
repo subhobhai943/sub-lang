@@ -24,17 +24,23 @@
 #include <sys/stat.h>
 #endif
 
-#define EHDR_SIZE   64
-#define PHDR_SIZE   56
-#define PHDR_COUNT  2
-#define HDR_TOTAL   (EHDR_SIZE + PHDR_SIZE * PHDR_COUNT)
+#define EHDR_SIZE         64
+#define PHDR_SIZE         56
+#define PHDR_COUNT        2
+#define HDR_TOTAL         (EHDR_SIZE + PHDR_SIZE * PHDR_COUNT)
 
-#define PT_LOAD     1
-#define PF_X        1
-#define PF_W        2
-#define PF_R        4
+#define ANDROID_PHDR_COUNT 3
+#define ANDROID_HDR_RAW    (EHDR_SIZE + PHDR_SIZE * ANDROID_PHDR_COUNT) /* 232 */
+#define ANDROID_HDR_TOTAL  240 /* 16-byte aligned */
 
-size_t elf64_text_offset(void) { return HDR_TOTAL; }
+#define PT_LOAD      1
+#define PT_GNU_STACK 0x6474e551u
+#define PF_X         1
+#define PF_W         2
+#define PF_R         4
+
+size_t elf64_text_offset(void)         { return HDR_TOTAL; }
+size_t elf64_android_text_offset(void) { return ANDROID_HDR_TOTAL; }
 
 static void put_phdr(Buf *out, uint32_t type, uint32_t flags,
                      uint64_t offset, uint64_t vaddr,
@@ -49,13 +55,16 @@ static void put_phdr(Buf *out, uint32_t type, uint32_t flags,
     buf_u64(out, align);
 }
 
-int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
-                       uint16_t e_machine, uint64_t text_base,
-                       uint64_t bss_base, uint64_t bss_size) {
+static int elf64_write_impl(const char *path, const Buf *text, size_t entry_off,
+                            uint16_t e_machine, uint64_t text_base,
+                            uint64_t bss_base, uint64_t bss_size, int android) {
     Buf out;
     buf_init(&out);
 
-    uint64_t entry = text_base + HDR_TOTAL + entry_off;
+    uint16_t phnum   = android ? ANDROID_PHDR_COUNT : PHDR_COUNT;
+    size_t   hdr_len = android ? ANDROID_HDR_TOTAL  : HDR_TOTAL;
+    uint64_t align   = android ? 0x4000ULL          : 0x1000ULL; /* 16KB Android 15+ */
+    uint64_t entry   = text_base + hdr_len + entry_off;
 
     /* --- ELF header --- */
     static const uint8_t ident[16] = {
@@ -76,17 +85,21 @@ int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
     buf_u32(&out, 0);            /* e_flags */
     buf_u16(&out, EHDR_SIZE);
     buf_u16(&out, PHDR_SIZE);
-    buf_u16(&out, PHDR_COUNT);
+    buf_u16(&out, phnum);
     buf_u16(&out, 64);           /* e_shentsize */
     buf_u16(&out, 0);            /* e_shnum */
     buf_u16(&out, 0);            /* e_shstrndx */
 
     /* --- Program headers --- */
-    uint64_t text_filesz = HDR_TOTAL + text->len;
+    uint64_t text_filesz = hdr_len + text->len;
     put_phdr(&out, PT_LOAD, PF_R | PF_X,
-             0, text_base, text_filesz, text_filesz, 0x1000);
+             0, text_base, text_filesz, text_filesz, align);
     put_phdr(&out, PT_LOAD, PF_R | PF_W,
-             0, bss_base, 0, bss_size, 0x1000);
+             0, bss_base, 0, bss_size, align);
+    if (android) {
+        put_phdr(&out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+        buf_zero(&out, ANDROID_HDR_TOTAL - ANDROID_HDR_RAW);
+    }
 
     /* --- Text --- */
     buf_bytes(&out, text->data, text->len);
@@ -100,15 +113,24 @@ int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
     if (wrote != total || !closed_ok) return -1;
 
 #ifndef _WIN32
-    /* An executable the user cannot execute is not an executable. Windows
-       has no execute bit, and this backend does not target it anyway; the
-       file still has to compile there because subc links it in. */
     if (chmod(path, 0755) != 0) return -1;
 #endif
     return 0;
 }
 
+int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
+                       uint16_t e_machine, uint64_t text_base,
+                       uint64_t bss_base, uint64_t bss_size) {
+    return elf64_write_impl(path, text, entry_off, e_machine,
+                            text_base, bss_base, bss_size, 0);
+}
+
 int elf64_write(const char *path, const Buf *text, size_t entry_off) {
-    return elf64_write_target(path, text, entry_off, 0x3E,
-                              X64_TEXT_BASE, X64_BSS_BASE, X64_BSS_SIZE);
+    return elf64_write_impl(path, text, entry_off, 0x3E,
+                            X64_TEXT_BASE, X64_BSS_BASE, X64_BSS_SIZE, 0);
+}
+
+int elf64_write_android(const char *path, const Buf *text, size_t entry_off) {
+    return elf64_write_impl(path, text, entry_off, 0x3E,
+                            X64_TEXT_BASE, X64_BSS_BASE, X64_BSS_SIZE, 1);
 }

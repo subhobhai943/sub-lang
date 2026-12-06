@@ -161,6 +161,7 @@ void e_rep_movsb(Buf *b);
 size_t e_jmp(Buf *b);
 size_t e_jcc(Buf *b, int cc);
 size_t e_call(Buf *b);
+size_t e_call_rip_rel32(Buf *b);
 void   e_patch_rel32(Buf *b, size_t site, size_t target);
 
 /* ---------------- SSE (doubles) ---------------- */
@@ -195,6 +196,7 @@ void e_f_op(Buf *b, uint8_t b0, uint8_t b1);   /* two-byte x87 opcode */
    `text` is placed at X64_TEXT_BASE + header size and entered at
    `entry_off` bytes into it. Returns 0 on success. */
 int elf64_write(const char *path, const Buf *text, size_t entry_off);
+int elf64_write_android(const char *path, const Buf *text, size_t entry_off);
 int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
                        uint16_t e_machine, uint64_t text_base,
                        uint64_t bss_base, uint64_t bss_size);
@@ -202,5 +204,6 @@ int elf64_write_target(const char *path, const Buf *text, size_t entry_off,
 /* Offset from the start of `text` to its virtual address. Codegen needs this
    to turn "byte 37 of the text buffer" into an absolute address. */
 size_t elf64_text_offset(void);
+size_t elf64_android_text_offset(void);
 
 #endif /* SUB_X64_H */

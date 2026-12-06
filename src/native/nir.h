@@ -364,10 +364,13 @@ int  nir_emit_riscv32(const NirModule *m, const char *out_path, char *err, size_
 int  nir_emit_x86    (const NirModule *m, const char *out_path, char *err, size_t err_size);
 
 /* Top-level architecture entry points */
-int  a64_native_compile  (ASTNode *program, const char *out_path, char *err, size_t err_size);
-int  arm32_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size);
-int  rv64_native_compile (ASTNode *program, const char *out_path, char *err, size_t err_size);
-int  rv32_native_compile (ASTNode *program, const char *out_path, char *err, size_t err_size);
-int  x86_native_compile  (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  a64_native_compile          (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  a64_native_compile_android  (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  arm32_native_compile        (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  arm32_native_compile_android(ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  rv64_native_compile         (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  rv32_native_compile         (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  x86_native_compile          (ASTNode *program, const char *out_path, char *err, size_t err_size);
+int  x86_native_compile_android  (ASTNode *program, const char *out_path, char *err, size_t err_size);
 
 #endif /* SUB_NIR_H */

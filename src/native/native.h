@@ -1,9 +1,11 @@
 /* ========================================
    SUB Language - Native Backend Entry Point
-   Supports direct static ELF machine-code generation (zero GCC/as/ld) for:
-     x86_64-linux (amd64-linux), aarch64-linux (arm64-linux),
-     arm32-linux (arm-linux, armv7-linux), riscv64-linux (riscv-linux),
-     riscv32-linux, and x86-linux (i386-linux).
+   Supports direct machine-code generation (zero GCC/MinGW/MSVC/NDK/ld) for:
+     Linux ELF:   x86_64-linux, aarch64-linux, arm32-linux, riscv64-linux,
+                  riscv32-linux, x86-linux
+     Windows PE:  x86_64-windows (win64, windows)
+     Android ELF: aarch64-android (arm64-v8a), arm32-android (armeabi-v7a),
+                  x86_64-android, x86-android
    ======================================== */
 
 #ifndef SUB_NATIVE_H
@@ -12,10 +14,11 @@
 #include "sub_compiler.h"
 #include <stddef.h>
 
-/* Direct host execution via the built-in static ELF backends is available on
-   Linux hosts. Explicit --target <arch>-linux cross-compilation remains
-   available on every host OS with zero C compiler or assembler dependency. */
-#if defined(__linux__)
+/* Direct host execution via the built-in machine-code emitters is available
+   on Linux, Android, and Windows x86-64 hosts. Explicit --target cross-
+   compilation works from every host OS with zero external compiler/linker. */
+#if defined(__linux__) || defined(__ANDROID__) || \
+    (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64) || defined(_WIN64)))
 #define SUB_NATIVE_BACKEND 1
 #else
 #define SUB_NATIVE_BACKEND 0

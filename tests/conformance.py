@@ -156,12 +156,11 @@ def check(case, target, spec, workdir):
         return "skip", "interpreter did not run: %s" % (err.strip() or want_rc)
 
     if target in (NATIVE, NATIVE_C):
-        # The full-featured machine-code backend targets x86-64 Linux. The
-        # AArch64 backend is a separate, growing subset covered by
-        # tests/native_cross.py, so the conformance suite's `native` target
-        # stays x86-64-only until it reaches feature parity.
+        # The full-featured x86-64 machine-code backend targets Linux ELF64
+        # and Windows PE32+ (.exe) directly with zero external compiler/linker.
+        is_x64 = platform.machine().lower() in ("x86_64", "amd64")
         if target == NATIVE and not (
-            platform.system() == "Linux" and platform.machine() == "x86_64"
+            platform.system() in ("Linux", "Windows") and is_x64
         ):
             return "skip", "machine-code backend does not target this host"
         flag = "--native" if target == NATIVE else "--via-c"

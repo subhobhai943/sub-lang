@@ -612,7 +612,8 @@ static void emit_func_x86(X86Ctx *C, const NirFunc *f, uint32_t rodata_vaddr) {
     free(lfix);
 }
 
-int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err_size) {
+static int nir_emit_x86_os(const NirModule *m, const char *out_path,
+                           char *err, size_t err_size, int android) {
     X86Ctx C;
     memset(&C, 0, sizeof(C));
     buf_init(&C.code);
@@ -621,7 +622,8 @@ int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err
     C.rodata_off = 0;
     buf_bytes(&C.code, m->rodata.data, m->rodata.len);
     while (C.code.len & 7u) buf_u8(&C.code, 0);
-    uint32_t text_va = NIR_TEXT_BASE + (uint32_t)elf_text_offset_32();
+    size_t hdr_off = android ? elf_text_offset_32_android() : elf_text_offset_32();
+    uint32_t text_va = NIR_TEXT_BASE + (uint32_t)hdr_off;
     uint32_t rodata_vaddr = text_va + (uint32_t)C.rodata_off;
 
     /* Append 2 SSE2 double constants to rodata */
@@ -665,9 +667,13 @@ int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err
         patch32(&C.code, C.hlp_fix[i].pos, (uint32_t)rel);
     }
 
-    int rc = elf_write_32(out_path, &C.code, entry_off,
-                          SUB_EM_386, 0,
-                          NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE);
+    int rc = android
+        ? elf_write_32_android(out_path, &C.code, entry_off,
+                               SUB_EM_386, 0,
+                               NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE)
+        : elf_write_32(out_path, &C.code, entry_off,
+                       SUB_EM_386, 0,
+                       NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE);
     if (rc != 0 && err && err_size)
         snprintf(err, err_size, "x86-32 backend: failed to write ELF32 '%s'", out_path);
 
@@ -678,14 +684,27 @@ int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err
     return rc;
 }
 
-int x86_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err_size) {
+    return nir_emit_x86_os(m, out_path, err, err_size, 0);
+}
+
+static int x86_native_compile_os(ASTNode *program, const char *out_path,
+                                 char *err, size_t err_size, int android) {
     NirModule m;
     if (nir_lower_program(program, &m) != 0) {
         if (err && err_size) snprintf(err, err_size, "x86-32 backend: %s", m.err);
         nir_module_free(&m);
         return 1;
     }
-    int rc = nir_emit_x86(&m, out_path, err, err_size);
+    int rc = nir_emit_x86_os(&m, out_path, err, err_size, android);
     nir_module_free(&m);
     return rc;
+}
+
+int x86_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+    return x86_native_compile_os(program, out_path, err, err_size, 0);
+}
+
+int x86_native_compile_android(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+    return x86_native_compile_os(program, out_path, err, err_size, 1);
 }

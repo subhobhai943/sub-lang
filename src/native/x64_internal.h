@@ -150,20 +150,29 @@ enum {
     AK_DYNAMIC = VK_DYNAMIC
 };
 
+typedef enum {
+    X64_OS_LINUX   = 0,
+    X64_OS_WINDOWS = 1,
+    X64_OS_ANDROID = 2
+} X64Os;
+
 typedef struct { size_t site; int id; }      RtFix;
 typedef struct { size_t site; char *name; }  FnFix;
 typedef struct { char *name; size_t off; }   FnDef;
 typedef struct { size_t site; size_t off; }  DataFix;
 
 typedef struct {
+    int     os;                   /* X64_OS_LINUX, X64_OS_WINDOWS, or X64_OS_ANDROID */
     Buf     text;                 /* entry stub + runtime + user code */
     Buf     rodata;               /* string literals, appended to text at the end */
     size_t  rt_off[RT_COUNT];
 
-    RtFix   *rtfix;   int rtfix_n,  rtfix_cap;
-    FnFix   *fnfix;   int fnfix_n,  fnfix_cap;
-    FnDef   *fns;     int fns_n,    fns_cap;
-    DataFix *dfix;    int dfix_n,   dfix_cap;
+    RtFix   *rtfix;   int rtfix_n,   rtfix_cap;
+    FnFix   *fnfix;   int fnfix_n,   fnfix_cap;
+    FnDef   *fns;     int fns_n,     fns_cap;
+    DataFix *dfix;    int dfix_n,    dfix_cap;
+    DataFix *bfix;    int bfix_n,    bfix_cap;
+    RtFix   *winfix;  int winfix_n,  winfix_cap;
 
     char    err[256];             /* first unsupported construct, if any */
     int     failed;
@@ -174,6 +183,9 @@ void nc_call_rt(NCtx *c, RtId id);
 
 /* Emit `call <user function>` by name, recording a fixup. */
 void nc_call_fn(NCtx *c, const char *name);
+
+/* Emit `call [rip + iat_slot]` for a Windows kernel32.dll WinApiId. */
+void nc_call_win(NCtx *c, int win_api_id);
 
 /* Record that a user function starts at the current end of the text. */
 void nc_define_fn(NCtx *c, const char *name);
@@ -187,6 +199,10 @@ size_t nc_intern_str(NCtx *c, const char *s);   /* interns s including its NUL *
    fixup for when the pool's final address is known. */
 void nc_load_data(NCtx *c, int reg, size_t rodata_off);
 
+/* Emit `mov reg, <absolute address of BSS offset>`, recording a fixup
+   resolved to X64_BSS_BASE + off on Linux/Android or .bss VA + off on Windows. */
+void nc_load_bss(NCtx *c, int reg, size_t bss_off);
+
 /* Convenience: intern `s` and load its address into `reg`. */
 void nc_load_cstr(NCtx *c, int reg, const char *s);
 
@@ -198,7 +214,28 @@ void nc_fail(NCtx *c, const char *fmt, ...);
 void nc_emit_runtime(NCtx *c);
 
 /* Resolve all recorded fixups. Call once, after the literal pool has been
-   appended to the text buffer at `rodata_off`. */
+   appended to the text buffer at `rodata_off`. On Windows, rodata/bss/IAT
+   fixups are patched by pe64_write instead. */
 void nc_resolve(NCtx *c, size_t rodata_off);
+
+/* Windows PE32+ OS-facing runtime emitters (x64_win_runtime.c) */
+void emit_win_alloc(NCtx *c);
+void emit_win_write(NCtx *c);
+void emit_win_ewrite(NCtx *c);
+void emit_win_die(NCtx *c);
+void emit_win_args(NCtx *c);
+void emit_win_env(NCtx *c);
+void emit_win_read_file(NCtx *c);
+void emit_win_read_bytes(NCtx *c);
+void emit_win_write_file(NCtx *c);
+void emit_win_write_bytes(NCtx *c);
+void emit_win_file_exists(NCtx *c);
+void emit_win_mkdir(NCtx *c);
+void emit_win_remove(NCtx *c);
+void emit_win_rename(NCtx *c);
+void emit_win_chmod(NCtx *c);
+void emit_win_list_dir(NCtx *c);
+void emit_win_exec(NCtx *c);
+void emit_win_net_http(NCtx *c);
 
 #endif /* SUB_X64_INTERNAL_H */

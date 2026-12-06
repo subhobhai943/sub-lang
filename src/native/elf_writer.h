@@ -26,15 +26,27 @@
 /* Header offsets where emitted code begins */
 size_t elf_text_offset_64(void);
 size_t elf_text_offset_32(void);
+size_t elf_text_offset_64_android(void);
+size_t elf_text_offset_32_android(void);
 
 /* Write a static ELF64 executable (two PT_LOAD segments: R|X text, R|W BSS). */
 int elf_write_64(const char *path, const Buf *text, size_t entry_off,
                  uint16_t e_machine, uint32_t e_flags,
                  uint64_t text_base, uint64_t bss_base, uint64_t bss_size);
 
+/* Android 15+ 16KB-aligned static ELF64 executable with non-exec PT_GNU_STACK. */
+int elf_write_64_android(const char *path, const Buf *text, size_t entry_off,
+                         uint16_t e_machine, uint32_t e_flags,
+                         uint64_t text_base, uint64_t bss_base, uint64_t bss_size);
+
 /* Write a static ELF32 executable (two PT_LOAD segments: R|X text, R|W BSS). */
 int elf_write_32(const char *path, const Buf *text, size_t entry_off,
                  uint16_t e_machine, uint32_t e_flags,
                  uint32_t text_base, uint32_t bss_base, uint32_t bss_size);
+
+/* Android 15+ 16KB-aligned static ELF32 executable with non-exec PT_GNU_STACK. */
+int elf_write_32_android(const char *path, const Buf *text, size_t entry_off,
+                         uint16_t e_machine, uint32_t e_flags,
+                         uint32_t text_base, uint32_t bss_base, uint32_t bss_size);
 
 #endif /* SUB_ELF_WRITER_H */

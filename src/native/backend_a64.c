@@ -428,7 +428,8 @@ static void emit_func_a64(A64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) {
     free(lfix);
 }
 
-int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t err_size) {
+static int nir_emit_aarch64_os(const NirModule *m, const char *out_path,
+                               char *err, size_t err_size, int android) {
     A64Ctx C;
     memset(&C, 0, sizeof(C));
     buf_init(&C.code);
@@ -438,7 +439,8 @@ int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t
     C.rodata_off = 0;
     buf_bytes(&C.code, m->rodata.data, m->rodata.len);
     while (C.code.len & 7u) buf_u8(&C.code, 0);
-    uint64_t rodata_vaddr = (uint64_t)NIR_TEXT_BASE + elf_text_offset_64() + C.rodata_off;
+    size_t hdr_off = android ? elf_text_offset_64_android() : elf_text_offset_64();
+    uint64_t rodata_vaddr = (uint64_t)NIR_TEXT_BASE + hdr_off + C.rodata_off;
 
     /* Emit _start entry point */
     size_t entry_off = C.code.len;
@@ -466,9 +468,13 @@ int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t
         patch_u32(&C.code, C.fn_fix[i].pos, 0x94000000u | ((uint32_t)delta & 0x3FFFFFFu));
     }
 
-    int rc = elf_write_64(out_path, &C.code, entry_off,
-                          SUB_EM_AARCH64, 0,
-                          NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE);
+    int rc = android
+        ? elf_write_64_android(out_path, &C.code, entry_off,
+                               SUB_EM_AARCH64, 0,
+                               NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE)
+        : elf_write_64(out_path, &C.code, entry_off,
+                       SUB_EM_AARCH64, 0,
+                       NIR_TEXT_BASE, NIR_BSS_BASE, NIR_BSS_SIZE);
     if (rc != 0 && err && err_size)
         snprintf(err, err_size, "aarch64 backend: failed to write ELF64 '%s'", out_path);
 
@@ -478,14 +484,27 @@ int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t
     return rc;
 }
 
-int a64_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t err_size) {
+    return nir_emit_aarch64_os(m, out_path, err, err_size, 0);
+}
+
+static int a64_native_compile_os(ASTNode *program, const char *out_path,
+                                 char *err, size_t err_size, int android) {
     NirModule m;
     if (nir_lower_program(program, &m) != 0) {
         if (err && err_size) snprintf(err, err_size, "aarch64 backend: %s", m.err);
         nir_module_free(&m);
         return 1;
     }
-    int rc = nir_emit_aarch64(&m, out_path, err, err_size);
+    int rc = nir_emit_aarch64_os(&m, out_path, err, err_size, android);
     nir_module_free(&m);
     return rc;
+}
+
+int a64_native_compile(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+    return a64_native_compile_os(program, out_path, err, err_size, 0);
+}
+
+int a64_native_compile_android(ASTNode *program, const char *out_path, char *err, size_t err_size) {
+    return a64_native_compile_os(program, out_path, err, err_size, 1);
 }

@@ -21,6 +21,7 @@
    ======================================== */
 
 #include "x64_internal.h"
+#include "pe64.h"
 #include "../codegen/codegen_switch.h"
 #include "../codegen/codegen_globals.h"
 #include "sub_compiler.h"
@@ -256,14 +257,14 @@ static int32_t slot_disp(const Local *l) { return disp(l->slot); }
 static void var_load(int reg, const Local *l) {
     if (l->reg >= 0) { e_mov_r_r(T, reg, l->reg); return; }
     if (!l->global) { e_mov_r_mem(T, reg, RBP, slot_disp(l)); return; }
-    e_mov_r_imm64(T, R11, X64_G_GLOBALS + 8ULL * (uint64_t)l->slot);
+    nc_load_bss(C, R11, 0x400 + 8ULL * (uint64_t)l->slot);
     e_mov_r_mem(T, reg, R11, 0);
 }
 
 static void var_store(const Local *l, int reg) {
     if (l->reg >= 0) { e_mov_r_r(T, l->reg, reg); return; }
     if (!l->global) { e_mov_mem_r(T, RBP, slot_disp(l), reg); return; }
-    e_mov_r_imm64(T, R11, X64_G_GLOBALS + 8ULL * (uint64_t)l->slot);
+    nc_load_bss(C, R11, 0x400 + 8ULL * (uint64_t)l->slot);
     e_mov_mem_r(T, R11, 0, reg);
 }
 
@@ -1747,9 +1748,16 @@ static void gen_call(ASTNode *n) {
     if (!strcmp(fn, "exit")) {
         if (a0) gen_as(a0, TYPE_INT);
         else e_xor_r_r(T, RAX, RAX);
-        e_mov_r_r(T, RDI, RAX);
-        e_mov_r_imm64(T, RAX, 231);          /* sys_exit_group */
-        e_syscall(T);
+        if (C->os == X64_OS_WINDOWS) {
+            e_mov_r_r(T, RCX, RAX);
+            e_and_r_imm(T, RSP, -16);
+            e_sub_r_imm(T, RSP, 32);
+            nc_call_win(C, WIN_EXIT_PROCESS);
+        } else {
+            e_mov_r_r(T, RDI, RAX);
+            e_mov_r_imm64(T, RAX, 231);          /* sys_exit_group */
+            e_syscall(T);
+        }
         return;
     }
     if (!strcmp(fn, "read_file") && a0) {
@@ -3177,10 +3185,11 @@ static void globals_bind(ASTNode *program) {
     }
 }
 
-int x64_native_compile(ASTNode *program, const char *out_path,
-                       char *err, size_t err_size) {
+static int x64_native_compile_os(ASTNode *program, const char *out_path,
+                                 char *err, size_t err_size, int os) {
     NCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.os = os;
     buf_init(&ctx.text);
     buf_init(&ctx.rodata);
     C = &ctx;
@@ -3193,28 +3202,68 @@ int x64_native_compile(ASTNode *program, const char *out_path,
     fn_register(program);
     globals_bind(program);
 
-    /* The entry stub sits at offset 0: capture Linux kernel startup argc/argv/envp
-       from [RSP] without modifying RSP, point the bump heap at BSS, run main, exit. */
-    e_mov_r_mem(T, RAX, RSP, 0);               /* RAX = argc */
-    e_mov_r_imm64(T, R11, X64_G_ARGC);
-    e_mov_mem_r(T, R11, 0, RAX);
-    e_mov_r_r(T, RCX, RSP);
-    e_add_r_imm(T, RCX, 8);                    /* RCX = argv */
-    e_mov_r_imm64(T, R11, X64_G_ARGV);
-    e_mov_mem_r(T, R11, 0, RCX);
-    e_add_r_imm(T, RAX, 1);
-    e_shl_r_imm8(T, RAX, 3);
-    e_add_r_r(T, RCX, RAX);                    /* RCX = envp */
-    e_mov_r_imm64(T, R11, X64_G_ENVP);
-    e_mov_mem_r(T, R11, 0, RCX);
+    if (os == X64_OS_WINDOWS) {
+        /* Windows PE32+ entry stub:
+           align stack + 32B shadow space, enable UTF-8 console output,
+           cache stdout/stderr HANDLEs, reserve 64 MB VirtualAlloc heap,
+           run __sub_main, and ExitProcess(0). */
+        e_push(T, RBP);
+        e_mov_r_r(T, RBP, RSP);
+        e_and_r_imm(T, RSP, -16);
+        e_sub_r_imm(T, RSP, 32);
 
-    e_mov_r_imm64(T, R11, X64_G_HEAPPTR);
-    e_mov_r_imm64(T, RAX, X64_HEAP_START);
-    e_mov_mem_r(T, R11, 0, RAX);
-    nc_call_fn(C, "__sub_main");
-    e_mov_r_imm64(T, RAX, 231);                /* sys_exit_group */
-    e_xor_r_r(T, RDI, RDI);
-    e_syscall(T);
+        e_mov_r_imm(T, RCX, 65001);
+        nc_call_win(C, WIN_SET_CONSOLE_OUTPUT_CP);
+
+        e_mov_r_imm64(T, RCX, (uint64_t)(int64_t)-11); /* STD_OUTPUT_HANDLE */
+        nc_call_win(C, WIN_GET_STD_HANDLE);
+        nc_load_bss(C, R11, WIN_BSS_STDOUT);
+        e_mov_mem_r(T, R11, 0, RAX);
+
+        e_mov_r_imm64(T, RCX, (uint64_t)(int64_t)-12); /* STD_ERROR_HANDLE */
+        nc_call_win(C, WIN_GET_STD_HANDLE);
+        nc_load_bss(C, R11, WIN_BSS_STDERR);
+        e_mov_mem_r(T, R11, 0, RAX);
+
+        e_xor_r_r(T, RCX, RCX);
+        e_mov_r_imm(T, RDX, WIN_HEAP_CHUNK_SIZE);
+        e_mov_r_imm(T, R8, 0x3000);                    /* MEM_COMMIT | MEM_RESERVE */
+        e_mov_r_imm(T, R9, 0x04);                      /* PAGE_READWRITE */
+        nc_call_win(C, WIN_VIRTUAL_ALLOC);
+        nc_load_bss(C, R11, WIN_BSS_HEAPPTR);
+        e_mov_mem_r(T, R11, 0, RAX);
+        e_mov_r_imm(T, RDX, WIN_HEAP_CHUNK_SIZE);
+        e_add_r_r(T, RAX, RDX);
+        e_mov_mem_r(T, R11, 8, RAX);                   /* WIN_BSS_HEAPEND */
+
+        nc_call_fn(C, "__sub_main");
+
+        e_xor_r_r(T, RCX, RCX);
+        nc_call_win(C, WIN_EXIT_PROCESS);
+    } else {
+        /* Linux / Android ELF64 entry stub at offset 0: capture startup
+           argc/argv/envp from [RSP], point the bump heap at BSS, run main, exit. */
+        e_mov_r_mem(T, RAX, RSP, 0);               /* RAX = argc */
+        nc_load_bss(C, R11, 8);                    /* X64_G_ARGC */
+        e_mov_mem_r(T, R11, 0, RAX);
+        e_mov_r_r(T, RCX, RSP);
+        e_add_r_imm(T, RCX, 8);                    /* RCX = argv */
+        nc_load_bss(C, R11, 16);                   /* X64_G_ARGV */
+        e_mov_mem_r(T, R11, 0, RCX);
+        e_add_r_imm(T, RAX, 1);
+        e_shl_r_imm8(T, RAX, 3);
+        e_add_r_r(T, RCX, RAX);                    /* RCX = envp */
+        nc_load_bss(C, R11, 24);                   /* X64_G_ENVP */
+        e_mov_mem_r(T, R11, 0, RCX);
+
+        nc_load_bss(C, R11, 0);                    /* X64_G_HEAPPTR */
+        e_mov_r_imm64(T, RAX, X64_HEAP_START);
+        e_mov_mem_r(T, R11, 0, RAX);
+        nc_call_fn(C, "__sub_main");
+        e_mov_r_imm64(T, RAX, 231);                /* sys_exit_group */
+        e_xor_r_r(T, RDI, RDI);
+        e_syscall(T);
+    }
 
     nc_emit_runtime(C);
 
@@ -3233,6 +3282,26 @@ int x64_native_compile(ASTNode *program, const char *out_path,
     if (ctx.failed) {
         if (err && err_size) snprintf(err, err_size, "%s", ctx.err);
         rc = 1;
+    } else if (os == X64_OS_WINDOWS) {
+        PeAddrFix *df = ctx.dfix_n ? malloc((size_t)ctx.dfix_n * sizeof(PeAddrFix)) : NULL;
+        PeAddrFix *bf = ctx.bfix_n ? malloc((size_t)ctx.bfix_n * sizeof(PeAddrFix)) : NULL;
+        PeIatFix  *wf = ctx.winfix_n ? malloc((size_t)ctx.winfix_n * sizeof(PeIatFix)) : NULL;
+        for (int i = 0; i < ctx.dfix_n; i++) { df[i].site = ctx.dfix[i].site; df[i].off = ctx.dfix[i].off; }
+        for (int i = 0; i < ctx.bfix_n; i++) { bf[i].site = ctx.bfix[i].site; bf[i].off = ctx.bfix[i].off; }
+        for (int i = 0; i < ctx.winfix_n; i++) { wf[i].site = ctx.winfix[i].site; wf[i].id = ctx.winfix[i].id; }
+        if (pe64_write(out_path, &ctx.text, 0, rodata_off,
+                       df, ctx.dfix_n, bf, ctx.bfix_n, wf, ctx.winfix_n) != 0) {
+            if (err && err_size)
+                snprintf(err, err_size, "could not write %s", out_path);
+            rc = 1;
+        }
+        free(df); free(bf); free(wf);
+    } else if (os == X64_OS_ANDROID) {
+        if (elf64_write_android(out_path, &ctx.text, 0) != 0) {
+            if (err && err_size)
+                snprintf(err, err_size, "could not write %s", out_path);
+            rc = 1;
+        }
     } else if (elf64_write(out_path, &ctx.text, 0) != 0) {
         if (err && err_size)
             snprintf(err, err_size, "could not write %s", out_path);
@@ -3246,7 +3315,23 @@ int x64_native_compile(ASTNode *program, const char *out_path,
     buf_free(&ctx.rodata);
     for (int i = 0; i < ctx.fnfix_n; i++) free(ctx.fnfix[i].name);
     for (int i = 0; i < ctx.fns_n;   i++) free(ctx.fns[i].name);
-    free(ctx.rtfix); free(ctx.fnfix); free(ctx.fns); free(ctx.dfix);
+    free(ctx.rtfix); free(ctx.fnfix); free(ctx.fns);
+    free(ctx.dfix);  free(ctx.bfix);  free(ctx.winfix);
     C = NULL;
     return rc;
+}
+
+int x64_native_compile(ASTNode *program, const char *out_path,
+                       char *err, size_t err_size) {
+    return x64_native_compile_os(program, out_path, err, err_size, X64_OS_LINUX);
+}
+
+int x64_native_compile_windows(ASTNode *program, const char *out_path,
+                               char *err, size_t err_size) {
+    return x64_native_compile_os(program, out_path, err, err_size, X64_OS_WINDOWS);
+}
+
+int x64_native_compile_android(ASTNode *program, const char *out_path,
+                               char *err, size_t err_size) {
+    return x64_native_compile_os(program, out_path, err, err_size, X64_OS_ANDROID);
 }

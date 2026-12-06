@@ -48,22 +48,28 @@ void print_usage_native(const char *prog_name) {
     printf("Backend:\n");
     printf("  --native           Emit machine code directly (default; no C compiler).\n");
     printf("  --via-c            Explicitly generate C and build with $CC.\n");
-    printf("  --target <name>    Native CPU target (zero GCC required):\n");
-    printf("                       x86_64-linux  (amd64-linux)\n");
-    printf("                       aarch64-linux (arm64-linux)\n");
-    printf("                       arm32-linux   (arm-linux, armv7-linux)\n");
-    printf("                       riscv64-linux (riscv-linux)\n");
-    printf("                       riscv32-linux (rv32-linux)\n");
-    printf("                       x86-linux     (i386-linux)\n\n");
+    printf("  --target <name>    Native CPU/OS target (zero GCC/MinGW/NDK required):\n");
+    printf("                       x86_64-linux    (amd64-linux)\n");
+    printf("                       aarch64-linux   (arm64-linux)\n");
+    printf("                       arm32-linux     (arm-linux, armv7-linux)\n");
+    printf("                       riscv64-linux   (riscv-linux)\n");
+    printf("                       riscv32-linux   (rv32-linux)\n");
+    printf("                       x86-linux       (i386-linux)\n");
+    printf("                       x86_64-windows  (win64, windows -> standalone .exe)\n");
+    printf("                       aarch64-android (arm64-v8a)\n");
+    printf("                       arm32-android   (armeabi-v7a)\n");
+    printf("                       x86_64-android  (amd64-android)\n");
+    printf("                       x86-android     (i386-android)\n\n");
     printf("Optimization (--via-c only):\n");
     printf("  -O0 -O1 -O2 -O3    Passed through to the C compiler\n\n");
     printf("Debug:\n");
     printf("  -v, --verbose      Verbose output\n\n");
     printf("Examples:\n");
-    printf("  %s hello.sb                            # Native binary for host CPU\n", prog_name);
-    printf("  %s hello.sb --target aarch64-linux     # Cross-compile for ARM64\n", prog_name);
-    printf("  %s hello.sb --target riscv64-linux     # Cross-compile for RISC-V 64\n", prog_name);
-    printf("  %s hello.sb -o myapp                   # Custom output name\n\n", prog_name);
+    printf("  %s hello.sb                             # Native binary for host OS/CPU\n", prog_name);
+    printf("  %s hello.sb --target x86_64-windows     # Standalone Windows .exe (no MinGW)\n", prog_name);
+    printf("  %s hello.sb --target aarch64-android    # Standalone Android ARM64 binary (no NDK)\n", prog_name);
+    printf("  %s hello.sb --target aarch64-linux      # Cross-compile for Linux ARM64\n", prog_name);
+    printf("  %s hello.sb -o myapp                    # Custom output name\n\n", prog_name);
 }
 
 /* Where the two backends agree: read the file, lex, parse, check.
@@ -199,6 +205,14 @@ static int build_via_c(ASTNode *ast, const char *out_with_ext,
 }
 
 static const char *g_native_target = NULL;
+static bool        g_user_specified_out = false;
+
+static bool is_windows_target_name(const char *t) {
+    if (!t) return false;
+    return !strcmp(t, "x86_64-windows") || !strcmp(t, "amd64-windows") ||
+           !strcmp(t, "x64-windows")    || !strcmp(t, "win64") ||
+           !strcmp(t, "windows")        || !strcmp(t, "x86_64-win64");
+}
 
 int compile_to_native(const char *input_file, const char *output_name,
                       bool verbose, int opt_level, Backend backend) {
@@ -213,9 +227,15 @@ int compile_to_native(const char *input_file, const char *output_name,
 
     char out_with_ext[512];
     if (g_native_target) {
-        /* Explicit cross-target (e.g. --target aarch64-linux): never append
-           host .exe suffix on Windows. */
-        snprintf(out_with_ext, sizeof(out_with_ext), "%s", output_name);
+        if (is_windows_target_name(g_native_target) && !g_user_specified_out) {
+            size_t len = strlen(output_name);
+            int has_exe = (len >= 4 && strcasecmp(output_name + len - 4, ".exe") == 0);
+            snprintf(out_with_ext, sizeof(out_with_ext), "%s%s",
+                     output_name, has_exe ? "" : ".exe");
+        } else {
+            /* Explicit cross-target with -o or non-Windows target: honor verbatim. */
+            snprintf(out_with_ext, sizeof(out_with_ext), "%s", output_name);
+        }
     } else {
         with_exe_suffix(output_name, out_with_ext, sizeof(out_with_ext));
     }
@@ -510,22 +530,30 @@ int main(int argc, char *argv[]) {
         printf("\n\u2713 Compilation successful!\n");
         printf("\u2713 Output written to: %s\n", output_file);
         
-        // If it is the Linux platform target, emit standalone native machine code directly (no GCC!)
+        // If it is the Linux or Windows platform target, emit standalone native machine code directly (zero GCC/MinGW!)
         if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_LINUX) {
             char bin_name[512];
             snprintf(bin_name, sizeof(bin_name), "%s", base_name);
             char why[256] = "";
-            const char *linux_target = native_host_target() ? native_host_target() : "x86_64-linux";
+            const char *ht = native_host_target();
+            const char *linux_target = (ht && strstr(ht, "-linux")) ? ht : "x86_64-linux";
             if (native_compile_target(ast, bin_name, why, sizeof(why), linux_target) == 0) {
                 printf("\u2705 Native machine code compiled directly: ./%s (no C compiler used)\n", bin_name);
             } else {
                 fprintf(stderr, "Native compilation failed: %s\n", why);
             }
-        } else if (target->kind == TARGET_KIND_PLATFORM &&
-            (target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
+        } else if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_WINDOWS) {
             char bin_name[512];
-            const char *bin_ext = (target->platform == PLATFORM_WINDOWS) ? ".exe" : "";
-            snprintf(bin_name, sizeof(bin_name), "%s%s", base_name, bin_ext);
+            snprintf(bin_name, sizeof(bin_name), "%s.exe", base_name);
+            char why[256] = "";
+            if (native_compile_target(ast, bin_name, why, sizeof(why), "x86_64-windows") == 0) {
+                printf("\u2705 Native Windows PE32+ executable compiled directly: %s (no C compiler/MinGW used)\n", bin_name);
+            } else {
+                fprintf(stderr, "Native Windows compilation failed: %s\n", why);
+            }
+        } else if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_MACOS) {
+            char bin_name[512];
+            snprintf(bin_name, sizeof(bin_name), "%s", base_name);
             printf("\nCompiling intermediate C code to native machine code...\n");
             int ret = run_cc(sub_host_cc(), "-O2", bin_name, output_file);
             if (ret == 0) {
@@ -557,6 +585,7 @@ int main(int argc, char *argv[]) {
             verbose = true;
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             user_out = argv[++i];
+            g_user_specified_out = true;
         } else if (strcmp(argv[i], "-O0") == 0) {
             opt_level = 0;
         } else if (strcmp(argv[i], "-O1") == 0) {
