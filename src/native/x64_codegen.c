@@ -43,7 +43,7 @@
 /* `global` picks where the value lives: a frame slot off RBP, or a fixed
    cell in the BSS. `slot` indexes whichever it is. */
 typedef struct { char *name; int slot; DataType type; DataType elem;
-                 int global; } Local;
+                 int global; int reg; int reg_idx; } Local;
 
 typedef struct LoopCtx {
     struct LoopCtx *prev;
@@ -61,10 +61,15 @@ static NCtx *C;
    by push(a, "x"). Consumed by the literal that reads it. */
 static DataType g_literal_elem = TYPE_UNKNOWN;
 
+static const int CALLEE_REGS[5] = { RBX, R12, R13, R14, R15 };
+
 /* Current function being emitted. */
 static struct {
     Local   *locals; int nloc, cloc;
-    int      peak;   /* most slots live at once: what the frame must hold */
+    int      nstack; /* active stack-allocated local slots */
+    int      peak;   /* most stack slots live at once: what the frame must hold */
+    int      nsaved; /* callee-saved regs (0..5) saved in this function's prologue */
+    uint8_t  reg_used;
     DataType ret_type;
     int      ret_nullable;
     size_t  *rets;   int nrets, crets;
@@ -79,6 +84,7 @@ static void gen_as(ASTNode *n, DataType want);
 static DataType ty(ASTNode *n);
 static void gen_do_while(ASTNode *n);
 static void gen_switch(ASTNode *n);
+static ASTNode *block_first(ASTNode *n);
 
 /* ----------------------------------------------------------------
    Small growable arrays
@@ -171,7 +177,13 @@ static Local *loc_find(const char *name) {
 static int loc_mark(void) { return F.nloc; }
 
 static void loc_release(int mark) {
-    for (int i = mark; i < F.nloc; i++) free(F.locals[i].name);
+    for (int i = F.nloc - 1; i >= mark; i--) {
+        if (F.locals[i].reg >= 0)
+            F.reg_used &= (uint8_t)~(1u << F.locals[i].reg_idx);
+        else
+            F.nstack--;
+        free(F.locals[i].name);
+    }
     F.nloc = mark;
 }
 
@@ -185,69 +197,71 @@ static Local *loc_find_local(const char *name) {
     return NULL;
 }
 
+static Local *loc_alloc_slot(const char *name, DataType t, int allow_reg) {
+    if (F.nloc == F.cloc) F.locals = grow(F.locals, &F.cloc, sizeof(Local));
+    Local *e = &F.locals[F.nloc];
+    e->name = strdup(name ? name : "_");
+    e->type = t;
+    e->elem = TYPE_INT;
+    e->global = 0;
+    e->reg = -1;
+    e->reg_idx = -1;
+    e->slot = -1;
+    if (allow_reg) {
+        for (int r = 0; r < F.nsaved; r++) {
+            if (!(F.reg_used & (uint8_t)(1u << r))) {
+                F.reg_used |= (uint8_t)(1u << r);
+                e->reg = CALLEE_REGS[r];
+                e->reg_idx = r;
+                break;
+            }
+        }
+    }
+    if (e->reg < 0) {
+        e->slot = F.nstack++;
+        if (F.nstack > F.peak) F.peak = F.nstack;
+    }
+    F.nloc++;
+    return e;
+}
+
 static Local *loc_add(const char *name, DataType t) {
     Local *e = loc_find_local(name);
     if (e) { if (e->type == TYPE_UNKNOWN) e->type = t; return e; }
-    if (F.nloc == F.cloc) F.locals = grow(F.locals, &F.cloc, sizeof(Local));
-    e = &F.locals[F.nloc];
-    e->name = strdup(name ? name : "_");
-    e->slot = F.nloc;
-    e->type = t;
-    e->elem = TYPE_INT;
-    /* grow() does not zero what it hands back, and a stale non-zero here
-       sends every read of this local to the globals area instead of the
-       frame. */
-    e->global = 0;
-    F.nloc++;
-    if (F.nloc > F.peak) F.peak = F.nloc;
-    return e;
+    return loc_alloc_slot(name, t, 1);
 }
 
 /* A fresh slot even when the name is already taken: what a loop variable
    needs, so that assigning to it cannot reach the outer one. */
 static Local *loc_declare(const char *name, DataType t) {
-    if (F.nloc == F.cloc) F.locals = grow(F.locals, &F.cloc, sizeof(Local));
-    Local *e = &F.locals[F.nloc];
-    e->name = strdup(name ? name : "_");
-    e->slot = F.nloc;
-    e->type = t;
-    e->elem = TYPE_INT;
-    /* grow() does not zero what it hands back, and a stale non-zero here
-       sends every read of this local to the globals area instead of the
-       frame. */
-    e->global = 0;
-    F.nloc++;
-    if (F.nloc > F.peak) F.peak = F.nloc;
-    return e;
+    return loc_alloc_slot(name, t, 1);
 }
 
-/* A name no SUB program can write, for the array and index a `for x in a`
-   loop needs to hold across iterations. */
+/* A name no SUB program can write, for hidden compiler temporaries (switch
+   scrutinee, loop cursors). Always stack-allocated so disp(slot) is valid. */
 static Local *loc_add_hidden(const char *what) {
     static int n = 0;
     char buf[32];
     snprintf(buf, sizeof(buf), " %s%d", what, n++);
-    return loc_add(buf, TYPE_INT);
+    return loc_alloc_slot(buf, TYPE_INT, 0);
 }
 
-/* Frame displacement of a slot. Taking the slot number rather than the Local
-   is what lets a caller keep it across gen_block(): declaring a name inside
-   the body can grow F.locals, and a realloc leaves every Local* into it
-   dangling. */
-static int32_t disp(int slot) { return -8 * (slot + 1); }
+/* Frame displacement of a stack slot (sits below saved callee-saved regs). */
+static int32_t disp(int slot) { return -8 * (F.nsaved + slot + 1); }
 
 static int32_t slot_disp(const Local *l) { return disp(l->slot); }
 
-/* Read or write a variable wherever it lives. R11 is the scratch the entry
-   stub and the allocator already use for a BSS address, and nothing holds a
-   value in it across these. */
+/* Read or write a variable wherever it lives (callee-saved register, frame
+   slot, or BSS global). R11 is the scratch for BSS addresses. */
 static void var_load(int reg, const Local *l) {
+    if (l->reg >= 0) { e_mov_r_r(T, reg, l->reg); return; }
     if (!l->global) { e_mov_r_mem(T, reg, RBP, slot_disp(l)); return; }
     e_mov_r_imm64(T, R11, X64_G_GLOBALS + 8ULL * (uint64_t)l->slot);
     e_mov_r_mem(T, reg, R11, 0);
 }
 
 static void var_store(const Local *l, int reg) {
+    if (l->reg >= 0) { e_mov_r_r(T, l->reg, reg); return; }
     if (!l->global) { e_mov_mem_r(T, RBP, slot_disp(l), reg); return; }
     e_mov_r_imm64(T, R11, X64_G_GLOBALS + 8ULL * (uint64_t)l->slot);
     e_mov_mem_r(T, R11, 0, reg);
@@ -733,17 +747,76 @@ static void gen_literal(ASTNode *n) {
 
     if (t == TYPE_STRING) { nc_load_cstr(C, RAX, v); return; }
     if (expr_is_null_literal(n)) { e_xor_r_r(T, RAX, RAX); return; }
-    if (!strcmp(v, "true"))  { e_mov_r_imm64(T, RAX, 1); return; }
+    if (!strcmp(v, "true"))  { e_mov_r_imm(T, RAX, 1); return; }
     if (!strcmp(v, "false")) { e_xor_r_r(T, RAX, RAX); return; }
 
     if (t == TYPE_FLOAT) {
         double d = strtod(v, NULL);
         uint64_t bits;
         memcpy(&bits, &d, 8);
-        e_mov_r_imm64(T, RAX, bits);
+        e_mov_r_imm(T, RAX, bits);
         return;
     }
-    e_mov_r_imm64(T, RAX, (uint64_t)sub_parse_int_literal(v));
+    e_mov_r_imm(T, RAX, (uint64_t)sub_parse_int_literal(v));
+}
+
+/* ---------------- Pure int constant folding & simple-operand helpers ---------------- */
+
+static int try_const_int(ASTNode *n, int64_t *out) {
+    if (!n) return 0;
+    if (n->type == AST_LITERAL) {
+        const char *v = n->value ? n->value : "0";
+        DataType t = ty(n);
+        if (t == TYPE_STRING || t == TYPE_FLOAT || expr_is_null_literal(n)) return 0;
+        if (!strcmp(v, "true"))  { *out = 1; return 1; }
+        if (!strcmp(v, "false")) { *out = 0; return 1; }
+        *out = sub_parse_int_literal(v);
+        return 1;
+    }
+    if (n->type == AST_UNARY_EXPR) {
+        const char *op = n->value ? n->value : "-";
+        ASTNode *v = n->right ? n->right : n->left;
+        int64_t x;
+        if (!try_const_int(v, &x)) return 0;
+        if (!strcmp(op, "+")) { *out = x; return 1; }
+        if (!strcmp(op, "-")) { *out = (int64_t)(-(uint64_t)x); return 1; }
+        if (!strcmp(op, "~")) { *out = ~x; return 1; }
+        return 0;
+    }
+    if (n->type == AST_BINARY_EXPR && n->value) {
+        int64_t a, b;
+        if (!try_const_int(n->left, &a) || !try_const_int(n->right, &b)) return 0;
+        const char *op = n->value;
+        if (!strcmp(op, "+")) { *out = (int64_t)((uint64_t)a + (uint64_t)b); return 1; }
+        if (!strcmp(op, "-")) { *out = (int64_t)((uint64_t)a - (uint64_t)b); return 1; }
+        if (!strcmp(op, "*")) { *out = (int64_t)((uint64_t)a * (uint64_t)b); return 1; }
+        if (!strcmp(op, "&")) { *out = a & b; return 1; }
+        if (!strcmp(op, "|")) { *out = a | b; return 1; }
+        if (!strcmp(op, "^")) { *out = a ^ b; return 1; }
+        if (!strcmp(op, "<<") && b >= 0 && b < 64) { *out = (int64_t)((uint64_t)a << (uint64_t)b); return 1; }
+        if (!strcmp(op, ">>") && b >= 0 && b < 64) { *out = a >> b; return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+static int fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
+
+static Local *simple_int_local(ASTNode *n) {
+    if (!n || n->type != AST_IDENTIFIER) return NULL;
+    Local *l = loc_find(n->value);
+    if (!l) return NULL;
+    DataType ct = concrete(l->type);
+    if (ct == TYPE_INT || ct == TYPE_BOOL) return l;
+    return NULL;
+}
+
+static int ctz64_pow2(int64_t v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int s = 0;
+    uint64_t u = (uint64_t)v;
+    while ((u & 1ULL) == 0) { u >>= 1; s++; }
+    return s;
 }
 
 /* ----------------------------------------------------------------
@@ -849,17 +922,6 @@ static void gen_truth(ASTNode *n) {
     }
 }
 
-/* Emit a jump taken when `n` is false; returns the site to patch. */
-static size_t gen_jump_if_false(ASTNode *n) {
-    gen_truth(n);
-    e_test_r_r(T, RAX, RAX);
-    return e_jcc(T, CC_E);
-}
-
-/* ----------------------------------------------------------------
-   Binary operators
-   ---------------------------------------------------------------- */
-
 static int cmp_cc(const char *op, int is_float) {
     /* ucomisd sets the flags as if the comparison were unsigned, so the
        float forms use the below/above conditions rather than less/greater. */
@@ -870,6 +932,72 @@ static int cmp_cc(const char *op, int is_float) {
     if (!strcmp(op, "<=")) return is_float ? CC_BE : CC_LE;
     return is_float ? CC_AE : CC_GE;
 }
+
+/* Emit a conditional branch taken when `n` is truthy (`jump_if_true=1`) or
+   falsy (`jump_if_true=0`). Fuses integer comparisons directly into CMP+Jcc. */
+static size_t gen_jump_cond(ASTNode *n, int jump_if_true) {
+    if (n && n->type == AST_BINARY_EXPR && n->value && is_cmp_op(n->value) &&
+        !expr_is_null_literal(n->left) && !expr_is_null_literal(n->right)) {
+        DataType lt = ty(n->left), rt = ty(n->right);
+        if (lt != TYPE_STRING && rt != TYPE_STRING) {
+            DataType common = num_merge(concrete(lt), concrete(rt));
+            if (common != TYPE_FLOAT) {
+                int cc = cmp_cc(n->value, 0);
+                if (!jump_if_true) cc ^= 1;
+                Local *ll = simple_int_local(n->left);
+                Local *rl = simple_int_local(n->right);
+                int64_t rimm = 0;
+                int has_rimm = try_const_int(n->right, &rimm) && fits_i32(rimm);
+
+                if (ll && ll->reg >= 0 && has_rimm) {
+                    e_cmp_r_imm(T, ll->reg, (int32_t)rimm);
+                    return e_jcc(T, cc);
+                }
+                if (ll && ll->reg >= 0 && rl && rl->reg >= 0) {
+                    e_cmp_r_r(T, ll->reg, rl->reg);
+                    return e_jcc(T, cc);
+                }
+                if (ll && ll->reg >= 0 && rl) {
+                    var_load(RCX, rl);
+                    e_cmp_r_r(T, ll->reg, RCX);
+                    return e_jcc(T, cc);
+                }
+                gen_as(n->left, common);
+                if (has_rimm) {
+                    e_cmp_r_imm(T, RAX, (int32_t)rimm);
+                    return e_jcc(T, cc);
+                }
+                if (rl && rl->reg >= 0) {
+                    e_cmp_r_r(T, RAX, rl->reg);
+                    return e_jcc(T, cc);
+                }
+                if (rl) {
+                    var_load(RCX, rl);
+                    e_cmp_r_r(T, RAX, RCX);
+                    return e_jcc(T, cc);
+                }
+                e_push(T, RAX);
+                gen_as(n->right, common);
+                e_mov_r_r(T, RCX, RAX);
+                e_pop(T, RAX);
+                e_cmp_r_r(T, RAX, RCX);
+                return e_jcc(T, cc);
+            }
+        }
+    }
+    gen_truth(n);
+    e_test_r_r(T, RAX, RAX);
+    return e_jcc(T, jump_if_true ? CC_NE : CC_E);
+}
+
+/* Emit a jump taken when `n` is false; returns the site to patch. */
+static size_t gen_jump_if_false(ASTNode *n) {
+    return gen_jump_cond(n, 0);
+}
+
+/* ----------------------------------------------------------------
+   Binary operators
+   ---------------------------------------------------------------- */
 
 /* `x == null` / `x != null`. For a float that means testing for the NaN
    sentinel; for anything else, testing against zero. */
@@ -1005,7 +1133,36 @@ static void gen_binary(ASTNode *n) {
 
     if (!strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^") ||
         !strcmp(op, "<<") || !strcmp(op, ">>")) {
+        int64_t folded;
+        if (try_const_int(n, &folded)) {
+            e_mov_r_imm(T, RAX, (uint64_t)folded);
+            return;
+        }
+        int64_t rimm = 0;
+        int has_rimm = try_const_int(n->right, &rimm);
+        Local *rl = simple_int_local(n->right);
         gen_as(n->left, TYPE_INT);
+        if (has_rimm && (!strcmp(op, "<<") || !strcmp(op, ">>")) && rimm >= 0 && rimm < 64) {
+            if (rimm > 0) {
+                if (!strcmp(op, "<<")) e_shl_r_imm8(T, RAX, (uint8_t)rimm);
+                else                   e_sar_r_imm8(T, RAX, (uint8_t)rimm);
+            }
+            return;
+        }
+        if (has_rimm && fits_i32(rimm) && (!strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^"))) {
+            if (!strcmp(op, "&"))      e_and_r_imm(T, RAX, (int32_t)rimm);
+            else if (!strcmp(op, "|")) e_or_r_imm(T, RAX, (int32_t)rimm);
+            else                       e_xor_r_imm(T, RAX, (int32_t)rimm);
+            return;
+        }
+        if (rl && (!strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^"))) {
+            int rhs_r = rl->reg >= 0 ? rl->reg : RCX;
+            if (rl->reg < 0) var_load(RCX, rl);
+            if (!strcmp(op, "&"))      e_and_r_r(T, RAX, rhs_r);
+            else if (!strcmp(op, "|")) e_or_r_r(T, RAX, rhs_r);
+            else                       e_xor_r_r(T, RAX, rhs_r);
+            return;
+        }
         e_push(T, RAX);
         gen_as(n->right, TYPE_INT);
         e_mov_r_r(T, RCX, RAX);
@@ -1042,6 +1199,58 @@ static void gen_binary(ASTNode *n) {
 
     DataType common = num_merge(concrete(lt), concrete(rt));
     int isf = (common == TYPE_FLOAT);
+
+    /* Fast integer path: constant folding, immediate RHS, and register/local RHS (zero push/pop). */
+    if (!isf && (!strcmp(op, "+") || !strcmp(op, "-") || !strcmp(op, "*") || is_cmp_op(op))) {
+        int64_t folded;
+        if (!is_cmp_op(op) && try_const_int(n, &folded)) {
+            e_mov_r_imm(T, RAX, (uint64_t)folded);
+            return;
+        }
+        int64_t rimm = 0;
+        int has_rimm = try_const_int(n->right, &rimm) && fits_i32(rimm);
+        Local *ll = simple_int_local(n->left);
+        Local *rl = simple_int_local(n->right);
+
+        if (!strcmp(op, "+") && ll && ll->reg >= 0 && has_rimm) {
+            e_lea_r_mem(T, RAX, ll->reg, (int32_t)rimm);
+            return;
+        }
+        if (!strcmp(op, "-") && ll && ll->reg >= 0 && has_rimm && rimm != INT32_MIN) {
+            e_lea_r_mem(T, RAX, ll->reg, -(int32_t)rimm);
+            return;
+        }
+        if (has_rimm || rl) {
+            gen_as(n->left, common);
+            if (has_rimm) {
+                if (!strcmp(op, "+"))      e_add_r_imm(T, RAX, (int32_t)rimm);
+                else if (!strcmp(op, "-")) e_sub_r_imm(T, RAX, (int32_t)rimm);
+                else if (!strcmp(op, "*")) {
+                    int sh = ctz64_pow2(rimm);
+                    if (rimm == 0)      e_xor_r_r(T, RAX, RAX);
+                    else if (rimm == 1) { /* no-op */ }
+                    else if (sh > 0)    e_shl_r_imm8(T, RAX, (uint8_t)sh);
+                    else                e_imul_r_r_imm(T, RAX, RAX, (int32_t)rimm);
+                } else {
+                    e_cmp_r_imm(T, RAX, (int32_t)rimm);
+                    e_setcc(T, cmp_cc(op, 0), RAX);
+                    e_movzx_r_r8(T, RAX, RAX);
+                }
+                return;
+            }
+            int rhs_r = rl->reg >= 0 ? rl->reg : RCX;
+            if (rl->reg < 0) var_load(RCX, rl);
+            if (!strcmp(op, "+"))      e_add_r_r(T, RAX, rhs_r);
+            else if (!strcmp(op, "-")) e_sub_r_r(T, RAX, rhs_r);
+            else if (!strcmp(op, "*")) e_imul_r_r(T, RAX, rhs_r);
+            else {
+                e_cmp_r_r(T, RAX, rhs_r);
+                e_setcc(T, cmp_cc(op, 0), RAX);
+                e_movzx_r_r8(T, RAX, RAX);
+            }
+            return;
+        }
+    }
 
     gen_as(n->left, common);
     e_push(T, RAX);
@@ -1124,6 +1333,18 @@ static void gen_incdec(ASTNode *n) {
         if (!l) {
             nc_fail(C, "'%s' is used before assignment (line %d)",
                     target->value ? target->value : "?", n->line);
+            return;
+        }
+        if (l->reg >= 0 && concrete(l->type) != TYPE_FLOAT) {
+            if (is_post) {
+                e_mov_r_r(T, RAX, l->reg);
+                if (is_dec) e_sub_r_imm(T, l->reg, 1);
+                else        e_add_r_imm(T, l->reg, 1);
+            } else {
+                if (is_dec) e_sub_r_imm(T, l->reg, 1);
+                else        e_add_r_imm(T, l->reg, 1);
+                e_mov_r_r(T, RAX, l->reg);
+            }
             return;
         }
         var_load(RAX, l);
@@ -1219,11 +1440,139 @@ static void gen_unary(ASTNode *n) {
 
 static const int ARG_REGS[6] = { RDI, RSI, RDX, RCX, R8, R9 };
 
+static int fn_param_idx(ASTNode *decl, ASTNode *id) {
+    if (!decl || !id || id->type != AST_IDENTIFIER || !id->value) return -1;
+    for (int i = 0; i < decl->child_count; i++) {
+        ASTNode *p = decl->children[i];
+        if (p && p->value && strcmp(p->value, id->value) == 0) return i;
+    }
+    return -1;
+}
+
+static int try_inline_leaf_call(ASTNode *n, ASTNode *decl) {
+    static int inline_depth = 0;
+    if (inline_depth >= 2 || !decl || !decl->body) return 0;
+    int argc = n->child_count;
+    if (argc != decl->child_count || argc < 1 || argc > 2) return 0;
+    if (concrete(decl->data_type) != TYPE_INT) return 0;
+    for (int i = 0; i < argc; i++) {
+        DataType pt = decl->children[i] ? decl->children[i]->data_type : TYPE_UNKNOWN;
+        if (pt == TYPE_FLOAT || pt == TYPE_STRING || pt == TYPE_ARRAY || pt == TYPE_OBJECT)
+            return 0;
+        DataType at = concrete(ty(n->children[i]));
+        if (at != TYPE_INT && at != TYPE_BOOL) return 0;
+    }
+    ASTNode *stmt = block_first(decl->body);
+    if (!stmt || stmt->type != AST_RETURN_STMT || stmt->next != NULL) return 0;
+    ASTNode *re = stmt->right ? stmt->right : (stmt->left ? stmt->left : stmt->body);
+    if (!re) return 0;
+
+    /* Pattern 1: fn identity(x) { return x } */
+    if (argc == 1 && fn_param_idx(decl, re) == 0) {
+        inline_depth++;
+        gen_as(n->children[0], TYPE_INT);
+        inline_depth--;
+        return 1;
+    }
+    /* Pattern 2: fn op(a, b) { return a <int_op> b } (preserving left-to-right arg eval) */
+    if (re->type == AST_BINARY_EXPR && re->value &&
+        (!strcmp(re->value, "+") || !strcmp(re->value, "-") || !strcmp(re->value, "*") ||
+         !strcmp(re->value, "&") || !strcmp(re->value, "|") || !strcmp(re->value, "^") ||
+         is_cmp_op(re->value))) {
+        int lp = fn_param_idx(decl, re->left);
+        int rp = fn_param_idx(decl, re->right);
+        if (argc == 2 && lp == 0 && rp == 1) {
+            ASTNode synth;
+            memset(&synth, 0, sizeof(synth));
+            synth.type = AST_BINARY_EXPR;
+            synth.value = re->value;
+            synth.left = n->children[0];
+            synth.right = n->children[1];
+            synth.data_type = TYPE_INT;
+            synth.line = n->line;
+            inline_depth++;
+            gen_binary(&synth);
+            inline_depth--;
+            return 1;
+        }
+        int64_t cval;
+        if (argc == 1 && lp == 0 && try_const_int(re->right, &cval)) {
+            ASTNode synth;
+            memset(&synth, 0, sizeof(synth));
+            synth.type = AST_BINARY_EXPR;
+            synth.value = re->value;
+            synth.left = n->children[0];
+            synth.right = re->right;
+            synth.data_type = TYPE_INT;
+            synth.line = n->line;
+            inline_depth++;
+            gen_binary(&synth);
+            inline_depth--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Check whether an argument expression can be loaded straight into ARG_REGS[i]
+   without clobbering earlier ARG_REGS[0..i-1] (uses at most R11 for globals). */
+static int arg_is_direct(ASTNode *arg, DataType want_t) {
+    if (!arg) return 0;
+    DataType cw = concrete(want_t);
+    DataType at = concrete(ty(arg));
+    if (cw == TYPE_STRING || cw == TYPE_FLOAT) return 0;
+    if (at != TYPE_INT && at != TYPE_BOOL && at != cw) return 0;
+    int64_t imm;
+    if (try_const_int(arg, &imm)) return 1;
+    if (arg->type == AST_IDENTIFIER) {
+        Local *l = loc_find(arg->value);
+        return l != NULL && concrete(l->type) == cw;
+    }
+    if (arg->type == AST_BINARY_EXPR && arg->value &&
+        (!strcmp(arg->value, "+") || !strcmp(arg->value, "-")) && cw == TYPE_INT) {
+        Local *ll = simple_int_local(arg->left);
+        if (ll && ll->reg >= 0 && try_const_int(arg->right, &imm) &&
+            fits_i32(imm) && imm != INT32_MIN)
+            return 1;
+    }
+    return 0;
+}
+
+static void emit_direct_arg(int dst_reg, ASTNode *arg) {
+    int64_t imm;
+    if (try_const_int(arg, &imm)) {
+        e_mov_r_imm(T, dst_reg, (uint64_t)imm);
+        return;
+    }
+    if (arg->type == AST_IDENTIFIER) {
+        Local *l = loc_find(arg->value);
+        var_load(dst_reg, l);
+        return;
+    }
+    Local *ll = simple_int_local(arg->left);
+    try_const_int(arg->right, &imm);
+    int32_t d = (!strcmp(arg->value, "-")) ? -(int32_t)imm : (int32_t)imm;
+    e_lea_r_mem(T, dst_reg, ll->reg, d);
+}
+
 static void gen_user_call(ASTNode *n, ASTNode *decl) {
+    if (try_inline_leaf_call(n, decl)) return;
+
     int argc = n->child_count;
     if (argc > decl->child_count) argc = decl->child_count;
 
     if (argc <= 6) {
+        int all_direct = 1;
+        for (int i = 0; i < argc; i++) {
+            DataType pt = decl->children[i]->data_type;
+            if (!arg_is_direct(n->children[i], pt)) { all_direct = 0; break; }
+        }
+        if (all_direct) {
+            for (int i = 0; i < argc; i++)
+                emit_direct_arg(ARG_REGS[i], n->children[i]);
+            nc_call_fn(C, n->value);
+            return;
+        }
         for (int i = 0; i < argc; i++) {
             DataType pt = decl->children[i]->data_type;
             gen_bind(n->children[i], concrete(pt));
@@ -1554,6 +1903,15 @@ static void gen_call(ASTNode *n) {
             nc_fail(C, "%s() needs an array (line %d)", fn, n->line);
             return;
         }
+        Local *al = (a0->type == AST_IDENTIFIER) ? loc_find(a0->value) : NULL;
+        if (al && al->reg >= 0) {
+            gen_expr_with_vk(n->children[1], elem_type_of(a0));
+            e_mov_r_r(T, RSI, RAX);
+            e_mov_r_r(T, RDI, al->reg);
+            nc_call_rt(C, RT_ARR_PUSH);
+            e_xor_r_r(T, RAX, RAX);
+            return;
+        }
         gen_expr(a0);
         e_push(T, RAX);
         gen_expr_with_vk(n->children[1], elem_type_of(a0));
@@ -1789,6 +2147,13 @@ static void gen_expr(ASTNode *n) {
             nc_call_rt(C, RT_CHARAT);
             break;
         }
+        Local *al = (n->left && n->left->type == AST_IDENTIFIER) ? loc_find(n->left->value) : NULL;
+        if (al && al->reg >= 0 && arg_is_direct(n->right, TYPE_INT)) {
+            e_mov_r_r(T, RDI, al->reg);
+            emit_direct_arg(RSI, n->right);
+            nc_call_rt(C, RT_ARR_GET);
+            break;
+        }
         gen_expr(n->left);
         e_push(T, RAX);
         gen_as(n->right, TYPE_INT);
@@ -1929,11 +2294,56 @@ static void gen_block(ASTNode *n) {
     for (ASTNode *s = block_first(n); s; s = s->next) gen_stmt(s);
 }
 
+static int ast_mutates_name(ASTNode *n, const char *name) {
+    if (!n || !name) return 0;
+    if (n->type == AST_ASSIGN_STMT && n->left && n->left->type == AST_IDENTIFIER &&
+        n->left->value && strcmp(n->left->value, name) == 0)
+        return 1;
+    if (n->type == AST_UNARY_EXPR && n->value &&
+        (!strcmp(n->value, "++") || !strcmp(n->value, "--"))) {
+        ASTNode *t = n->left ? n->left : n->right;
+        if (t && t->type == AST_IDENTIFIER && t->value && strcmp(t->value, name) == 0)
+            return 1;
+    }
+    if (ast_mutates_name(n->left, name) || ast_mutates_name(n->right, name) ||
+        ast_mutates_name(n->condition, name))
+        return 1;
+    for (int i = 0; i < n->child_count; i++)
+        if (ast_mutates_name(n->children[i], name)) return 1;
+    return 0;
+}
+
 static void gen_assign_to(const char *name, ASTNode *value, int line) {
     Local *l = loc_find(name);
     if (!l) {
         nc_fail(C, "assignment to undeclared '%s' (line %d)",
                 name ? name : "?", line);
+        return;
+    }
+    /* Fast in-place update for register-allocated integer locals: x = x +/- rhs */
+    if (l->reg >= 0 && concrete(l->type) == TYPE_INT &&
+        value && value->type == AST_BINARY_EXPR && value->value &&
+        (!strcmp(value->value, "+") || !strcmp(value->value, "-")) &&
+        value->left && value->left->type == AST_IDENTIFIER && value->left->value &&
+        strcmp(value->left->value, l->name) == 0 &&
+        concrete(ty(value->right)) == TYPE_INT &&
+        !ast_mutates_name(value->right, l->name)) {
+        int is_sub = (value->value[0] == '-');
+        int64_t rimm = 0;
+        if (try_const_int(value->right, &rimm) && fits_i32(rimm)) {
+            if (is_sub) e_sub_r_imm(T, l->reg, (int32_t)rimm);
+            else        e_add_r_imm(T, l->reg, (int32_t)rimm);
+            return;
+        }
+        Local *rl = simple_int_local(value->right);
+        if (rl && rl->reg >= 0) {
+            if (is_sub) e_sub_r_r(T, l->reg, rl->reg);
+            else        e_add_r_r(T, l->reg, rl->reg);
+            return;
+        }
+        gen_as(value->right, TYPE_INT);
+        if (is_sub) e_sub_r_r(T, l->reg, RAX);
+        else        e_add_r_r(T, l->reg, RAX);
         return;
     }
     gen_bind(value, l->type);
@@ -1985,9 +2395,7 @@ static void gen_do_while(ASTNode *n) {
     gen_block(n->body);
     /* `continue` in a do/while goes to the test, not back to the top. */
     size_t test = C->text.len;
-    gen_truth(n->condition);
-    e_test_r_r(T, RAX, RAX);
-    size_t again = e_jcc(T, CC_NE);
+    size_t again = gen_jump_cond(n->condition, 1);
     e_patch_rel32(T, again, top);
     loop_leave(&lc, test, C->text.len);
 }
@@ -2070,14 +2478,14 @@ static void gen_for(ASTNode *n) {
 
     DataType coll = n->condition ? ty(n->condition) : TYPE_UNKNOWN;
     if (!range && n->condition && coll == TYPE_STRING) {
-        int str_s, len_s, idx_s, var_s;
+        int str_s, len_s, idx_s, v_idx;
         {
             Local *s = loc_add_hidden("str");
             Local *ln = loc_add_hidden("slen");
             Local *i = loc_add_hidden("idx");
             Local *v = loc_declare(n->value ? n->value : "ch", TYPE_STRING);
             v->type = TYPE_STRING;
-            str_s = s->slot; len_s = ln->slot; idx_s = i->slot; var_s = v->slot;
+            str_s = s->slot; len_s = ln->slot; idx_s = i->slot; v_idx = (int)(v - F.locals);
         }
         gen_as(n->condition, TYPE_STRING);
         e_mov_mem_r(T, RBP, disp(str_s), RAX);
@@ -2097,7 +2505,7 @@ static void gen_for(ASTNode *n) {
         e_mov_r_mem(T, RDI, RBP, disp(str_s));
         e_mov_r_r(T, RSI, RCX);
         nc_call_rt(C, RT_CHARAT);
-        e_mov_mem_r(T, RBP, disp(var_s), RAX);
+        var_store(&F.locals[v_idx], RAX);
 
         gen_block(n->body);
 
@@ -2115,14 +2523,14 @@ static void gen_for(ASTNode *n) {
     if (!range && n->condition &&
         (coll == TYPE_ARRAY || coll == TYPE_UNKNOWN)) {
         DataType elem = elem_type_of(n->condition);
-        int arr, idx, var;
+        int arr, idx, v_idx;
         {
             Local *a = loc_add_hidden("arr");
             Local *i = loc_add_hidden("idx");
             Local *v = loc_declare(n->value ? n->value : "item", elem);
             v->type = elem;
             if (elem == TYPE_ARRAY) v->elem = TYPE_INT;
-            arr = a->slot; idx = i->slot; var = v->slot;
+            arr = a->slot; idx = i->slot; v_idx = (int)(v - F.locals);
         }
 
         gen_expr(n->condition);
@@ -2141,7 +2549,7 @@ static void gen_for(ASTNode *n) {
         e_mov_r_mem(T, RDI, RBP, disp(arr));
         e_mov_r_r(T, RSI, RCX);
         nc_call_rt(C, RT_ARR_GET);
-        e_mov_mem_r(T, RBP, disp(var), RAX);
+        var_store(&F.locals[v_idx], RAX);
 
         gen_block(n->body);
 
@@ -2165,31 +2573,53 @@ static void gen_for(ASTNode *n) {
     ASTNode *start = range->right ? range->left  : NULL;
     ASTNode *end   = range->right ? range->right : range->left;
 
-    int slot;
+    int v_idx;
     {
         Local *l = loc_declare(n->value ? n->value : "i", TYPE_INT);
         l->type = TYPE_INT;
-        slot = l->slot;
+        v_idx = (int)(l - F.locals);
+    }
+
+    int64_t end_imm = 10;
+    int end_is_const = (!end) || (try_const_int(end, &end_imm) && fits_i32(end_imm));
+    int end_slot = -1;
+    if (!end_is_const) {
+        Local *es = loc_add_hidden("end");
+        end_slot = es->slot;
     }
 
     if (start) gen_as(start, TYPE_INT);
     else       e_xor_r_r(T, RAX, RAX);
-    e_mov_mem_r(T, RBP, disp(slot), RAX);
+    var_store(&F.locals[v_idx], RAX);
+    if (!end_is_const) {
+        gen_as(end, TYPE_INT);
+        e_mov_mem_r(T, RBP, disp(end_slot), RAX);
+    }
 
     LoopCtx lc; loop_enter(&lc);
     size_t top = C->text.len;
-    if (end) gen_as(end, TYPE_INT);
-    else     e_mov_r_imm64(T, RAX, 10);
-    e_mov_r_mem(T, RCX, RBP, disp(slot));
-    e_cmp_r_r(T, RCX, RAX);
+    if (F.locals[v_idx].reg >= 0 && end_is_const) {
+        e_cmp_r_imm(T, F.locals[v_idx].reg, (int32_t)end_imm);
+    } else if (F.locals[v_idx].reg >= 0) {
+        e_mov_r_mem(T, RAX, RBP, disp(end_slot));
+        e_cmp_r_r(T, F.locals[v_idx].reg, RAX);
+    } else {
+        var_load(RCX, &F.locals[v_idx]);
+        if (end_is_const) e_cmp_r_imm(T, RCX, (int32_t)end_imm);
+        else { e_mov_r_mem(T, RAX, RBP, disp(end_slot)); e_cmp_r_r(T, RCX, RAX); }
+    }
     size_t out = e_jcc(T, CC_GE);
 
     gen_block(n->body);
 
     size_t step = C->text.len;
-    e_mov_r_mem(T, RAX, RBP, disp(slot));
-    e_add_r_imm(T, RAX, 1);
-    e_mov_mem_r(T, RBP, disp(slot), RAX);
+    if (F.locals[v_idx].reg >= 0) {
+        e_add_r_imm(T, F.locals[v_idx].reg, 1);
+    } else {
+        var_load(RAX, &F.locals[v_idx]);
+        e_add_r_imm(T, RAX, 1);
+        var_store(&F.locals[v_idx], RAX);
+    }
     size_t back = e_jmp(T); e_patch_rel32(T, back, top);
     here(out);
     loop_leave(&lc, step, C->text.len);
@@ -2432,6 +2862,18 @@ static void gen_stmt(ASTNode *n) {
             (ty(n->left->left) == TYPE_OBJECT || infer_expr_type(n->left->left) == TYPE_OBJECT)) {
             const char *key = n->left->value;
             if (!key) { nc_fail(C, "member assignment needs a name (line %d)", n->line); break; }
+            Local *ol = (n->left->left && n->left->left->type == AST_IDENTIFIER)
+                        ? loc_find(n->left->left->value) : NULL;
+            if (is_plain && ol && ol->reg >= 0) {
+                DataType vt = ty(n->right);
+                gen_expr_with_vk(n->right, vt);
+                e_mov_r_r(T, RCX, RDX);
+                e_mov_r_r(T, RDX, RAX);
+                e_mov_r_r(T, RDI, ol->reg);
+                nc_load_cstr(C, RSI, key);
+                nc_call_rt(C, RT_OBJ_SET);
+                break;
+            }
             gen_obj_base_and_key(n->left);
             e_push(T, RDI); e_push(T, RSI);
             if (is_plain) {
@@ -2467,6 +2909,32 @@ static void gen_stmt(ASTNode *n) {
             Local *l = loc_find(name);
             if (!l) {
                 nc_fail(C, "assignment to undeclared '%s' (line %d)", name, n->line);
+                break;
+            }
+            if (l->reg >= 0 && concrete(l->type) == TYPE_INT &&
+                concrete(ty(n->right)) == TYPE_INT &&
+                (!strcmp(op, "+=") || !strcmp(op, "-=") || !strcmp(op, "*=") ||
+                 !strcmp(op, "&=") || !strcmp(op, "|=") || !strcmp(op, "^="))) {
+                int64_t rimm = 0;
+                if (try_const_int(n->right, &rimm) && fits_i32(rimm)) {
+                    if (!strcmp(op, "+="))      e_add_r_imm(T, l->reg, (int32_t)rimm);
+                    else if (!strcmp(op, "-=")) e_sub_r_imm(T, l->reg, (int32_t)rimm);
+                    else if (!strcmp(op, "*=")) e_imul_r_r_imm(T, l->reg, l->reg, (int32_t)rimm);
+                    else if (!strcmp(op, "&=")) e_and_r_imm(T, l->reg, (int32_t)rimm);
+                    else if (!strcmp(op, "|=")) e_or_r_imm(T, l->reg, (int32_t)rimm);
+                    else                        e_xor_r_imm(T, l->reg, (int32_t)rimm);
+                    break;
+                }
+                Local *rl = simple_int_local(n->right);
+                int rhs_r = RAX;
+                if (rl && rl->reg >= 0) rhs_r = rl->reg;
+                else gen_as(n->right, TYPE_INT);
+                if (!strcmp(op, "+="))      e_add_r_r(T, l->reg, rhs_r);
+                else if (!strcmp(op, "-=")) e_sub_r_r(T, l->reg, rhs_r);
+                else if (!strcmp(op, "*=")) e_imul_r_r(T, l->reg, rhs_r);
+                else if (!strcmp(op, "&=")) e_and_r_r(T, l->reg, rhs_r);
+                else if (!strcmp(op, "|=")) e_or_r_r(T, l->reg, rhs_r);
+                else                        e_xor_r_r(T, l->reg, rhs_r);
                 break;
             }
             var_load(RAX, l);
@@ -2526,14 +2994,41 @@ static void reset_fn(DataType ret, int nullable) {
     F.ret_nullable = nullable;
 }
 
+static int count_ast_locals(ASTNode *n, int skip_fn_decls) {
+    if (!n) return 0;
+    if (skip_fn_decls && n->type == AST_FUNCTION_DECL) return 0;
+    int c = 0;
+    if (n->type == AST_VAR_DECL || n->type == AST_CONST_DECL || n->type == AST_FOR_STMT)
+        c++;
+    c += count_ast_locals(n->left, skip_fn_decls);
+    c += count_ast_locals(n->right, skip_fn_decls);
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            c += count_ast_locals(n->children[i], skip_fn_decls);
+        if (n->body && n->children[0] != n->body) {
+            for (ASTNode *s = n->body; s; s = s->next)
+                c += count_ast_locals(s, skip_fn_decls);
+        }
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            c += count_ast_locals(s, skip_fn_decls);
+    }
+    return c;
+}
+
 static void emit_function(ASTNode *fn, const char *name) {
     DataType ret = concrete(fn && fn->data_type != TYPE_VOID
                             ? fn->data_type : TYPE_INT);
     reset_fn(ret, fn && fn->value ? function_is_nullable(fn->value) : 0);
 
+    int budget = fn ? fn->child_count + count_ast_locals(fn->body, 1) : 0;
+    if (budget > 5) budget = 5;
+    F.nsaved = budget;
+
     nc_define_fn(C, name);
     e_push(T, RBP);
     e_mov_r_r(T, RBP, RSP);
+    for (int i = 0; i < F.nsaved; i++) e_push(T, CALLEE_REGS[i]);
     size_t frame_site = e_sub_r_imm32_patch(T, RSP);
 
     if (fn) {
@@ -2545,10 +3040,10 @@ static void emit_function(ASTNode *fn, const char *name) {
             if (l->type == TYPE_ARRAY && p->elem_type != TYPE_UNKNOWN)
                 l->elem = p->elem_type;
             if (i < 6) {
-                e_mov_mem_r(T, RBP, slot_disp(l), ARG_REGS[i]);
+                var_store(l, ARG_REGS[i]);
             } else {
                 e_mov_r_mem(T, RAX, RBP, 16 + 8 * (i - 6));
-                e_mov_mem_r(T, RBP, slot_disp(l), RAX);
+                var_store(l, RAX);
             }
         }
         gen_block(fn->body);
@@ -2561,11 +3056,18 @@ static void emit_function(ASTNode *fn, const char *name) {
 
     for (int i = 0; i < F.nrets; i++) e_patch_rel32(T, F.rets[i], C->text.len);
     {
-        uint32_t frame_bytes = (uint32_t)(((F.peak ? F.peak : 1) * 8 + 15) & ~15);
+        uint32_t total_bytes = (uint32_t)(((F.nsaved + F.peak) * 8 + 15) & ~15);
+        uint32_t frame_bytes = total_bytes - (uint32_t)(F.nsaved * 8);
         memcpy(T->data + frame_site, &frame_bytes, 4);
     }
 
-    e_leave(T);
+    if (F.nsaved > 0) {
+        e_lea_r_mem(T, RSP, RBP, -8 * F.nsaved);
+        for (int i = F.nsaved - 1; i >= 0; i--) e_pop(T, CALLEE_REGS[i]);
+        e_pop(T, RBP);
+    } else {
+        e_leave(T);
+    }
     e_ret(T);
     reset_fn(TYPE_INT, 0);
 }
@@ -2573,9 +3075,14 @@ static void emit_function(ASTNode *fn, const char *name) {
 /* Emits everything that is not a function declaration as the program body. */
 static void emit_main(ASTNode *program) {
     reset_fn(TYPE_INT, 0);
+    int budget = count_ast_locals(program, 1);
+    if (budget > 5) budget = 5;
+    F.nsaved = budget;
+
     nc_define_fn(C, "__sub_main");
     e_push(T, RBP);
     e_mov_r_r(T, RBP, RSP);
+    for (int i = 0; i < F.nsaved; i++) e_push(T, CALLEE_REGS[i]);
     size_t frame_site = e_sub_r_imm32_patch(T, RSP);
 
     for (ASTNode *s = block_first(program); s; s = s->next)
@@ -2584,10 +3091,17 @@ static void emit_main(ASTNode *program) {
     e_xor_r_r(T, RAX, RAX);
     for (int i = 0; i < F.nrets; i++) e_patch_rel32(T, F.rets[i], C->text.len);
     {
-        uint32_t frame_bytes = (uint32_t)(((F.peak ? F.peak : 1) * 8 + 15) & ~15);
+        uint32_t total_bytes = (uint32_t)(((F.nsaved + F.peak) * 8 + 15) & ~15);
+        uint32_t frame_bytes = total_bytes - (uint32_t)(F.nsaved * 8);
         memcpy(T->data + frame_site, &frame_bytes, 4);
     }
-    e_leave(T);
+    if (F.nsaved > 0) {
+        e_lea_r_mem(T, RSP, RBP, -8 * F.nsaved);
+        for (int i = F.nsaved - 1; i >= 0; i--) e_pop(T, CALLEE_REGS[i]);
+        e_pop(T, RBP);
+    } else {
+        e_leave(T);
+    }
     e_ret(T);
     reset_fn(TYPE_INT, 0);
 }
@@ -2596,11 +3110,38 @@ static void emit_main(ASTNode *program) {
    Entry point
    ---------------------------------------------------------------- */
 
-/* Compile `program` to a native executable at `out_path`.
-   Returns 0 on success; on failure `err` (if given) receives the reason. */
-/* Give every top-level variable a BSS cell before anything is emitted. The
-   functions are compiled first and may read or assign one, so the name has
-   to resolve by then -- and to the same cell the top-level code writes. */
+static int ast_refs_name(ASTNode *n, const char *name) {
+    if (!n || !name) return 0;
+    if (n->type != AST_LITERAL && n->value && strcmp(n->value, name) == 0)
+        return 1;
+    if (ast_refs_name(n->left, name) || ast_refs_name(n->right, name) ||
+        ast_refs_name(n->condition, name))
+        return 1;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_refs_name(n->children[i], name)) return 1;
+        if (n->body && n->children[0] != n->body) {
+            for (ASTNode *s = n->body; s; s = s->next)
+                if (ast_refs_name(s, name)) return 1;
+        }
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_refs_name(s, name)) return 1;
+    }
+    return 0;
+}
+
+static int any_fn_refs_name(const char *name) {
+    if (!name) return 0;
+    for (int i = 0; i < g_nfns; i++) {
+        if (g_fns[i].decl && ast_refs_name(g_fns[i].decl->body, name))
+            return 1;
+    }
+    return 0;
+}
+
+/* Give every top-level variable referenced by user functions a BSS cell.
+   Top-level variables used ONLY in main stay local so they get register-allocated. */
 static void globals_bind(ASTNode *program) {
     Globals g;
     globals_collect(&g_globals, program);
@@ -2609,6 +3150,7 @@ static void globals_bind(ASTNode *program) {
     for (int i = 0; i < g.count; i++) {
         if (!globals_is_first(&g, i)) continue;
         ASTNode *d = g.decls[i];
+        if (!d->value || !any_fn_refs_name(d->value)) continue;
         if (NGLOB >= X64_G_GLOBAL_N) {
             nc_fail(C, "'%s' is global number %d; the native backend supports %d",
                     d->value ? d->value : "?", NGLOB + 1, X64_G_GLOBAL_N);
@@ -2623,10 +3165,12 @@ static void globals_bind(ASTNode *program) {
             if (it != TYPE_UNKNOWN && it != TYPE_AUTO && it != TYPE_NULL) t = it;
         }
         Local *l = &GLOB[NGLOB];
-        l->name   = strdup(d->value ? d->value : "_");
-        l->slot   = NGLOB;
-        l->type   = concrete(t);
-        l->global = 1;
+        l->name    = strdup(d->value ? d->value : "_");
+        l->slot    = NGLOB;
+        l->type    = concrete(t);
+        l->global  = 1;
+        l->reg     = -1;
+        l->reg_idx = -1;
         DataType elem = infer_elem_type_of_var(d->value);
         l->elem = (elem != TYPE_UNKNOWN) ? elem : infer_elem_type(d->right);
         NGLOB++;

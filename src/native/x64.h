@@ -99,8 +99,10 @@ enum {
    the named base register; the encoder picks the shortest form. */
 
 void e_mov_r_imm64(Buf *b, int dst, uint64_t imm);
+void e_mov_r_imm(Buf *b, int dst, uint64_t imm);
 void e_mov_r_r(Buf *b, int dst, int src);
 void e_mov_r_mem(Buf *b, int dst, int base, int32_t disp);
+void e_lea_r_mem(Buf *b, int dst, int base, int32_t disp);
 void e_mov_mem_r(Buf *b, int base, int32_t disp, int src);
 void e_movzx_r_mem8(Buf *b, int dst, int base, int32_t disp);
 void e_movzx_r_mem16(Buf *b, int dst, int base, int32_t disp);
@@ -121,12 +123,15 @@ void e_xor_r_r(Buf *b, int dst, int src);
 void e_cmp_r_r(Buf *b, int a, int bb);
 void e_test_r_r(Buf *b, int a, int bb);
 void e_imul_r_r(Buf *b, int dst, int src);
+void e_imul_r_r_imm(Buf *b, int dst, int src, int32_t imm);
 
 void e_add_r_imm(Buf *b, int dst, int32_t imm);
 void e_sub_r_imm(Buf *b, int dst, int32_t imm);
 size_t e_sub_r_imm32_patch(Buf *b, int dst);
 void e_cmp_r_imm(Buf *b, int dst, int32_t imm);
 void e_and_r_imm(Buf *b, int dst, int32_t imm);
+void e_or_r_imm(Buf *b, int dst, int32_t imm);
+void e_xor_r_imm(Buf *b, int dst, int32_t imm);
 
 void e_shl_r_imm8(Buf *b, int dst, uint8_t n);
 void e_sar_r_imm8(Buf *b, int dst, uint8_t n);
@@ -149,6 +154,7 @@ void e_ret(Buf *b);
 void e_leave(Buf *b);
 void e_syscall(Buf *b);
 void e_nop(Buf *b);
+void e_rep_movsb(Buf *b);
 
 /* Jumps and calls emit a rel32 and return the file offset of that rel32 so
    the caller can patch it once the destination is known. */

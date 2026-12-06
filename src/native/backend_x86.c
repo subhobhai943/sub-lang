@@ -648,6 +648,7 @@ int nir_emit_x86(const NirModule *m, const char *out_path, char *err, size_t err
     b8(&C, 0xCD); b8(&C, 0x80);
 
     for (int i = 0; i < m->nfuncs; i++) {
+        if (!m->funcs[i].used) continue;
         C.func_off[i] = C.code.len;
         emit_func_x86(&C, &m->funcs[i], rodata_vaddr);
     }

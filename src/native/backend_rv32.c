@@ -705,6 +705,7 @@ int nir_emit_riscv32(const NirModule *m, const char *out_path, char *err, size_t
     emit32(&C, 0x00000073u);
 
     for (int i = 0; i < m->nfuncs; i++) {
+        if (!m->funcs[i].used) continue;
         C.func_off[i] = C.code.len;
         emit_func_rv32(&C, &m->funcs[i], rodata_vaddr);
     }

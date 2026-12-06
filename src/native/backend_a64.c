@@ -43,6 +43,12 @@ typedef struct {
 static void emit32(A64Ctx *C, uint32_t ins) { buf_u32(&C->code, ins); }
 
 static void a_mov_imm64(A64Ctx *C, int rd, uint64_t val) {
+    uint64_t nval = ~val;
+    if (nval <= 0xFFFFu) {
+        /* MOVN Xd, #(~val), LSL #0 */
+        emit32(C, 0x92800000u | ((uint32_t)(nval & 0xFFFFu) << 5) | (uint32_t)rd);
+        return;
+    }
     /* MOVZ Xd, imm16, LSL #0 */
     emit32(C, 0xD2800000u | ((uint32_t)(val & 0xFFFFu) << 5) | (uint32_t)rd);
     for (int hw = 1; hw < 4; hw++) {
@@ -138,6 +144,62 @@ static int a64_sysno(NirSyscallId id) {
         case NIR_SYS_CONNECT:    return 203;
         default:                 return -1;
     }
+}
+
+static int a64_vreg_dead_after(const NirFunc *f, size_t ip, uint8_t reg) {
+    for (size_t k = ip + 1; k < f->len; k++) {
+        const NirInst *in = &f->code[k];
+        switch (in->op) {
+        case NIR_NOP:
+            continue;
+        case NIR_RET:
+            return in->a != reg;
+        case NIR_LABEL:
+        case NIR_JMP:
+        case NIR_JZ:
+        case NIR_JNZ:
+            return 0;
+        case NIR_ARG:
+        case NIR_STORE_LOCAL:
+        case NIR_STORE_GLOBAL:
+            if (in->a == reg) return 0;
+            break;
+        case NIR_STORE8:
+        case NIR_STORE16:
+        case NIR_STORE32:
+        case NIR_STORE64:
+            if (in->a == reg || in->b == reg) return 0;
+            break;
+        case NIR_MOV:
+        case NIR_NEG:
+        case NIR_NOT:
+        case NIR_FNEG:
+        case NIR_FSQRT:
+        case NIR_I2F:
+        case NIR_F2I:
+        case NIR_LOAD8U:
+        case NIR_LOAD32U:
+        case NIR_LOAD64:
+            if (in->a == reg) return 0;
+            if (in->dst == reg) return 1;
+            break;
+        case NIR_IMM64:
+        case NIR_RODATA_ADDR:
+        case NIR_BSS_ADDR:
+        case NIR_LOAD_LOCAL:
+        case NIR_LOAD_GLOBAL:
+        case NIR_CALL:
+        case NIR_SYSCALL:
+            if (in->dst == reg) return 1;
+            if (in->op == NIR_CALL || in->op == NIR_SYSCALL) return 1; /* caller-saved clobbered */
+            break;
+        default:
+            if (in->a == reg || in->b == reg) return 0;
+            if (in->dst == reg) return 1;
+            break;
+        }
+    }
+    return 1;
 }
 
 static void emit_func_a64(A64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) {
@@ -274,12 +336,23 @@ static void emit_func_a64(A64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) {
         case NIR_SAR: emit32(C, 0x9AC02800u | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d); break;
         case NIR_ROR32: emit32(C, 0x1AC02C00u | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d); break;
 
-        /* Integer comparisons */
+        /* Integer comparisons (with CMP + B.cond fusion when dst is dead) */
         case NIR_EQ: case NIR_NE: case NIR_LT: case NIR_LE: case NIR_GT: case NIR_GE: case NIR_ULT: {
             int cc = in->op == NIR_EQ ? AC_EQ : in->op == NIR_NE ? AC_NE :
                      in->op == NIR_LT ? AC_LT : in->op == NIR_LE ? AC_LE :
                      in->op == NIR_GT ? AC_GT : in->op == NIR_GE ? AC_GE : AC_LO;
             emit32(C, 0xEB00001Fu | ((uint32_t)b << 16) | ((uint32_t)a << 5)); /* cmp xa, xb */
+            if (ip + 1 < f->len) {
+                const NirInst *nx = &f->code[ip + 1];
+                if ((nx->op == NIR_JZ || nx->op == NIR_JNZ) && nx->a == in->dst &&
+                    a64_vreg_dead_after(f, ip + 1, in->dst)) {
+                    int bcc = (nx->op == NIR_JNZ) ? cc : (cc ^ 1);
+                    push_fix(&lfix, &nlfix, &clfix, (A64Fix){ C->code.len, nx->imm32, 4, (uint8_t)bcc });
+                    emit32(C, 0x54000000u | (uint32_t)(bcc & 0xF)); /* b.cond */
+                    ip++;
+                    break;
+                }
+            }
             emit32(C, 0x9A9F07E0u | ((uint32_t)(cc ^ 1) << 12) | (uint32_t)d); /* cset xd, cc */
             break;
         }
@@ -344,8 +417,10 @@ static void emit_func_a64(A64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) {
             ins = 0x14000000u | ((uint32_t)delta & 0x3FFFFFFu);
         else if (lfix[i].kind == 1)
             ins = 0xB4000000u | (((uint32_t)delta & 0x7FFFFu) << 5) | lfix[i].reg;
-        else
+        else if (lfix[i].kind == 2)
             ins = 0xB5000000u | (((uint32_t)delta & 0x7FFFFu) << 5) | lfix[i].reg;
+        else
+            ins = 0x54000000u | (((uint32_t)delta & 0x7FFFFu) << 5) | (lfix[i].reg & 0xFu);
         patch_u32(&C->code, lfix[i].pos, ins);
     }
 
@@ -378,8 +453,9 @@ int nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t
     a_mov_imm64(&C, A_X8, 94);                      /* exit_group */
     emit32(&C, 0xD4000001u);                        /* svc #0 */
 
-    /* Emit all NIR functions */
+    /* Emit reachable NIR functions only */
     for (int i = 0; i < m->nfuncs; i++) {
+        if (!m->funcs[i].used) continue;
         C.func_off[i] = C.code.len;
         emit_func_a64(&C, &m->funcs[i], rodata_vaddr);
     }

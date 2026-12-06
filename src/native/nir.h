@@ -171,6 +171,7 @@ typedef struct {
     int      nlocals;        /* includes params 0..nparams-1 */
     int      max_call_args;  /* max args passed to any CALL or SYSCALL */
     int      nlabels;
+    int      used;           /* marked 1 by nir_optimize reachability pass */
     NirInst *code;
     size_t   len;
     size_t   cap;
@@ -350,6 +351,10 @@ void nir_emit_runtime(NirModule *m);
 
 /* Lower a parsed & type-inferred SUB AST to a complete NIR module */
 int  nir_lower_program(ASTNode *program, NirModule *m);
+
+/* Run target-independent NIR optimizations (tree-shaking, constant folding,
+   store-load forwarding, algebraic simplification, DCE). */
+void nir_optimize(NirModule *m);
 
 /* Machine-code backends taking a NIR module and writing a static ELF */
 int  nir_emit_aarch64(const NirModule *m, const char *out_path, char *err, size_t err_size);

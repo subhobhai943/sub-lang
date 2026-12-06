@@ -81,6 +81,30 @@ void e_mov_r_imm64(Buf *b, int dst, uint64_t imm) {
     buf_u64(b, imm);
 }
 
+void e_mov_r_imm(Buf *b, int dst, uint64_t imm) {
+    if (imm == 0) {
+        rex(b, 0, dst, dst);
+        buf_u8(b, 0x31);
+        modrm_rr(b, dst, dst);
+        return;
+    }
+    if (imm <= 0xFFFFFFFFULL) {
+        rex(b, 0, 0, dst);
+        buf_u8(b, (uint8_t)(0xB8 + (dst & 7)));
+        buf_u32(b, (uint32_t)imm);
+        return;
+    }
+    int64_t s = (int64_t)imm;
+    if (s >= INT32_MIN && s <= INT32_MAX) {
+        rex(b, 1, 0, dst);
+        buf_u8(b, 0xC7);
+        modrm_rr(b, 0, dst);
+        buf_u32(b, (uint32_t)(int32_t)s);
+        return;
+    }
+    e_mov_r_imm64(b, dst, imm);
+}
+
 void e_mov_r_r(Buf *b, int dst, int src) {
     if (dst == src) return;
     rex(b, 1, src, dst);
@@ -91,6 +115,12 @@ void e_mov_r_r(Buf *b, int dst, int src) {
 void e_mov_r_mem(Buf *b, int dst, int base, int32_t disp) {
     rex(b, 1, dst, base);
     buf_u8(b, 0x8B);
+    modrm_mem(b, dst, base, disp);
+}
+
+void e_lea_r_mem(Buf *b, int dst, int base, int32_t disp) {
+    rex(b, 1, dst, base);
+    buf_u8(b, 0x8D);
     modrm_mem(b, dst, base, disp);
 }
 
@@ -185,6 +215,19 @@ void e_imul_r_r(Buf *b, int dst, int src) {
     modrm_rr(b, dst, src);
 }
 
+void e_imul_r_r_imm(Buf *b, int dst, int src, int32_t imm) {
+    rex(b, 1, dst, src);
+    if (imm >= -128 && imm <= 127) {
+        buf_u8(b, 0x6B);
+        modrm_rr(b, dst, src);
+        buf_u8(b, (uint8_t)imm);
+    } else {
+        buf_u8(b, 0x69);
+        modrm_rr(b, dst, src);
+        buf_u32(b, (uint32_t)imm);
+    }
+}
+
 /* ---------------- ALU, register/immediate ---------------- */
 
 static void alu_ri(Buf *b, int ext, int dst, int32_t imm) {
@@ -213,6 +256,8 @@ size_t e_sub_r_imm32_patch(Buf *b, int dst) {
 }
 
 void e_and_r_imm(Buf *b, int dst, int32_t imm) { alu_ri(b, 4, dst, imm); }
+void e_or_r_imm(Buf *b, int dst, int32_t imm)  { alu_ri(b, 1, dst, imm); }
+void e_xor_r_imm(Buf *b, int dst, int32_t imm) { alu_ri(b, 6, dst, imm); }
 void e_cmp_r_imm(Buf *b, int dst, int32_t imm) { alu_ri(b, 7, dst, imm); }
 
 void e_shl_r_imm8(Buf *b, int dst, uint8_t n) {
@@ -278,6 +323,7 @@ void e_ret(Buf *b)     { buf_u8(b, 0xC3); }
 void e_leave(Buf *b)   { buf_u8(b, 0xC9); }
 void e_syscall(Buf *b) { buf_u8(b, 0x0F); buf_u8(b, 0x05); }
 void e_nop(Buf *b)     { buf_u8(b, 0x90); }
+void e_rep_movsb(Buf *b) { buf_u8(b, 0xF3); buf_u8(b, 0xA4); }
 
 size_t e_jmp(Buf *b) {
     buf_u8(b, 0xE9);

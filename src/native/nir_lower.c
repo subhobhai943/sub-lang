@@ -1752,6 +1752,8 @@ int nir_lower_program(ASTNode *program, NirModule *m) {
         nir_ret(L.F, V0);
     }
 
+    if (!m->failed) nir_optimize(m);
+
     free(L.fns);
     free(L.fn_ht);
     free(L.classes);

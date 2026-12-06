@@ -709,6 +709,7 @@ int nir_emit_arm32(const NirModule *m, const char *out_path, char *err, size_t e
     emit32(&C, 0xEF000000u);
 
     for (int i = 0; i < m->nfuncs; i++) {
+        if (!m->funcs[i].used) continue;
         C.func_off[i] = C.code.len;
         emit_func_arm32(&C, &m->funcs[i], rodata_vaddr);
     }

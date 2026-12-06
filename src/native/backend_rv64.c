@@ -168,6 +168,62 @@ static int rv_sysno(NirSyscallId id) {
     }
 }
 
+static int rv64_vreg_dead_after(const NirFunc *f, size_t ip, uint8_t reg) {
+    for (size_t k = ip + 1; k < f->len; k++) {
+        const NirInst *in = &f->code[k];
+        switch (in->op) {
+        case NIR_NOP:
+            continue;
+        case NIR_RET:
+            return in->a != reg;
+        case NIR_LABEL:
+        case NIR_JMP:
+        case NIR_JZ:
+        case NIR_JNZ:
+            return 0;
+        case NIR_ARG:
+        case NIR_STORE_LOCAL:
+        case NIR_STORE_GLOBAL:
+            if (in->a == reg) return 0;
+            break;
+        case NIR_STORE8:
+        case NIR_STORE16:
+        case NIR_STORE32:
+        case NIR_STORE64:
+            if (in->a == reg || in->b == reg) return 0;
+            break;
+        case NIR_MOV:
+        case NIR_NEG:
+        case NIR_NOT:
+        case NIR_FNEG:
+        case NIR_FSQRT:
+        case NIR_I2F:
+        case NIR_F2I:
+        case NIR_LOAD8U:
+        case NIR_LOAD32U:
+        case NIR_LOAD64:
+            if (in->a == reg) return 0;
+            if (in->dst == reg) return 1;
+            break;
+        case NIR_IMM64:
+        case NIR_RODATA_ADDR:
+        case NIR_BSS_ADDR:
+        case NIR_LOAD_LOCAL:
+        case NIR_LOAD_GLOBAL:
+        case NIR_CALL:
+        case NIR_SYSCALL:
+            if (in->dst == reg) return 1;
+            if (in->op == NIR_CALL || in->op == NIR_SYSCALL) return 1;
+            break;
+        default:
+            if (in->a == reg || in->b == reg) return 0;
+            if (in->dst == reg) return 1;
+            break;
+        }
+    }
+    return 1;
+}
+
 static void emit_func_rv64(Rv64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) {
     size_t *lbl_off = calloc((size_t)(f->nlabels + 1), sizeof(size_t));
     Rv64Fix *lfix = NULL; int nlfix = 0, clfix = 0;
@@ -284,25 +340,51 @@ static void emit_func_rv64(Rv64Ctx *C, const NirFunc *f, uint64_t rodata_vaddr) 
             emit32(C, enc_i(32, d, 5, d, 0x13));                /* srli d, d, 32 */
             break;
 
-        /* Integer comparisons */
-        case NIR_EQ:
-            emit32(C, enc_r(0x00, b, a, 4, d, 0x33));           /* xor d, a, b */
-            emit32(C, enc_i(1, d, 3, d, 0x13));                 /* sltiu d, d, 1 */
-            break;
-        case NIR_NE:
-            emit32(C, enc_r(0x00, b, a, 4, d, 0x33));
-            emit32(C, enc_r(0x00, d, R_ZERO, 3, d, 0x33));      /* sltu d, x0, d */
-            break;
-        case NIR_LT:  emit32(C, enc_r(0x00, b, a, 2, d, 0x33)); break; /* slt d, a, b */
-        case NIR_ULT: emit32(C, enc_r(0x00, b, a, 3, d, 0x33)); break; /* sltu d, a, b */
-        case NIR_GT:  emit32(C, enc_r(0x00, a, b, 2, d, 0x33)); break; /* slt d, b, a */
-        case NIR_LE:
-            emit32(C, enc_r(0x00, a, b, 2, d, 0x33));           /* slt d, b, a */
-            emit32(C, enc_i(1, d, 4, d, 0x13));                 /* xori d, d, 1 */
-            break;
-        case NIR_GE:
-            emit32(C, enc_r(0x00, b, a, 2, d, 0x33));           /* slt d, a, b */
-            emit32(C, enc_i(1, d, 4, d, 0x13));                 /* xori d, d, 1 */
+        /* Integer comparisons (with compare+branch fusion when dst is dead) */
+        case NIR_EQ: case NIR_NE: case NIR_LT: case NIR_LE: case NIR_GT: case NIR_GE: case NIR_ULT:
+            if (ip + 1 < f->len) {
+                const NirInst *nx = &f->code[ip + 1];
+                if ((nx->op == NIR_JZ || nx->op == NIR_JNZ) && nx->a == in->dst &&
+                    rv64_vreg_dead_after(f, ip + 1, in->dst)) {
+                    int rs1 = a, rs2 = b;
+                    uint32_t skip_f3 = 0; /* branch condition that SKIPS the JAL when JNZ */
+                    switch (in->op) {
+                        case NIR_EQ:  skip_f3 = 1; break; /* bne */
+                        case NIR_NE:  skip_f3 = 0; break; /* beq */
+                        case NIR_LT:  skip_f3 = 5; break; /* bge */
+                        case NIR_GE:  skip_f3 = 4; break; /* blt */
+                        case NIR_GT:  rs1 = b; rs2 = a; skip_f3 = 5; break; /* bge b,a */
+                        case NIR_LE:  rs1 = b; rs2 = a; skip_f3 = 4; break; /* blt b,a */
+                        case NIR_ULT: skip_f3 = 7; break; /* bgeu */
+                        default: break;
+                    }
+                    if (nx->op == NIR_JZ) skip_f3 ^= 1u;
+                    emit32(C, enc_b(8, rs2, rs1, skip_f3));
+                    push_fix(&lfix, &nlfix, &clfix, (Rv64Fix){ C->code.len, nx->imm32, 0, 0 });
+                    emit32(C, enc_j(0, R_ZERO));
+                    ip++;
+                    break;
+                }
+            }
+            if (in->op == NIR_EQ) {
+                emit32(C, enc_r(0x00, b, a, 4, d, 0x33));           /* xor d, a, b */
+                emit32(C, enc_i(1, d, 3, d, 0x13));                 /* sltiu d, d, 1 */
+            } else if (in->op == NIR_NE) {
+                emit32(C, enc_r(0x00, b, a, 4, d, 0x33));
+                emit32(C, enc_r(0x00, d, R_ZERO, 3, d, 0x33));      /* sltu d, x0, d */
+            } else if (in->op == NIR_LT) {
+                emit32(C, enc_r(0x00, b, a, 2, d, 0x33));           /* slt d, a, b */
+            } else if (in->op == NIR_ULT) {
+                emit32(C, enc_r(0x00, b, a, 3, d, 0x33));           /* sltu d, a, b */
+            } else if (in->op == NIR_GT) {
+                emit32(C, enc_r(0x00, a, b, 2, d, 0x33));           /* slt d, b, a */
+            } else if (in->op == NIR_LE) {
+                emit32(C, enc_r(0x00, a, b, 2, d, 0x33));           /* slt d, b, a */
+                emit32(C, enc_i(1, d, 4, d, 0x13));                 /* xori d, d, 1 */
+            } else {
+                emit32(C, enc_r(0x00, b, a, 2, d, 0x33));           /* slt d, a, b */
+                emit32(C, enc_i(1, d, 4, d, 0x13));                 /* xori d, d, 1 */
+            }
             break;
 
         /* IEEE-754 Float64 (RV64D) */
@@ -389,6 +471,7 @@ int nir_emit_riscv64(const NirModule *m, const char *out_path, char *err, size_t
     emit32(&C, 0x00000073u);       /* ecall */
 
     for (int i = 0; i < m->nfuncs; i++) {
+        if (!m->funcs[i].used) continue;
         C.func_off[i] = C.code.len;
         emit_func_rv64(&C, &m->funcs[i], rodata_vaddr);
     }

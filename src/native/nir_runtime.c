@@ -164,13 +164,32 @@ static void build_alloc(NirModule *m) {
 /* NRT_MEMCPY(dst, src, len) -> dst */
 static void build_memcpy(NirModule *m) {
     NirFunc *f = &m->funcs[m->rt_id[NRT_MEMCPY]];
-    int L_top = nir_new_label(f), L_end = nir_new_label(f);
+    int L_word = nir_new_label(f), L_byte = nir_new_label(f), L_end = nir_new_label(f);
     nir_ld_loc(f, V0, 0); /* dst */
     nir_ld_loc(f, V1, 1); /* src */
     nir_ld_loc(f, V2, 2); /* len */
     nir_imm(f, V3, 0);    /* i */
+    /* Fast 8-byte word copy when both pointers are 8-byte aligned */
+    nir_bin(f, NIR_OR, V4, V0, V1);
+    nir_imm(f, V5, 7);
+    nir_bin(f, NIR_AND, V4, V4, V5);
+    nir_jnz(f, V4, L_byte);
+    nir_imm(f, V7, 8);
+    nir_bin(f, NIR_SUB, V6, V2, V7); /* len - 8 */
+    nir_label(f, L_word);
+    nir_bin(f, NIR_LE, V4, V3, V6);
+    nir_jz(f, V4, L_byte);
+    nir_bin(f, NIR_ADD, V5, V1, V3);
+    nir_ld64(f, V4, V5, 0);
+    nir_bin(f, NIR_ADD, V5, V0, V3);
+    nir_st64(f, V5, 0, V4);
+    nir_bin(f, NIR_ADD, V3, V3, V7);
+    nir_jmp(f, L_word);
+    /* Byte tail / unaligned fallback */
+    nir_label(f, L_byte);
     nir_imm(f, V6, 1);
-    nir_label(f, L_top);
+    int L_btop = nir_new_label(f);
+    nir_label(f, L_btop);
     nir_bin(f, NIR_LT, V4, V3, V2);
     nir_jz(f, V4, L_end);
     nir_bin(f, NIR_ADD, V5, V1, V3);
@@ -178,7 +197,7 @@ static void build_memcpy(NirModule *m) {
     nir_bin(f, NIR_ADD, V5, V0, V3);
     nir_st8(f, V5, 0, V4);
     nir_bin(f, NIR_ADD, V3, V3, V6);
-    nir_jmp(f, L_top);
+    nir_jmp(f, L_btop);
     nir_label(f, L_end);
     nir_ret(f, V0);
 }
@@ -1410,9 +1429,12 @@ static void build_objects(NirModule *m) {
         nir_imm(f, V5, NIR_OBJ_ENT_SIZE); nir_bin(f, NIR_MUL, V5, V2, V5);
         nir_bin(f, NIR_ADD, V4, V4, V5); nir_st_loc(f, s_ent, V4);
         nir_ld64(f, V0, V4, NIR_OBJ_ENT_KEY); nir_ld_loc(f, V1, 1);
+        int L_hit = nir_new_label(f), L_next = nir_new_label(f);
+        nir_bin(f, NIR_EQ, V2, V0, V1);
+        nir_jnz(f, V2, L_hit);
         rt_call2(f, m, NRT_STRCMP, V0, V0, V1);
-        int L_next = nir_new_label(f);
         nir_jnz(f, V0, L_next);
+        nir_label(f, L_hit);
         nir_ld_loc(f, V4, s_ent);
         nir_ld_loc(f, V0, 2); nir_st64(f, V4, NIR_OBJ_ENT_VAL, V0);
         nir_ld_loc(f, V1, 3); nir_st64(f, V4, NIR_OBJ_ENT_TAG, V1);
@@ -1468,9 +1490,12 @@ static void build_objects(NirModule *m) {
         nir_imm(f, V5, NIR_OBJ_ENT_SIZE); nir_bin(f, NIR_MUL, V5, V2, V5);
         nir_bin(f, NIR_ADD, V4, V4, V5); nir_st_loc(f, s_ent, V4);
         nir_ld64(f, V0, V4, NIR_OBJ_ENT_KEY); nir_ld_loc(f, V1, 1);
+        int L_hit = nir_new_label(f), L_next = nir_new_label(f);
+        nir_bin(f, NIR_EQ, V2, V0, V1);
+        nir_jnz(f, V2, L_hit);
         rt_call2(f, m, NRT_STRCMP, V0, V0, V1);
-        int L_next = nir_new_label(f);
         nir_jnz(f, V0, L_next);
+        nir_label(f, L_hit);
         nir_ld_loc(f, V4, s_ent); nir_ld64(f, V0, V4, NIR_OBJ_ENT_VAL);
         nir_ret(f, V0);
         nir_label(f, L_next);
@@ -1494,9 +1519,12 @@ static void build_objects(NirModule *m) {
         nir_imm(f, V5, NIR_OBJ_ENT_SIZE); nir_bin(f, NIR_MUL, V5, V2, V5);
         nir_bin(f, NIR_ADD, V4, V4, V5);
         nir_ld64(f, V0, V4, NIR_OBJ_ENT_KEY); nir_ld_loc(f, V1, 1);
+        int L_hit = nir_new_label(f), L_next = nir_new_label(f);
+        nir_bin(f, NIR_EQ, V2, V0, V1);
+        nir_jnz(f, V2, L_hit);
         rt_call2(f, m, NRT_STRCMP, V0, V0, V1);
-        int L_next = nir_new_label(f);
         nir_jnz(f, V0, L_next);
+        nir_label(f, L_hit);
         nir_imm(f, V0, 1); nir_ret(f, V0);
         nir_label(f, L_next);
         nir_ld_loc(f, V2, s_i); nir_imm(f, V3, 1); nir_bin(f, NIR_ADD, V2, V2, V3); nir_st_loc(f, s_i, V2);
