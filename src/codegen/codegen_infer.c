@@ -535,11 +535,17 @@ static void iclasses_collect(ASTNode *n) {
         }
         g_iclasses[g_iclass_count++] = n;
     }
-    iclasses_collect(n->body);
     iclasses_collect(n->left);
     iclasses_collect(n->right);
-    for (int i = 0; i < n->child_count; i++)
-        iclasses_collect(n->children[i]);
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            iclasses_collect(n->children[i]);
+        if (n->body && n->children[0] != n->body)
+            iclasses_collect(n->body);
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            iclasses_collect(s);
+    }
 }
 
 static ASTNode* iclass_lookup(const char *name) {
@@ -1832,7 +1838,7 @@ void infer_function_signatures(ASTNode *program) {
     free(g_vars.items); free(g_elems.items); free(g_fn_tab);
     memset(&g_vars, 0, sizeof(g_vars));
     memset(&g_elems, 0, sizeof(g_elems));
-    memset(&g_fn_tab, 0, sizeof(g_fn_tab));
+    g_fn_tab = NULL; g_fn_len = 0; g_fn_cap = 0;
     g_fns.count = 0;
     g_expr_depth = 0;
     AstSet seen = {NULL, 0, 0};

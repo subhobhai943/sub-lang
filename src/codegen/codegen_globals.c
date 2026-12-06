@@ -11,8 +11,15 @@ static ASTNode *first_stmt(ASTNode *n) {
     return NULL;
 }
 
+static unsigned globals_hash(const char *s) {
+    unsigned h = 2166136261U;
+    while (*s) h = (h ^ (unsigned char)*s++) * 16777619U;
+    return h;
+}
+
 void globals_collect(Globals *g, ASTNode *program) {
     g->count = 0;
+    memset(g->hash_first, 0, sizeof(g->hash_first));
     if (!program) return;
     if (program->type != AST_PROGRAM && program->type != AST_BLOCK) return;
 
@@ -22,20 +29,57 @@ void globals_collect(Globals *g, ASTNode *program) {
     for (ASTNode *s = first_stmt(program); s; s = s->next) {
         if (s->type != AST_VAR_DECL && s->type != AST_CONST_DECL) continue;
         if (!s->value) continue;
-        if (g->count < GLOBALS_MAX) g->decls[g->count++] = s;
+        if (g->count >= GLOBALS_MAX) continue;
+        int idx = g->count++;
+        g->decls[idx] = s;
+        unsigned h = globals_hash(s->value) & (GLOBALS_HASH_SIZE - 1);
+        int found = 0;
+        while (g->hash_first[h]) {
+            int prev = (int)g->hash_first[h] - 1;
+            if (g->decls[prev]->value && strcmp(g->decls[prev]->value, s->value) == 0) {
+                found = 1;
+                break;
+            }
+            h = (h + 1) & (GLOBALS_HASH_SIZE - 1);
+        }
+        if (!found) {
+            g->hash_first[h] = (unsigned short)(idx + 1);
+            g->is_first[idx] = 1;
+        } else {
+            g->is_first[idx] = 0;
+        }
     }
 }
 
 int globals_has(const Globals *g, const char *name) {
-    if (!g || !name) return 0;
-    for (int i = 0; i < g->count; i++)
-        if (g->decls[i]->value && strcmp(g->decls[i]->value, name) == 0)
+    if (!g || !name || g->count == 0) return 0;
+    unsigned h = globals_hash(name) & (GLOBALS_HASH_SIZE - 1);
+    while (g->hash_first[h]) {
+        int idx = (int)g->hash_first[h] - 1;
+        if (g->decls[idx]->value && strcmp(g->decls[idx]->value, name) == 0)
             return 1;
+        h = (h + 1) & (GLOBALS_HASH_SIZE - 1);
+    }
     return 0;
 }
 
 int globals_is_decl(const Globals *g, ASTNode *node) {
     if (!g || !node) return 0;
+    if (node->value && g->count > 0) {
+        unsigned h = globals_hash(node->value) & (GLOBALS_HASH_SIZE - 1);
+        while (g->hash_first[h]) {
+            int idx = (int)g->hash_first[h] - 1;
+            if (g->decls[idx] == node) return 1;
+            if (g->decls[idx]->value && strcmp(g->decls[idx]->value, node->value) == 0) {
+                /* Check duplicates only when name matches */
+                for (int i = idx + 1; i < g->count; i++)
+                    if (g->decls[i] == node) return 1;
+                return 0;
+            }
+            h = (h + 1) & (GLOBALS_HASH_SIZE - 1);
+        }
+        return 0;
+    }
     for (int i = 0; i < g->count; i++)
         if (g->decls[i] == node) return 1;
     return 0;
@@ -43,11 +87,7 @@ int globals_is_decl(const Globals *g, ASTNode *node) {
 
 int globals_is_first(const Globals *g, int i) {
     if (!g || i < 0 || i >= g->count) return 0;
-    const char *name = g->decls[i]->value;
-    for (int j = 0; j < i; j++)
-        if (g->decls[j]->value && strcmp(g->decls[j]->value, name) == 0)
-            return 0;
-    return 1;
+    return g->is_first[i] ? 1 : 0;
 }
 
 /* Walk a function body looking for assignments to a global.

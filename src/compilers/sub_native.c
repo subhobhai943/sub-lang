@@ -46,19 +46,24 @@ void print_usage_native(const char *prog_name) {
     printf("Output Options:\n");
     printf("  -o <file>          Output filename (default: derived from input)\n\n");
     printf("Backend:\n");
-    printf("  --native           Emit machine code directly (no C compiler).\n");
-    printf("                     Fail rather than fall back.\n");
-    printf("  --via-c            Generate C and build it with $CC (default: gcc).\n");
-    printf("  --target <name>    Native target: x86_64-linux, aarch64-linux.\n");
-    printf("                     Default is --native where supported, --via-c otherwise.\n\n");
+    printf("  --native           Emit machine code directly (default; no C compiler).\n");
+    printf("  --via-c            Explicitly generate C and build with $CC.\n");
+    printf("  --target <name>    Native CPU target (zero GCC required):\n");
+    printf("                       x86_64-linux  (amd64-linux)\n");
+    printf("                       aarch64-linux (arm64-linux)\n");
+    printf("                       arm32-linux   (arm-linux, armv7-linux)\n");
+    printf("                       riscv64-linux (riscv-linux)\n");
+    printf("                       riscv32-linux (rv32-linux)\n");
+    printf("                       x86-linux     (i386-linux)\n\n");
     printf("Optimization (--via-c only):\n");
     printf("  -O0 -O1 -O2 -O3    Passed through to the C compiler\n\n");
     printf("Debug:\n");
     printf("  -v, --verbose      Verbose output\n\n");
     printf("Examples:\n");
-    printf("  %s hello.sb                  # Compile to ./hello\n", prog_name);
-    printf("  %s hello.sb --native         # Refuse to fall back to a C compiler\n", prog_name);
-    printf("  %s hello.sb -o myapp         # Custom output name\n\n", prog_name);
+    printf("  %s hello.sb                            # Native binary for host CPU\n", prog_name);
+    printf("  %s hello.sb --target aarch64-linux     # Cross-compile for ARM64\n", prog_name);
+    printf("  %s hello.sb --target riscv64-linux     # Cross-compile for RISC-V 64\n", prog_name);
+    printf("  %s hello.sb -o myapp                   # Custom output name\n\n", prog_name);
 }
 
 /* Where the two backends agree: read the file, lex, parse, check.
@@ -212,38 +217,24 @@ int compile_to_native(const char *input_file, const char *output_name,
     int rc = 1;
     int used_native = 0;
 
-    if (SUB_NATIVE_BACKEND && backend != BACKEND_VIA_C) {
-        if (verbose) printf("[4/4] Emitting machine code...\n");
+    if (backend != BACKEND_VIA_C) {
+        if (verbose) printf("[4/4] Emitting native machine code...\n");
         char why[256] = "";
         if (native_compile_target(ast, out_with_ext, why, sizeof(why), g_native_target) == 0) {
             rc = 0;
             used_native = 1;
-        } else if (backend == BACKEND_NATIVE || g_native_target) {
-            /* The message already names the backend, so do not prefix it. */
+        } else {
             fprintf(stderr, "%s\n", why);
             if (g_native_target)
-                fprintf(stderr, "Cross-compiling to %s: the C fallback builds for "
-                                "the host, so it is not used.\n", g_native_target);
+                fprintf(stderr, "Cross-compiling to %s failed.\n", g_native_target);
             else
-                fprintf(stderr, "Drop --native to build this program through the "
-                                "C backend instead.\n");
+                fprintf(stderr, "Pass --via-c explicitly if you want to build through an external C compiler.\n");
             parser_free_ast(ast); lexer_free_tokens(tokens, ntok); free(source);
             return 1;
-        } else {
-            /* Falling back silently would make it impossible to tell whether
-               a build needed a C compiler, so say so. */
-            fprintf(stderr, "Note: %s\n", why);
-            fprintf(stderr, "Note: falling back to the C backend (%s).\n",
-                    sub_host_cc());
         }
-    } else if (backend == BACKEND_NATIVE) {
-        fprintf(stderr, "The native backend is not available for this host "
-                        "(it targets x86-64 and AArch64 Linux).\n");
-        parser_free_ast(ast); lexer_free_tokens(tokens, ntok); free(source);
-        return 1;
+    } else {
+        rc = build_via_c(ast, out_with_ext, verbose, opt_level);
     }
-
-    if (rc != 0) rc = build_via_c(ast, out_with_ext, verbose, opt_level);
 
     parser_free_ast(ast);
     lexer_free_tokens(tokens, ntok);
@@ -495,9 +486,18 @@ int main(int argc, char *argv[]) {
         printf("\n\u2713 Compilation successful!\n");
         printf("\u2713 Output written to: %s\n", output_file);
         
-        // If it is a platform target that compiles to C under the hood, compile to machine code directly
-        if (target->kind == TARGET_KIND_PLATFORM && 
-            (target->platform == PLATFORM_LINUX || target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
+        // If it is the Linux platform target, emit standalone native machine code directly (no GCC!)
+        if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_LINUX) {
+            char bin_name[512];
+            snprintf(bin_name, sizeof(bin_name), "%s", base_name);
+            char why[256] = "";
+            if (native_compile(ast, bin_name, why, sizeof(why)) == 0) {
+                printf("\u2705 Native machine code compiled directly: ./%s (no C compiler used)\n", bin_name);
+            } else {
+                fprintf(stderr, "Native compilation failed: %s\n", why);
+            }
+        } else if (target->kind == TARGET_KIND_PLATFORM &&
+            (target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
             char bin_name[512];
             const char *bin_ext = (target->platform == PLATFORM_WINDOWS) ? ".exe" : "";
             snprintf(bin_name, sizeof(bin_name), "%s%s", base_name, bin_ext);

@@ -116,11 +116,17 @@ static void native_classes_collect(ASTNode *n) {
                                     sizeof(ASTNode *));
         g_native_classes[g_native_class_count++] = n;
     }
-    native_classes_collect(n->body);
     native_classes_collect(n->left);
     native_classes_collect(n->right);
-    for (int i = 0; i < n->child_count; i++)
-        native_classes_collect(n->children[i]);
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            native_classes_collect(n->children[i]);
+        if (n->body && n->children[0] != n->body)
+            native_classes_collect(n->body);
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            native_classes_collect(s);
+    }
 }
 
 static ASTNode *native_class_lookup(const char *name) {
@@ -250,8 +256,46 @@ static void var_store(const Local *l, int reg) {
    Function registry
    ---------------------------------------------------------------- */
 
+#define X64_FN_HASH_SZ 16384
+static int g_fn_ht[X64_FN_HASH_SZ];
+static int g_fn_ht_built = 0;
+
+static uint32_t x64_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void fn_ht_reset(void) {
+    memset(g_fn_ht, -1, sizeof(g_fn_ht));
+    g_fn_ht_built = 1;
+}
+
+static void fn_ht_insert(const char *name, int idx) {
+    if (!g_fn_ht_built) fn_ht_reset();
+    uint32_t slot = x64_name_hash(name) & (X64_FN_HASH_SZ - 1);
+    for (int probe = 0; probe < X64_FN_HASH_SZ; probe++) {
+        int cur = g_fn_ht[slot];
+        if (cur < 0) { g_fn_ht[slot] = idx; return; }
+        if (strcmp(g_fns[cur].name, name) == 0) return;
+        slot = (slot + 1) & (X64_FN_HASH_SZ - 1);
+    }
+}
+
 static ASTNode *fn_find(const char *name) {
-    if (!name) return NULL;
+    if (!name || g_nfns == 0) return NULL;
+    if (g_fn_ht_built) {
+        uint32_t slot = x64_name_hash(name) & (X64_FN_HASH_SZ - 1);
+        for (int probe = 0; probe < X64_FN_HASH_SZ; probe++) {
+            int cur = g_fn_ht[slot];
+            if (cur < 0) return NULL;
+            if (strcmp(g_fns[cur].name, name) == 0) return g_fns[cur].decl;
+            slot = (slot + 1) & (X64_FN_HASH_SZ - 1);
+        }
+    }
     for (int i = 0; i < g_nfns; i++)
         if (strcmp(g_fns[i].name, name) == 0) return g_fns[i].decl;
     return NULL;
@@ -263,10 +307,17 @@ static void fn_register(ASTNode *n) {
         if (g_nfns == g_cfns) g_fns = grow(g_fns, &g_cfns, sizeof(FnRec));
         g_fns[g_nfns].name = strdup(n->value);
         g_fns[g_nfns].decl = n;
+        fn_ht_insert(g_fns[g_nfns].name, g_nfns);
         g_nfns++;
     }
-    for (ASTNode *s = n->body; s; s = s->next) fn_register(s);
-    for (int i = 0; i < n->child_count; i++) fn_register(n->children[i]);
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++) fn_register(n->children[i]);
+        if (n->body && n->children[0] != n->body) {
+            for (ASTNode *s = n->body; s; s = s->next) fn_register(s);
+        }
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next) fn_register(s);
+    }
     if (n->type != AST_FUNCTION_DECL) {
         if (n->left)  fn_register(n->left);
         if (n->right) fn_register(n->right);
@@ -305,6 +356,7 @@ static int builtin_fixed_type(const char *name, DataType *out) {
         {"chmod", TYPE_BOOL}, {"env", TYPE_STRING}, {"args", TYPE_ARRAY},
         {"exec", TYPE_OBJECT}, {"keys", TYPE_ARRAY}, {"object_keys", TYPE_ARRAY},
         {"has_key", TYPE_BOOL}, {"exit", TYPE_VOID},
+        {"net_fetch", TYPE_STRING}, {"net_post", TYPE_STRING}, {"net_download", TYPE_INT},
         {NULL, TYPE_UNKNOWN}
     };
     for (int i = 0; tab[i].n; i++)
@@ -605,6 +657,16 @@ static void convert(DataType from, DataType want, ASTNode *src) {
         return;
     }
     if (from == TYPE_STRING) {
+        if (want == TYPE_INT) {
+            e_mov_r_r(T, RDI, RAX);
+            nc_call_rt(C, RT_STRTOL);
+            return;
+        }
+        if (want == TYPE_FLOAT) {
+            e_mov_r_r(T, RDI, RAX);
+            nc_call_rt(C, RT_STRTOD);
+            return;
+        }
         nc_fail(C, "cannot convert a string to a number at line %d",
                 src ? src->line : 0);
         return;
@@ -1414,6 +1476,49 @@ static void gen_call(ASTNode *n) {
         e_mov_r_r(T, RSI, RAX);
         e_pop(T, RDI);
         nc_call_rt(C, RT_CHMOD);
+        return;
+    }
+    if (!strcmp(fn, "exec") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_EXEC);
+        return;
+    }
+    if (!strcmp(fn, "sha256") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_SHA256);
+        return;
+    }
+    if (!strcmp(fn, "net_fetch") && a0) {
+        gen_as(a0, TYPE_STRING);
+        e_mov_r_r(T, RDI, RAX);
+        e_xor_r_r(T, RSI, RSI);
+        nc_call_rt(C, RT_NET_HTTP);
+        return;
+    }
+    if (!strcmp(fn, "net_post") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_NET_HTTP);
+        return;
+    }
+    if (!strcmp(fn, "net_download") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_push(T, RAX);                  /* [RSP] = path, [RSP+8] = url */
+        e_mov_r_mem(T, RDI, RSP, 8);
+        e_xor_r_r(T, RSI, RSI);
+        nc_call_rt(C, RT_NET_HTTP);      /* RAX = body, RDX = len */
+        e_pop(T, RDI);                   /* path */
+        e_add_r_imm(T, RSP, 8);          /* pop url */
+        e_mov_r_r(T, RSI, RAX);          /* body */
+        e_xor_r_r(T, RDX, RDX);          /* append = 0 */
+        nc_call_rt(C, RT_WRITE_FILE);    /* returns bytes written */
         return;
     }
 
@@ -2537,6 +2642,7 @@ int x64_native_compile(ASTNode *program, const char *out_path,
 
     memset(&F, 0, sizeof(F));
     g_fns = NULL; g_nfns = g_cfns = 0;
+    fn_ht_reset();
     g_native_class_count = 0;
     native_classes_collect(program);
     fn_register(program);

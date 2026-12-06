@@ -106,6 +106,8 @@ void e_movzx_r_mem8(Buf *b, int dst, int base, int32_t disp);
 void e_movzx_r_mem16(Buf *b, int dst, int base, int32_t disp);
 void e_mov_r32_mem(Buf *b, int dst, int base, int32_t disp);
 void e_mov_mem8_r(Buf *b, int base, int32_t disp, int src);
+void e_mov_mem16_r(Buf *b, int base, int32_t disp, int src);
+void e_mov_mem32_r(Buf *b, int base, int32_t disp, int src);
 void e_movzx_r_r8(Buf *b, int dst, int src);
 
 void e_push(Buf *b, int r);
@@ -129,6 +131,7 @@ void e_and_r_imm(Buf *b, int dst, int32_t imm);
 void e_shl_r_imm8(Buf *b, int dst, uint8_t n);
 void e_sar_r_imm8(Buf *b, int dst, uint8_t n);
 void e_shr_r_imm8(Buf *b, int dst, uint8_t n);
+void e_ror32_r_imm8(Buf *b, int dst, uint8_t n);
 void e_shl_r_cl(Buf *b, int dst);
 void e_sar_r_cl(Buf *b, int dst);
 void e_shr_r_cl(Buf *b, int dst);

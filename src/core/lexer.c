@@ -28,10 +28,10 @@ typedef struct {
     int    capacity;
 } TokenArray;
 
-static void token_array_init(TokenArray *a) {
-    a->capacity = 256;
+static void token_array_init(TokenArray *a, size_t hint) {
+    a->capacity = hint > 256 ? (int)hint : 256;
     a->count    = 0;
-    a->data     = malloc(sizeof(Token) * a->capacity);
+    a->data     = malloc(sizeof(Token) * (size_t)a->capacity);
     if (!a->data) {
         fprintf(stderr, "Fatal: token array allocation failed\n");
         exit(1);
@@ -208,8 +208,11 @@ void lexer_reset_deprecation_warnings(void) {
 }
 
 static void warn_if_deprecated(const char *start, int len, int line) {
+    if (len != 3 && len != 8) return;
+    char c0 = start[0];
+    if (c0 != 'v' && c0 != 'f' && c0 != 'd' && c0 != 'n' && c0 != 'e') return;
     for (DeprecatedSpelling *d = g_deprecated; d->alias; d++) {
-        if ((int)strlen(d->alias) != len || memcmp(d->alias, start, len) != 0)
+        if ((int)strlen(d->alias) != len || memcmp(d->alias, start, (size_t)len) != 0)
             continue;
         if (d->warned) return;
         d->warned = 1;
@@ -221,12 +224,109 @@ static void warn_if_deprecated(const char *start, int len, int line) {
 }
 
 static TokenType lookup_keyword(const char *start, int len) {
-    for (const KWEntry *e = kw_table; e->word; e++) {
-        if ((int)strlen(e->word) == len &&
-            memcmp(e->word, start, len) == 0)
-            return e->type;
+    switch (len) {
+        case 2:
+            if (start[0] == 'i' && start[1] == 'f') return TOKEN_IF;
+            if (start[0] == 'f' && start[1] == 'n') return TOKEN_FUNCTION;
+            if (start[0] == 'd' && start[1] == 'o') return TOKEN_DO;
+            if (start[0] == 'u' && start[1] == 'i') return TOKEN_UI;
+            return TOKEN_IDENTIFIER;
+        case 3:
+            switch (start[0]) {
+                case 'l': if (memcmp(start, "let", 3) == 0) return TOKEN_LET; break;
+                case 'v': if (memcmp(start, "var", 3) == 0) return TOKEN_VAR; break;
+                case 'f': if (memcmp(start, "for", 3) == 0) return TOKEN_FOR; break;
+                case 'e': if (memcmp(start, "end", 3) == 0) return TOKEN_END; break;
+                case 'i': if (memcmp(start, "int", 3) == 0) return TOKEN_INT; break;
+                case 'd': if (memcmp(start, "def", 3) == 0) return TOKEN_FUNCTION; break;
+                case 'n':
+                    if (memcmp(start, "new", 3) == 0) return TOKEN_NEW;
+                    if (memcmp(start, "nil", 3) == 0) return TOKEN_NULL;
+                    break;
+                case 't': if (memcmp(start, "try", 3) == 0) return TOKEN_TRY; break;
+                case 'w': if (memcmp(start, "why", 3) == 0) return TOKEN_WHY; break;
+                case 'c': if (memcmp(start, "cpp", 3) == 0) return TOKEN_CPP; break;
+                default: break;
+            }
+            return TOKEN_IDENTIFIER;
+        case 4:
+            switch (start[0]) {
+                case 'e':
+                    if (memcmp(start, "else", 4) == 0) return TOKEN_ELSE;
+                    if (memcmp(start, "elif", 4) == 0) return TOKEN_ELIF;
+                    break;
+                case 't':
+                    if (memcmp(start, "true", 4) == 0) return TOKEN_TRUE;
+                    if (memcmp(start, "this", 4) == 0) return TOKEN_THIS;
+                    break;
+                case 'n': if (memcmp(start, "null", 4) == 0) return TOKEN_NULL; break;
+                case 'b': if (memcmp(start, "bool", 4) == 0) return TOKEN_BOOL; break;
+                case 'a': if (memcmp(start, "auto", 4) == 0) return TOKEN_AUTO; break;
+                case 'v': if (memcmp(start, "void", 4) == 0) return TOKEN_VOID; break;
+                case 'r': if (memcmp(start, "rust", 4) == 0) return TOKEN_RUST; break;
+                default: break;
+            }
+            return TOKEN_IDENTIFIER;
+        case 5:
+            switch (start[0]) {
+                case 'w': if (memcmp(start, "while", 5) == 0) return TOKEN_WHILE; break;
+                case 'f':
+                    if (memcmp(start, "false", 5) == 0) return TOKEN_FALSE;
+                    if (memcmp(start, "float", 5) == 0) return TOKEN_FLOAT;
+                    break;
+                case 'c':
+                    if (memcmp(start, "const", 5) == 0) return TOKEN_CONST;
+                    if (memcmp(start, "class", 5) == 0) return TOKEN_CLASS;
+                    if (memcmp(start, "catch", 5) == 0) return TOKEN_CATCH;
+                    break;
+                case 'b': if (memcmp(start, "break", 5) == 0) return TOKEN_BREAK; break;
+                case 't': if (memcmp(start, "throw", 5) == 0) return TOKEN_THROW; break;
+                case 'e': if (memcmp(start, "embed", 5) == 0) return TOKEN_EMBED; break;
+                case 's': if (memcmp(start, "super", 5) == 0) return TOKEN_SUPER; break;
+                case 'a':
+                    if (memcmp(start, "async", 5) == 0) return TOKEN_ASYNC;
+                    if (memcmp(start, "await", 5) == 0) return TOKEN_AWAIT;
+                    break;
+                case 'y': if (memcmp(start, "yield", 5) == 0) return TOKEN_YIELD; break;
+                default: break;
+            }
+            return TOKEN_IDENTIFIER;
+        case 6:
+            switch (start[0]) {
+                case 'r': if (memcmp(start, "return", 6) == 0) return TOKEN_RETURN; break;
+                case 's':
+                    if (memcmp(start, "string", 6) == 0) return TOKEN_STRING;
+                    if (memcmp(start, "static", 6) == 0) return TOKEN_STATIC;
+                    break;
+                case 'i': if (memcmp(start, "import", 6) == 0) return TOKEN_IMPORT; break;
+                case 'p':
+                    if (memcmp(start, "public", 6) == 0) return TOKEN_PUBLIC;
+                    if (memcmp(start, "python", 6) == 0) return TOKEN_PYTHON;
+                    break;
+                default: break;
+            }
+            return TOKEN_IDENTIFIER;
+        case 7:
+            if (start[0] == 'e' && memcmp(start, "extends", 7) == 0) return TOKEN_EXTENDS;
+            if (start[0] == 'f' && memcmp(start, "finally", 7) == 0) return TOKEN_FINALLY;
+            if (start[0] == 'p' && memcmp(start, "private", 7) == 0) return TOKEN_PRIVATE;
+            return TOKEN_IDENTIFIER;
+        case 8:
+            if (start[0] == 'f' && memcmp(start, "function", 8) == 0) return TOKEN_FUNCTION;
+            if (start[0] == 'c' && memcmp(start, "continue", 8) == 0) return TOKEN_CONTINUE;
+            if (start[0] == 'e' && memcmp(start, "endembed", 8) == 0) return TOKEN_ENDEMBED;
+            return TOKEN_IDENTIFIER;
+        case 9:
+            if (start[0] == 'p' && memcmp(start, "protected", 9) == 0) return TOKEN_PROTECTED;
+            return TOKEN_IDENTIFIER;
+        case 10:
+            if (start[0] == 'i' && memcmp(start, "implements", 10) == 0) return TOKEN_IMPLEMENTS;
+            if (start[0] == 'j' && memcmp(start, "javascript", 10) == 0) return TOKEN_JAVASCRIPT;
+            return TOKEN_IDENTIFIER;
+        default:
+            (void)kw_table;
+            return TOKEN_IDENTIFIER;
     }
-    return TOKEN_IDENTIFIER;
 }
 
 /* ── Whitespace & Comment Skipping ─────────────────────────── */
@@ -362,9 +462,11 @@ static Token scan_string(Lexer *L) {
 
     /* NOTE: Emit TOKEN_STRING_LITERAL, not TOKEN_STRING.
        TOKEN_STRING is the "string" *type keyword* in the header. */
-    char *val = process_escapes(start, raw_len, L);
-    Token tok = make_token(TOKEN_STRING_LITERAL, val, start_line, start_col);
-    free(val);
+    Token tok;
+    tok.type   = TOKEN_STRING_LITERAL;
+    tok.value  = process_escapes(start, raw_len, L);
+    tok.line   = start_line;
+    tok.column = start_col;
     return tok;
 }
 
@@ -593,7 +695,8 @@ Token* lexer_tokenize(const char *source, int *token_count) {
     };
 
     TokenArray arr;
-    token_array_init(&arr);
+    size_t src_len = strlen(source);
+    token_array_init(&arr, src_len / 4 + 64);
 
     while (peek(&L)) {
         /* Skip whitespace and comments first */

@@ -417,45 +417,35 @@ static void sb_free(StringBuilder *sb) {
 
 static void sb_append(StringBuilder *sb, const char *fmt, ...) {
     if (!sb || !fmt) return;
-    
     va_list args;
     va_start(args, fmt);
-    
+    size_t avail = sb->capacity - sb->size;
     va_list args_copy;
     va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, fmt, args_copy);
+    int needed = vsnprintf(sb->buffer + sb->size, avail, fmt, args_copy);
     va_end(args_copy);
-    
-    if (needed < 0) {
+    if (needed < 0) { va_end(args); return; }
+    if ((size_t)needed < avail) {
+        sb->size += (size_t)needed;
         va_end(args);
         return;
     }
-    
     while (sb->size + (size_t)needed + 1 > sb->capacity) {
         size_t new_cap = sb->capacity * 2;
-        if (new_cap <= sb->capacity) {
-            /* Overflow detected */
-            va_end(args);
-            return;
-        }
+        if (new_cap <= sb->capacity) { va_end(args); return; }
         sb->capacity = new_cap;
         char *new_buffer = realloc(sb->buffer, sb->capacity);
-        if (!new_buffer) {
-            va_end(args);
-            return;
-        }
+        if (!new_buffer) { va_end(args); return; }
         sb->buffer = new_buffer;
     }
-    
-    vsnprintf(sb->buffer + sb->size, needed + 1, fmt, args);
+    vsnprintf(sb->buffer + sb->size, (size_t)needed + 1, fmt, args);
     sb->size += (size_t)needed;
     va_end(args);
 }
 
 static char* sb_to_string(StringBuilder *sb) {
     if (!sb) return NULL;
-    char *result = strdup(sb->buffer);
-    free(sb->buffer);
+    char *result = sb->buffer;
     free(sb);
     return result;
 }
@@ -3320,13 +3310,22 @@ int codegen_reject_unsupported(ASTNode *n, const char *lang) {
                 lang);
         return 1;
     }
-    if (codegen_reject_unsupported(n->body, lang) ||
-        codegen_reject_unsupported(n->left, lang) ||
-        codegen_reject_unsupported(n->right, lang))
+    if (codegen_reject_unsupported(n->left, lang) ||
+        codegen_reject_unsupported(n->right, lang) ||
+        codegen_reject_unsupported(n->condition, lang))
         return 1;
-    for (int i = 0; i < n->child_count; i++)
-        if (codegen_reject_unsupported(n->children[i], lang))
-            return 1;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (codegen_reject_unsupported(n->children[i], lang))
+                return 1;
+        if (n->body && n->children[0] != n->body)
+            if (codegen_reject_unsupported(n->body, lang))
+                return 1;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (codegen_reject_unsupported(s, lang))
+                return 1;
+    }
     return 0;
 }
 

@@ -41,48 +41,35 @@ static StringBuilder* sb_create() {
 
 static void sb_append(StringBuilder *sb, const char *fmt, ...) {
     if (!sb || !fmt) return;
-    
     va_list args;
     va_start(args, fmt);
-    
-    // Calculate needed space
+    size_t avail = sb->capacity - sb->size;
     va_list args_copy;
     va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, fmt, args_copy);
+    int needed = vsnprintf(sb->buffer + sb->size, avail, fmt, args_copy);
     va_end(args_copy);
-    
-    if (needed < 0) {
+    if (needed < 0) { va_end(args); return; }
+    if ((size_t)needed < avail) {
+        sb->size += (size_t)needed;
         va_end(args);
         return;
     }
-    
-    // Resize if necessary (guard against capacity overflow)
     while (sb->size + (size_t)needed + 1 > sb->capacity) {
         size_t new_cap = sb->capacity * 2;
-        if (new_cap <= sb->capacity) {
-            /* Overflow detected */
-            va_end(args);
-            return;
-        }
+        if (new_cap <= sb->capacity) { va_end(args); return; }
         sb->capacity = new_cap;
         char *new_buffer = realloc(sb->buffer, sb->capacity);
-        if (!new_buffer) {
-            va_end(args);
-            return;
-        }
+        if (!new_buffer) { va_end(args); return; }
         sb->buffer = new_buffer;
     }
-    
-    // Append
-    vsnprintf(sb->buffer + sb->size, needed + 1, fmt, args);
+    vsnprintf(sb->buffer + sb->size, (size_t)needed + 1, fmt, args);
     sb->size += (size_t)needed;
     va_end(args);
 }
 
 static char* sb_to_string(StringBuilder *sb) {
     if (!sb) return NULL;
-    char *result = strdup(sb->buffer);
-    free(sb->buffer);
+    char *result = sb->buffer;
     free(sb);
     return result;
 }
@@ -133,8 +120,53 @@ static void optimize_constant_folding(ASTNode *node);
 static ASTNode *g_program_ast = NULL;
 static int g_loop_seq = 0;
 
+static ASTNode **g_fn_hash = NULL;
+static int g_fn_hash_cap = 0;
+
+static unsigned fn_hash_str(const char *s) {
+    unsigned h = 2166136261U;
+    while (*s) h = (h ^ (unsigned char)*s++) * 16777619U;
+    return h;
+}
+
+static void fn_hash_rebuild(ASTNode *ast) {
+    free(g_fn_hash);
+    g_fn_hash = NULL;
+    g_fn_hash_cap = 0;
+    if (!ast) return;
+    ASTNode *first = ast->body ? ast->body
+                   : (ast->children && ast->child_count > 0 ? ast->children[0] : ast->left);
+    int count = 0;
+    for (ASTNode *s = first; s; s = s->next)
+        if (s->type == AST_FUNCTION_DECL && s->value) count++;
+    if (count == 0) return;
+    int cap = 16;
+    while (cap < count * 2) cap *= 2;
+    g_fn_hash = calloc((size_t)cap, sizeof(ASTNode *));
+    if (!g_fn_hash) return;
+    g_fn_hash_cap = cap;
+    for (ASTNode *s = first; s; s = s->next) {
+        if (s->type != AST_FUNCTION_DECL || !s->value) continue;
+        unsigned h = fn_hash_str(s->value) & (unsigned)(cap - 1);
+        while (g_fn_hash[h]) {
+            if (strcmp(g_fn_hash[h]->value, s->value) == 0) break;
+            h = (h + 1) & (unsigned)(cap - 1);
+        }
+        g_fn_hash[h] = s;
+    }
+}
+
 static ASTNode *find_fn_decl(const char *name) {
-    if (!g_program_ast || !name) return NULL;
+    if (!name) return NULL;
+    if (g_fn_hash && g_fn_hash_cap > 0) {
+        unsigned h = fn_hash_str(name) & (unsigned)(g_fn_hash_cap - 1);
+        while (g_fn_hash[h]) {
+            if (strcmp(g_fn_hash[h]->value, name) == 0) return g_fn_hash[h];
+            h = (h + 1) & (unsigned)(g_fn_hash_cap - 1);
+        }
+        return NULL;
+    }
+    if (!g_program_ast) return NULL;
     for (ASTNode *s = g_program_ast->body ? g_program_ast->body
                       : (g_program_ast->children && g_program_ast->child_count > 0
                          ? g_program_ast->children[0] : g_program_ast->left);
@@ -178,10 +210,16 @@ static int contains_why(ASTNode *node) {
     if (!node) return 0;
     if (node->type == AST_WHY_EXPR) return 1;
     if (contains_why(node->left) || contains_why(node->right) ||
-        contains_why(node->condition) || contains_why(node->body) ||
-        contains_why(node->next)) return 1;
-    for (int i = 0; i < node->child_count; i++)
-        if (contains_why(node->children[i])) return 1;
+        contains_why(node->condition)) return 1;
+    if (node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++)
+            if (contains_why(node->children[i])) return 1;
+        if (node->body && node->children[0] != node->body)
+            if (contains_why(node->body)) return 1;
+    } else if (node->body) {
+        for (ASTNode *s = node->body; s; s = s->next)
+            if (contains_why(s)) return 1;
+    }
     return 0;
 }
 
@@ -304,13 +342,19 @@ static void optimize_constant_folding(ASTNode *node) {
             }
         }
     } else {
-        for (int i = 0; i < node->child_count; i++) {
-            optimize_constant_folding(node->children[i]);
-        }
         if (node->left) optimize_constant_folding(node->left);
         if (node->right) optimize_constant_folding(node->right);
         if (node->condition) optimize_constant_folding(node->condition);
-        if (node->body) optimize_constant_folding(node->body);
+        if (node->child_count > 0) {
+            for (int i = 0; i < node->child_count; i++) {
+                optimize_constant_folding(node->children[i]);
+            }
+            if (node->body && node->children[0] != node->body)
+                optimize_constant_folding(node->body);
+        } else if (node->body) {
+            for (ASTNode *s = node->body; s; s = s->next)
+                optimize_constant_folding(s);
+        }
     }
 }
 
@@ -325,9 +369,17 @@ void optimize_c_output(ASTNode *node) {
 
 /* Helper to generate indentation */
 static void indent_code(StringBuilder *sb, int level) {
-    for (int i = 0; i < level; i++) {
-        sb_append(sb, "    ");
+    if (!sb || level <= 0) return;
+    size_t spaces = (size_t)level * 4;
+    while (sb->size + spaces + 1 > sb->capacity) {
+        sb->capacity *= 2;
+        char *nb = realloc(sb->buffer, sb->capacity);
+        if (!nb) return;
+        sb->buffer = nb;
     }
+    memset(sb->buffer + sb->size, ' ', spaces);
+    sb->size += spaces;
+    sb->buffer[sb->size] = '\0';
 }
 
 static ASTNode* block_first(ASTNode *node) {
@@ -2196,13 +2248,19 @@ static bool ast_uses_sys_builtin(ASTNode *n) {
          !strcmp(n->value, "list_dir") || !strcmp(n->value, "remove") ||
          !strcmp(n->value, "rename") || !strcmp(n->value, "chmod")))
         return true;
-    if (ast_uses_sys_builtin(n->body) || ast_uses_sys_builtin(n->left) ||
-        ast_uses_sys_builtin(n->right) || ast_uses_sys_builtin(n->condition) ||
-        ast_uses_sys_builtin(n->next))
+    if (ast_uses_sys_builtin(n->left) || ast_uses_sys_builtin(n->right) ||
+        ast_uses_sys_builtin(n->condition))
         return true;
-    for (int i = 0; i < n->child_count; i++)
-        if (ast_uses_sys_builtin(n->children[i]))
-            return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_sys_builtin(n->children[i]))
+                return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_sys_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_sys_builtin(s)) return true;
+    }
     return false;
 }
 
@@ -2224,12 +2282,17 @@ static void classes_collect(ASTNode *node) {
         }
         g_classes[g_class_count++] = node;
     }
-    classes_collect(node->body);
     classes_collect(node->left);
     classes_collect(node->right);
-    classes_collect(node->next);
-    for (int i = 0; i < node->child_count; i++)
-        classes_collect(node->children[i]);
+    if (node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++)
+            classes_collect(node->children[i]);
+        if (node->body && node->children[0] != node->body)
+            classes_collect(node->body);
+    } else if (node->body) {
+        for (ASTNode *s = node->body; s; s = s->next)
+            classes_collect(s);
+    }
 }
 
 static ASTNode* class_lookup(const char *name) {
@@ -2259,19 +2322,26 @@ static const char *ast_c_backend_unsupported(ASTNode *node) {
         const char *unsupported = c_backend_unsupported_builtin(node->value);
         if (unsupported) return unsupported;
     }
-    const char *unsupported = ast_c_backend_unsupported(node->body);
-    if (unsupported) return unsupported;
-    unsupported = ast_c_backend_unsupported(node->left);
+    const char *unsupported = ast_c_backend_unsupported(node->left);
     if (unsupported) return unsupported;
     unsupported = ast_c_backend_unsupported(node->right);
     if (unsupported) return unsupported;
     unsupported = ast_c_backend_unsupported(node->condition);
     if (unsupported) return unsupported;
-    unsupported = ast_c_backend_unsupported(node->next);
-    if (unsupported) return unsupported;
-    for (int i = 0; i < node->child_count; i++) {
-        unsupported = ast_c_backend_unsupported(node->children[i]);
-        if (unsupported) return unsupported;
+    if (node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++) {
+            unsupported = ast_c_backend_unsupported(node->children[i]);
+            if (unsupported) return unsupported;
+        }
+        if (node->body && node->children[0] != node->body) {
+            unsupported = ast_c_backend_unsupported(node->body);
+            if (unsupported) return unsupported;
+        }
+    } else if (node->body) {
+        for (ASTNode *s = node->body; s; s = s->next) {
+            unsupported = ast_c_backend_unsupported(s);
+            if (unsupported) return unsupported;
+        }
     }
     return NULL;
 }
@@ -2291,6 +2361,7 @@ static char* generate_c_code(ASTNode *ast) {
 
     optimize_c_output(ast);
     g_program_ast = ast;
+    fn_hash_rebuild(ast);
 
     sb_append(sb, "/*\n * Generated by SUB Language Compiler\n * C99 Compliant Output\n */\n\n");
     sb_append(sb, "/* Standard Library Headers */\n");
@@ -2934,6 +3005,7 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "    return EXIT_SUCCESS;\n");
     sb_append(sb, "}\n");
     g_program_ast = NULL;
+    fn_hash_rebuild(NULL);
     
     return sb_to_string(sb);
 }

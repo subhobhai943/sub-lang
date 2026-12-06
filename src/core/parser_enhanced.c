@@ -111,15 +111,17 @@ static ASTNode* create_node(ASTNodeType type, const Token *tok, const char *valu
 
 static bool add_child(ASTNode *parent, ASTNode *child) {
     if (!parent || !child) return false;
-    int next_count = parent->child_count + 1;
-    ASTNode **next = realloc(parent->children, sizeof(ASTNode*) * next_count);
-    if (!next) {
-        fprintf(stderr, "Error: Failed to grow AST children\n");
-        return false;
+    if (parent->child_count >= parent->child_cap) {
+        int new_cap = parent->child_cap ? parent->child_cap * 2 : 4;
+        ASTNode **next = realloc(parent->children, sizeof(ASTNode*) * (size_t)new_cap);
+        if (!next) {
+            fprintf(stderr, "Error: Failed to grow AST children\n");
+            return false;
+        }
+        parent->children = next;
+        parent->child_cap = new_cap;
     }
-    parent->children = next;
-    parent->children[parent->child_count] = child;
-    parent->child_count = next_count;
+    parent->children[parent->child_count++] = child;
     return true;
 }
 

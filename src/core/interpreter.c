@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "interpreter.h"
+#include "vm.h"
 #include "module.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -175,10 +176,17 @@ static int ast_contains_why(ASTNode *node) {
     if (!node) return 0;
     if (node->type == AST_WHY_EXPR) return 1;
     if (ast_contains_why(node->left) || ast_contains_why(node->right) ||
-        ast_contains_why(node->condition) || ast_contains_why(node->body) ||
-        ast_contains_why(node->next)) return 1;
-    for (int i = 0; i < node->child_count; i++)
-        if (ast_contains_why(node->children[i])) return 1;
+        ast_contains_why(node->condition)) return 1;
+    if (node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++)
+            if (ast_contains_why(node->children[i])) return 1;
+        if (node->body && node->children[0] != node->body) {
+            if (ast_contains_why(node->body)) return 1;
+        }
+    } else if (node->body) {
+        for (ASTNode *s = node->body; s; s = s->next)
+            if (ast_contains_why(s)) return 1;
+    }
     return 0;
 }
 
@@ -3672,13 +3680,147 @@ int interpret_file(const char *path) {
         fprintf(stderr, "Warning: semantic analysis reported issues (continuing)\n");
     }
 
-    Env *global = env_new(NULL);
-    SubVal top = eval(ast, global);
-    val_free(top);
-    env_free(global);
+    int vm_rc = 0;
+    if (!vm_try_execute(ast, &vm_rc)) {
+        Env *global = env_new(NULL);
+        SubVal top = eval(ast, global);
+        val_free(top);
+        env_free(global);
+        vm_rc = g_runtime_aborted ? 1 : 0;
+    }
 
     parser_free_ast(ast);
     lexer_free_tokens(toks, ntok);
     free(src);
-    return 0;
+    return vm_rc;
 }
+
+/* ================================================================
+   Bytecode VM Runtime Bridge
+   ================================================================ */
+
+void   interp_val_free(SubVal v)                          { val_free(v); }
+SubVal interp_val_copy(SubVal v)                          { return val_copy(v); }
+SubVal interp_make_array(void)                            { return make_array_val(); }
+SubVal interp_make_object(void)                           { return make_object_val(); }
+void   interp_array_push(SubArray *arr, SubVal item)      { array_push(arr, item); }
+SubVal interp_array_pop(SubArray *arr)                    { return array_pop(arr); }
+void   interp_object_set(SubObject *obj, const char *k, SubVal v) { object_set(obj, k, v); }
+SubVal interp_object_get(SubObject *obj, const char *k)   { return object_get(obj, k); }
+SubVal interp_val_to_str(SubVal v)                        { return val_to_str(v); }
+void   interp_print_val(SubVal v)                         { print_val(v); }
+int    interp_is_truthy(SubVal v)                         { return is_truthy(v); }
+int    interp_values_equal(SubVal a, SubVal b)            { return values_equal(a, b); }
+SubVal interp_to_number(SubVal v)                         { return to_number(v); }
+void   interp_runtime_error_msg(const char *msg)          { runtime_error("%s", msg ? msg : "runtime error"); }
+
+SubVal interp_call_builtin_vals(const char *name, SubVal *args, int argc) {
+    Env *env = env_new(NULL);
+    ASTNode call;
+    memset(&call, 0, sizeof(call));
+    call.type = AST_CALL_EXPR;
+    call.value = (char *)name;
+    call.child_count = argc;
+
+    ASTNode arg_nodes[16];
+    ASTNode *arg_ptrs[16];
+    ASTNode *dyn_nodes = NULL;
+    ASTNode **dyn_ptrs = NULL;
+    char names_buf[16][16];
+
+    ASTNode *nodes = arg_nodes;
+    ASTNode **ptrs = arg_ptrs;
+    if (argc > 16) {
+        dyn_nodes = calloc((size_t)argc, sizeof(ASTNode));
+        dyn_ptrs  = malloc((size_t)argc * sizeof(ASTNode *));
+        nodes = dyn_nodes;
+        ptrs  = dyn_ptrs;
+    }
+
+    for (int i = 0; i < argc; i++) {
+        char nm[24];
+        snprintf(nm, sizeof(nm), "__a%d", i);
+        env_define(env, nm, args[i]);
+        memset(&nodes[i], 0, sizeof(ASTNode));
+        nodes[i].type = AST_IDENTIFIER;
+        nodes[i].resolved_slot = -1;
+        if (argc <= 16) {
+            memcpy(names_buf[i], nm, strlen(nm) + 1);
+            nodes[i].value = names_buf[i];
+        } else {
+            nodes[i].value = strdup(nm);
+        }
+        ptrs[i] = &nodes[i];
+    }
+    call.children = ptrs;
+
+    SubVal res = eval_call_expr(&call, env);
+
+    if (argc > 16) {
+        for (int i = 0; i < argc; i++) free(dyn_nodes[i].value);
+        free(dyn_nodes);
+        free(dyn_ptrs);
+    }
+    env_free(env);
+    return res;
+}
+
+SubVal interp_call_method_vals(SubVal receiver, const char *method,
+                               SubVal *args, int argc) {
+    Env *env = env_new(NULL);
+    ASTNode call;
+    memset(&call, 0, sizeof(call));
+    call.type = AST_CALL_EXPR;
+    call.child_count = argc;
+
+    ASTNode arg_nodes[16];
+    ASTNode *arg_ptrs[16];
+    ASTNode *dyn_nodes = NULL;
+    ASTNode **dyn_ptrs = NULL;
+    char names_buf[16][16];
+
+    ASTNode *nodes = arg_nodes;
+    ASTNode **ptrs = arg_ptrs;
+    if (argc > 16) {
+        dyn_nodes = calloc((size_t)argc, sizeof(ASTNode));
+        dyn_ptrs  = malloc((size_t)argc * sizeof(ASTNode *));
+        nodes = dyn_nodes;
+        ptrs  = dyn_ptrs;
+    }
+
+    for (int i = 0; i < argc; i++) {
+        char nm[24];
+        snprintf(nm, sizeof(nm), "__a%d", i);
+        env_define(env, nm, args[i]);
+        memset(&nodes[i], 0, sizeof(ASTNode));
+        nodes[i].type = AST_IDENTIFIER;
+        nodes[i].resolved_slot = -1;
+        if (argc <= 16) {
+            memcpy(names_buf[i], nm, strlen(nm) + 1);
+            nodes[i].value = names_buf[i];
+        } else {
+            nodes[i].value = strdup(nm);
+        }
+        ptrs[i] = &nodes[i];
+    }
+    call.children = ptrs;
+
+    SubVal res = NULL_VAL;
+    if (receiver.type == VAL_STRING) {
+        res = eval_string_method(receiver.sv, method, &call, env);
+    } else if (receiver.type == VAL_ARRAY && receiver.arr) {
+        res = eval_array_method(receiver.arr, method, &call, env);
+    } else {
+        runtime_error("cannot call method '%s' on %s",
+                      method ? method : "(null)", type_name(receiver.type));
+    }
+
+    if (argc > 16) {
+        for (int i = 0; i < argc; i++) free(dyn_nodes[i].value);
+        free(dyn_nodes);
+        free(dyn_ptrs);
+    }
+    env_free(env);
+    return res;
+}
+

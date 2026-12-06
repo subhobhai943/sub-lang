@@ -25,6 +25,8 @@ static void semantic_report_error_with_col(const char *msg, int line, int col) {
 #define compile_error(msg, line) semantic_report_error(msg, line)
 #define compile_error_with_col(msg, line, col) semantic_report_error_with_col(msg, line, col)
 
+#define SEM_HASH_BUCKETS 1024
+
 // Symbol table entry (local) - enhanced with DataType
 typedef struct LocalSymbolEntry {
     char *name;
@@ -37,14 +39,23 @@ typedef struct LocalSymbolEntry {
     bool is_initialized;
     bool is_constant;
     bool is_function;
+    unsigned int bucket;
     struct LocalSymbolEntry *next;
+    struct LocalSymbolEntry *hash_next;
 } LocalSymbolEntry;
 
-// Symbol table (local) - enhanced version
+// Symbol table (local) - hash-indexed + scope-ordered chain
 typedef struct {
     LocalSymbolEntry *head;
+    LocalSymbolEntry *buckets[SEM_HASH_BUCKETS];
     int current_scope;
 } LocalSymbolTable;
+
+static unsigned int sem_hash(const char *s) {
+    unsigned int h = 2166136261U;
+    while (*s) h = (h ^ (unsigned char)*s++) * 16777619U;
+    return h & (SEM_HASH_BUCKETS - 1);
+}
 
 // Forward declaration
 static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table);
@@ -58,13 +69,11 @@ static LocalSymbolEntry* lookup_symbol_entry(LocalSymbolTable *table, const char
 // ========================================
 
 static LocalSymbolTable* create_symbol_table() {
-    LocalSymbolTable *table = malloc(sizeof(LocalSymbolTable));
+    LocalSymbolTable *table = calloc(1, sizeof(LocalSymbolTable));
     if (!table) {
         fprintf(stderr, "Semantic error: Failed to allocate symbol table\n");
         return NULL;
     }
-    table->head = NULL;
-    table->current_scope = 0;
     return table;
 }
 
@@ -98,16 +107,21 @@ static LocalSymbolEntry* add_symbol(LocalSymbolTable *table, const char *name, c
     entry->is_function = false;
     entry->next = table->head;
     table->head = entry;
+    unsigned int b = sem_hash(name);
+    entry->bucket = b;
+    entry->hash_next = table->buckets[b];
+    table->buckets[b] = entry;
     return entry;
 }
 
 static LocalSymbolEntry* lookup_symbol_entry(LocalSymbolTable *table, const char *name) {
-    LocalSymbolEntry *current = table->head;
+    if (!table || !name) return NULL;
+    LocalSymbolEntry *current = table->buckets[sem_hash(name)];
     while (current) {
         if (strcmp(current->name, name) == 0) {
             return current;
         }
-        current = current->next;
+        current = current->hash_next;
     }
     return NULL;
 }
@@ -134,17 +148,23 @@ static void enter_scope(LocalSymbolTable *table) {
     table->current_scope++;
 }
 
-/* Entries are added at the head of the chain, so at scope exit all entries of
-   the leaving scope form a contiguous prefix of the chain (deeper scopes are
-   always exited first). Removing them is therefore proportional to the number
-   of entries leaving the scope, not to the size of the whole table - the old
-   full-table walk made semantic analysis quadratic in the number of scopes. */
+/* Entries are pushed at the head of both the scope chain and their hash
+   bucket, and deeper scopes always exit first, so every leaving entry sits
+   at the head of its bucket and unlinks in O(1). */
 static void exit_scope(LocalSymbolTable *table) {
     if (!table) return;
     int scope = table->current_scope;
     while (table->head && table->head->scope_level == scope) {
         LocalSymbolEntry *to_remove = table->head;
         table->head = to_remove->next;
+        unsigned int b = to_remove->bucket;
+        if (table->buckets[b] == to_remove) {
+            table->buckets[b] = to_remove->hash_next;
+        } else {
+            LocalSymbolEntry *prev = table->buckets[b];
+            while (prev && prev->hash_next != to_remove) prev = prev->hash_next;
+            if (prev) prev->hash_next = to_remove->hash_next;
+        }
         free(to_remove->name);
         free(to_remove->type_str);
         free(to_remove->param_types);

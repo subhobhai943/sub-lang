@@ -9,6 +9,7 @@
 #include "module.h"
 #include "codegen_cpp.h"
 #include "codegen_infer.h"
+#include "native.h"
 #include "logo.h"
 #include "windows_compat.h"
 
@@ -370,37 +371,24 @@ int main(int argc, char *argv[]) {
     printf("\n\u2713 Compilation successful!\n");
     printf("\u2713 Output written to: %s\n", output_file);
     
-    // If it is a platform target that compiles to C under the hood, compile to machine code directly
-    if (target->kind == TARGET_KIND_PLATFORM && 
-        (target->platform == PLATFORM_LINUX || target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
-        /* Validate base_name and output_file contain no shell metacharacters to prevent command injection */
-        const char *check_names[] = { base_name, output_file, NULL };
-        for (int ci = 0; check_names[ci]; ci++) {
-            for (const char *p = check_names[ci]; *p; p++) {
-                if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.' && *p != '/') {
-                    fprintf(stderr, "Error: Output name contains unsafe characters: '%c'\n", *p);
-                    free(source); lexer_free_tokens(tokens, token_count); parser_free_ast(ast); free(output_code);
-                    return 1;
-                }
-            }
-        }
-        /* Reject path traversal (..) and absolute paths so output cannot
-           escape the intended directory. */
-        if (strstr(output_file, "..") != NULL || output_file[0] == '/') {
-            fprintf(stderr, "Error: Output name contains path traversal: '%s'\n", output_file);
+    // If it is a Linux platform target, compile directly to native machine code (zero GCC!)
+    if (target->kind == TARGET_KIND_PLATFORM && target->platform == PLATFORM_LINUX) {
+        if (strstr(base_name, "..") != NULL) {
+            fprintf(stderr, "Error: Output name contains path traversal: '%s'\n", base_name);
             free(source); lexer_free_tokens(tokens, token_count); parser_free_ast(ast); free(output_code);
             return 1;
         }
-        char compile_cmd[1024];
-        const char *bin_ext = (target->platform == PLATFORM_WINDOWS) ? ".exe" : "";
-        snprintf(compile_cmd, sizeof(compile_cmd), "gcc -O2 -o \"%s%s\" \"%s\"", base_name, bin_ext, output_file);
-        printf("\nCompiling intermediate C code to native machine code...\n");
-        int ret = system(compile_cmd);
-        if (ret == 0) {
-            printf("\u2705 Machine code compiled successfully: ./%s%s\n", base_name, bin_ext);
+        char why[256] = "";
+        printf("\nEmitting standalone native machine code (no C compiler)...\n");
+        if (native_compile(ast, base_name, why, sizeof(why)) == 0) {
+            printf("\u2705 Native machine code compiled directly: ./%s\n", base_name);
         } else {
-            fprintf(stderr, "Warning: gcc compilation failed. Make sure gcc is installed.\n");
+            fprintf(stderr, "Native compilation failed: %s\n", why);
         }
+    } else if (target->kind == TARGET_KIND_PLATFORM &&
+        (target->platform == PLATFORM_WINDOWS || target->platform == PLATFORM_MACOS)) {
+        printf("\nNext steps:\n");
+        printf("  Compile %s with your platform C compiler or use `subc` for direct native builds.\n", output_file);
     } else {
         // Print next steps for other targets, using the actual output
         // filename rather than the hardcoded literal in run_hint (BUG 7).

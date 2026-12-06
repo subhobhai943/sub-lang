@@ -104,6 +104,10 @@ typedef enum {
     RT_REMOVE,     /* rdi=path                    -> rax=0/1         */
     RT_RENAME,     /* rdi=from, rsi=to            -> rax=1           */
     RT_CHMOD,      /* rdi=path, rsi=mode          -> rax=1           */
+    RT_STRTOD,     /* rdi=ptr                     -> rax=f64 bits    */
+    RT_EXEC,       /* rdi=cmd                     -> rax=obj{code,out} */
+    RT_SHA256,     /* rdi=str                     -> rax=hex64 str   */
+    RT_NET_HTTP,   /* rdi=url, rsi=post_body(or 0)-> rax=body, rdx=len */
     RT_COUNT
 } RtId;
 

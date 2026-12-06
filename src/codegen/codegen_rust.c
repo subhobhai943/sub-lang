@@ -229,41 +229,47 @@ static void sb_append(StringBuilder *sb, const char *fmt, ...) {
     if (!sb || !fmt) return;
     va_list args;
     va_start(args, fmt);
+    size_t avail = sb->capacity - sb->size;
     va_list args_copy;
     va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, fmt, args_copy);
+    int needed = vsnprintf(sb->buffer + sb->size, avail, fmt, args_copy);
     va_end(args_copy);
-    if (needed < 0) {
+    if (needed < 0) { va_end(args); return; }
+    if ((size_t)needed < avail) {
+        sb->size += (size_t)needed;
         va_end(args);
         return;
     }
-    
-    while (sb->size + needed + 1 > sb->capacity) {
+    while (sb->size + (size_t)needed + 1 > sb->capacity) {
         sb->capacity *= 2;
         char *next = realloc(sb->buffer, sb->capacity);
-        if (!next) {
-            va_end(args);
-            return;
-        }
+        if (!next) { va_end(args); return; }
         sb->buffer = next;
     }
-    
-    vsnprintf(sb->buffer + sb->size, needed + 1, fmt, args);
-    sb->size += needed;
+    vsnprintf(sb->buffer + sb->size, (size_t)needed + 1, fmt, args);
+    sb->size += (size_t)needed;
     va_end(args);
 }
 
 static char* sb_to_string(StringBuilder *sb) {
     if (!sb) return NULL;
-    char *result = strdup(sb->buffer);
-    sb_free(sb);
+    char *result = sb->buffer;
+    free(sb);
     return result;
 }
 
 static void indent_code(StringBuilder *sb, int level) {
-    for (int i = 0; i < level; i++) {
-        sb_append(sb, "    ");
+    if (!sb || level <= 0) return;
+    size_t spaces = (size_t)level * 4;
+    while (sb->size + spaces + 1 > sb->capacity) {
+        sb->capacity *= 2;
+        char *nb = realloc(sb->buffer, sb->capacity);
+        if (!nb) return;
+        sb->buffer = nb;
     }
+    memset(sb->buffer + sb->size, ' ', spaces);
+    sb->size += spaces;
+    sb->buffer[sb->size] = '\0';
 }
 
 static char* escape_string_for_rust(const char *raw) {
@@ -327,11 +333,16 @@ static bool ast_contains_object(ASTNode *node) {
     if (node->left && ast_contains_object(node->left)) return true;
     if (node->right && ast_contains_object(node->right)) return true;
     if (node->condition && ast_contains_object(node->condition)) return true;
-    if (node->body && ast_contains_object(node->body)) return true;
-    if (node->next && ast_contains_object(node->next)) return true;
-    if (node->children) {
+    if (node->child_count > 0) {
         for (int i = 0; i < node->child_count; i++) {
             if (ast_contains_object(node->children[i])) return true;
+        }
+        if (node->body && node->children[0] != node->body) {
+            if (ast_contains_object(node->body)) return true;
+        }
+    } else if (node->body) {
+        for (ASTNode *s = node->body; s; s = s->next) {
+            if (ast_contains_object(s)) return true;
         }
     }
     return false;

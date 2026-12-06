@@ -24,10 +24,13 @@
 #include "../include/sub_compiler.h"
 
 #define GLOBALS_MAX 4096
+#define GLOBALS_HASH_SIZE 8192
 
 typedef struct {
     ASTNode *decls[GLOBALS_MAX];   /* the AST_VAR_DECL / AST_CONST_DECL nodes */
     int count;
+    unsigned short hash_first[GLOBALS_HASH_SIZE]; /* index+1 of first decl, 0=empty */
+    unsigned char is_first[GLOBALS_MAX];
 } Globals;
 
 /* Collect the top-level variable declarations of a program, in source order.

@@ -127,6 +127,26 @@ void e_mov_mem8_r(Buf *b, int base, int32_t disp, int src) {
     modrm_mem(b, src, base, disp);
 }
 
+void e_mov_mem16_r(Buf *b, int base, int32_t disp, int src) {
+    buf_u8(b, 0x66);
+    rex(b, 0, src, base);
+    buf_u8(b, 0x89);
+    modrm_mem(b, src, base, disp);
+}
+
+void e_mov_mem32_r(Buf *b, int base, int32_t disp, int src) {
+    rex(b, 0, src, base);
+    buf_u8(b, 0x89);
+    modrm_mem(b, src, base, disp);
+}
+
+void e_ror32_r_imm8(Buf *b, int dst, uint8_t n) {
+    rex(b, 0, 0, dst);
+    buf_u8(b, 0xC1);
+    modrm_rr(b, 1, dst);
+    buf_u8(b, n);
+}
+
 void e_movzx_r_r8(Buf *b, int dst, int src) {
     rex(b, 1, dst, src);
     buf_u8(b, 0x0F); buf_u8(b, 0xB6);
