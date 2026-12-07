@@ -9,11 +9,40 @@ CC = gcc
 CFLAGS = -Wall -Wextra -std=gnu11 -O2 -Isrc/include -Isrc/core -Isrc/codegen -Isrc/native -I.
 LDFLAGS = -lm
 
+# Portable baseline CPU target flags. Release binaries built on modern CI
+# runners (e.g. x86-64-v3 / AVX2 / AVX-512 servers or newer macOS hosts) must
+# run on older user hardware without SIGILL or OS-version mismatches. Callers
+# who want a host-tuned local build can override via `make ARCH_CFLAGS=...`.
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+CC_TARGET := $(shell $(CC) -dumpmachine 2>/dev/null)
+TARGET_ARCH := $(if $(CC_TARGET),$(CC_TARGET),$(UNAME_M))
+IS_DARWIN := $(if $(findstring darwin,$(CC_TARGET)),yes,$(if $(CC_TARGET),,$(if $(filter Darwin,$(UNAME_S)),yes,)))
+
+ifeq ($(origin ARCH_CFLAGS), undefined)
+    ifneq (,$(filter x86_64% amd64%,$(TARGET_ARCH)))
+        ARCH_CFLAGS = -march=x86-64 -mtune=generic
+        ifeq ($(IS_DARWIN),yes)
+            ARCH_CFLAGS += -mmacosx-version-min=10.15
+        endif
+    else ifneq (,$(filter aarch64% arm64%,$(TARGET_ARCH)))
+        ifeq ($(IS_DARWIN),yes)
+            ARCH_CFLAGS = -mmacosx-version-min=11.0
+        else
+            ARCH_CFLAGS = -march=armv8-a -mtune=generic
+        endif
+    else ifneq (,$(filter i386% i486% i586% i686%,$(TARGET_ARCH)))
+        ARCH_CFLAGS = -march=i686 -mtune=generic
+    else
+        ARCH_CFLAGS =
+    endif
+endif
+
 # Extra flags for callers who want to add to the build rather than replace it.
 # CI uses `make EXTRA_CFLAGS=-Werror` so it never has to restate the include
 # paths - restating them meant adding a source directory silently broke the
 # warnings job while the ordinary build kept working.
-CFLAGS += $(EXTRA_CFLAGS)
+CFLAGS += $(ARCH_CFLAGS) $(EXTRA_CFLAGS)
 
 # Retargetable multi-architecture native backends (zero GCC/as/ld required):
 # Linux/Android static ELF (x86-64, AArch64, ARM32, RISC-V 64/32, x86-32)
@@ -38,8 +67,6 @@ INTERP_TARGET = subi
 # Platform detection. Checks the compiler target first, not `uname`, so a
 # cross build (e.g. x86_64-w64-mingw32-gcc on Linux) picks up the right
 # define and .exe names instead of inheriting the host's Linux settings.
-UNAME_S := $(shell uname -s)
-CC_TARGET := $(shell $(CC) -dumpmachine 2>/dev/null)
 ifneq (,$(findstring mingw,$(CC_TARGET)))
     CFLAGS += -DWINDOWS
     LDFLAGS += -static

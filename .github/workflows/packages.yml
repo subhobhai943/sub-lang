@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             arch: x86_64
             deb_arch: amd64
             rpm_arch: x86_64
@@ -60,6 +60,19 @@ jobs:
         run: |
           make clean
           installer/linux/build-deb.sh "${{ inputs.version }}" "${{ matrix.deb_arch }}" dist
+
+      - name: Verify portable baseline x86-64 instructions
+        if: matrix.arch == 'x86_64'
+        run: |
+          BAD=$(objdump -d src/compilers/*.o src/core/*.o src/codegen/*.o src/native/*.o \
+            | grep -vE '^[0-9a-f]+ <' \
+            | grep -E '\b(ymm[0-9]+|zmm[0-9]+|vmov[a-z0-9]*|vpadd[a-z0-9]*|vpxor[a-z0-9]*|vfmadd[a-z0-9]*|tzcnt|lzcnt|popcnt|shlx|shrx|sarx|mulx|andn|bextr|blsi|blsr|pext|pdep|roundsd|roundss)\b' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Non-baseline x86-64 instructions found in package objects:"
+            echo "$BAD" | head -20
+            exit 1
+          fi
+          echo "Verified: all x86-64 package objects use portable baseline instructions."
 
       - name: Lint the .deb
         # Errors and warnings both fail: the two this first caught were a
