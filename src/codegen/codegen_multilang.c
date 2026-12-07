@@ -6188,7 +6188,7 @@ static void generate_expr_go(StringBuilder *sb, ASTNode *node) {
                 }
             }
             if (is_print_builtin(func_name)) {
-                sb_append(sb, "fmt.Println(");
+                sb_append(sb, "subfmt.Println(");
                 for (int i = 0; i < node->child_count; i++) {
                     if (i > 0) sb_append(sb, ", ");
                     if (node->children)
@@ -6684,7 +6684,7 @@ char* codegen_go(ASTNode *ast, const char *source) {
     bool needs_io      = needs_net;
     /* _sub_net_raw uses strings.HasPrefix, so the net helpers need it too */
     needs_strings = needs_strings || needs_net;
-    needs_fmt = true;             /* _sub_str always uses fmt.Sprint */
+    needs_fmt = true;             /* _sub_str always uses subfmt.Sprint */
     int  import_count   = (needs_fmt ? 1 : 0) + (needs_math ? 1 : 0) +
                           (needs_strings ? 1 : 0) + (needs_os ? 1 : 0) +
                           (needs_strconv ? 1 : 0) +
@@ -6695,7 +6695,7 @@ char* codegen_go(ASTNode *ast, const char *source) {
                   needs_os ? "os" : "strings");
     } else if (import_count > 1) {
         sb_append(sb, "import (\n");
-        if (needs_fmt)     sb_append(sb, "\t\"fmt\"\n");
+        if (needs_fmt)     sb_append(sb, "\tsubfmt \"fmt\"\n");
         if (needs_math)    sb_append(sb, "\t\"math\"\n");
         if (needs_os)      sb_append(sb, "\t\"os\"\n");
         if (needs_strconv) sb_append(sb, "\t\"strconv\"\n");
@@ -6711,7 +6711,7 @@ char* codegen_go(ASTNode *ast, const char *source) {
     sb_append(sb, "func _sub_idx[T any](a *[]T, i int64) int64 {\n");
     sb_append(sb, "\tif i < 0 {\n\t\ti += int64(len(*a))\n\t}   // a[-1] is the last\n");
     sb_append(sb, "\tif a == nil || i < 0 || i >= int64(len(*a)) {\n");
-    sb_append(sb, "\t\tfmt.Fprintf(os.Stderr, \"RuntimeError: array index %%d "
+    sb_append(sb, "\t\tsubfmt.Fprintf(os.Stderr, \"RuntimeError: array index %%d "
                   "out of bounds [0, %%d)\\n\", i, len(*a))\n");
     sb_append(sb, "\t\tos.Exit(70)\n\t}\n\treturn i\n}\n\n");
     sb_append(sb, "func _sub_at[T any](a *[]T, i int64) T "
@@ -6736,12 +6736,12 @@ char* codegen_go(ASTNode *ast, const char *source) {
                   "{ return strconv.FormatFloat(d, 'g', 6, 64) }\n\n");
     sb_append(sb, "func _sub_str(v interface{}) string {\n");
     sb_append(sb, "\tif d, ok := v.(float64); ok {\n\t\treturn _sub_fmt(d)\n\t}\n");
-    sb_append(sb, "\treturn fmt.Sprint(v)\n}\n\n");
+    sb_append(sb, "\treturn subfmt.Sprint(v)\n}\n\n");
 
     /* Both the array helpers and integer division report runtime errors, so
        this is unconditional and os is always imported. */
     sb_append(sb, "func _sub_die(msg string) {\n");
-    sb_append(sb, "\tfmt.Fprintln(os.Stderr, \"RuntimeError: \"+msg)\n");
+    sb_append(sb, "\tsubfmt.Fprintln(os.Stderr, \"RuntimeError: \"+msg)\n");
     sb_append(sb, "\tos.Exit(70)\n}\n\n");
     if (needs_net) {
         /* Networking builtins over net/http, the standard library's client.
@@ -6808,7 +6808,7 @@ char* codegen_go(ASTNode *ast, const char *source) {
         sb_append(sb, "	n := int64(len(s))\n");
         sb_append(sb, "	if idx < 0 { idx += n }\n");
         sb_append(sb, "	if idx < 0 || idx >= n {\n");
-        sb_append(sb, "		_sub_die(fmt.Sprintf(\"char_at(%%d) out of range [0, %%d)\", idx, n))\n");
+        sb_append(sb, "		_sub_die(subfmt.Sprintf(\"char_at(%%d) out of range [0, %%d)\", idx, n))\n");
         sb_append(sb, "	}\n");
         sb_append(sb, "	return string(s[idx])\n");
         sb_append(sb, "}\n");

@@ -47,9 +47,11 @@ jobs:
       - name: Verify portable baseline x86-64 instructions
         shell: msys2 {0}
         run: |
+          # TZCNT/LZCNT share their F3-prefixed encodings with baseline
+          # BSF/BSR; objdump may print the newer mnemonic for compatible code.
           BAD=$(objdump -d src/compilers/*.o src/core/*.o src/codegen/*.o src/native/*.o \
             | grep -vE '^[0-9a-f]+ <' \
-            | grep -E '\b(ymm[0-9]+|zmm[0-9]+|vmov[a-z0-9]*|vpadd[a-z0-9]*|vpxor[a-z0-9]*|vfmadd[a-z0-9]*|tzcnt|lzcnt|popcnt|shlx|shrx|sarx|mulx|andn|bextr|blsi|blsr|pext|pdep|roundsd|roundss)\b' || true)
+            | grep -E '\b(ymm[0-9]+|zmm[0-9]+|vmov[a-z0-9]*|vpadd[a-z0-9]*|vpxor[a-z0-9]*|vfmadd[a-z0-9]*|popcnt|shlx|shrx|sarx|mulx|andn|bextr|blsi|blsr|pext|pdep|roundsd|roundss)\b' || true)
           if [ -n "$BAD" ]; then
             echo "::error::Non-baseline x86-64 instructions found in Windows release objects:"
             echo "$BAD" | head -20
