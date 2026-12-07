@@ -16,7 +16,7 @@ import "math"
 fn sorted_float(a) {
     let out = []
     for v in a {
-        push(out, v)
+        push(out, 0.0 + v)
     }
     let i = 1
     while i < len(out) {
@@ -179,8 +179,10 @@ fn normalize_float(a) {
     let lo = min_float(a)
     let span = max_float(a) - lo
     if span == 0.0 {
-        for v in a {
+        let i = 0
+        while i < len(a) {
             push(out, 0.0)
+            i = i + 1
         }
         return out
     }
@@ -199,8 +201,10 @@ fn z_scores_float(a) {
     let m = mean_float(a)
     let sd = std_dev_float(a)
     if sd == 0.0 {
-        for v in a {
+        let i = 0
+        while i < len(a) {
             push(out, 0.0)
+            i = i + 1
         }
         return out
     }

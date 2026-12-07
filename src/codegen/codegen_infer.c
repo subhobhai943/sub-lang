@@ -1159,6 +1159,60 @@ static void elem_from_pass_through(ASTNode *n, const char *pname, DataType *acc,
     elem_from_pass_through(n->next, pname, acc, seen);
 }
 
+/* Infer what `pname` holds directly from `pname[i]` uses inside binary
+   expressions (e.g. `0.0 + a[0]`), function calls, and typed returns. */
+static int is_index_of(ASTNode *n, const char *pname) {
+    return n && n->type == AST_ARRAY_ACCESS && n->left &&
+           n->left->type == AST_IDENTIFIER && n->left->value &&
+           strcmp(n->left->value, pname) == 0;
+}
+
+static void elem_from_index_usage(ASTNode *n, ASTNode *fn, const char *pname,
+                                  DataType *acc, AstSet *seen) {
+    WALK_ENTER(seen, n);
+    if (n->type == AST_FUNCTION_DECL || n->type == AST_ARROW_FUNCTION)
+        return;
+
+    if (n->type == AST_BINARY_EXPR && n->value) {
+        int l_idx = is_index_of(n->left, pname);
+        int r_idx = is_index_of(n->right, pname);
+        if (l_idx || r_idx) {
+            ASTNode *other = l_idx ? n->right : n->left;
+            DataType ot = infer_expr_type(other);
+            if (strcmp(n->value, "+") == 0 && ot == TYPE_STRING)
+                *acc = type_merge(*acc, TYPE_STRING);
+            else if (ot != TYPE_UNKNOWN && ot != TYPE_BOOL && ot != TYPE_NULL)
+                *acc = type_merge(*acc, ot);
+        }
+    }
+
+    if (n->type == AST_RETURN_STMT && fn && fn->explicit_type &&
+        !type_is_unresolved(fn->data_type) && is_index_of(n->right, pname)) {
+        *acc = type_merge(*acc, fn->data_type);
+    }
+
+    if (n->type == AST_CALL_EXPR && n->value) {
+        ASTNode *decl = fn_lookup(n->value);
+        if (decl) {
+            int c = n->child_count < decl->child_count
+                        ? n->child_count : decl->child_count;
+            for (int i = 0; i < c; i++) {
+                if (is_index_of(n->children[i], pname) && decl->children[i] &&
+                    !type_is_unresolved(decl->children[i]->data_type))
+                    *acc = type_merge(*acc, decl->children[i]->data_type);
+            }
+        }
+    }
+
+    for (int i = 0; i < n->child_count; i++)
+        elem_from_index_usage(n->children[i], fn, pname, acc, seen);
+    elem_from_index_usage(n->left, fn, pname, acc, seen);
+    elem_from_index_usage(n->right, fn, pname, acc, seen);
+    elem_from_index_usage(n->condition, fn, pname, acc, seen);
+    elem_from_index_usage(n->body, fn, pname, acc, seen);
+    elem_from_index_usage(n->next, fn, pname, acc, seen);
+}
+
 /* Whether the body has a bare `return <name>`. With an explicit return type
    that pins the name down, which is the only clue min_float() gives about
    what its array holds. */
@@ -1946,6 +2000,8 @@ void infer_function_signatures(ASTNode *program) {
                             acc = type_merge(acc, fn->data_type);
                     }
                 }
+                WALK_RESET(seen);
+                elem_from_index_usage(fn->body, fn, param->value, &acc, &seen);
                 WALK_RESET(seen);
                 elem_from_pass_through(fn->body, param->value, &acc, &seen);
                 g_current_fn = NULL;

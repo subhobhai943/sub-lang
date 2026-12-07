@@ -208,7 +208,7 @@ fn query_build(ks, vs): string {
     let parts = []
     let i = 0
     while i < n {
-        push(parts, url_encode(str(ks[i])) + "=" + url_encode(str(vs[i])))
+        push(parts, url_encode("" + ks[i]) + "=" + url_encode("" + vs[i]))
         i = i + 1
     }
     return join(parts, "&")

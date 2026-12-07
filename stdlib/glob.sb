@@ -125,7 +125,7 @@ fn glob_match(pattern: string, text: string): bool {
 fn glob_filter(pattern: string, items) {
     let out = []
     for item in items {
-        let s = str(item)
+        let s = "" + item
         if glob_match(pattern, s) {
             push(out, s)
         }
@@ -136,7 +136,7 @@ fn glob_filter(pattern: string, items) {
 # True when at least one element of `items` matches `pattern`.
 fn glob_any(pattern: string, items): bool {
     for item in items {
-        if glob_match(pattern, str(item)) {
+        if glob_match(pattern, "" + item) {
             return true
         }
     }
@@ -147,7 +147,7 @@ fn glob_any(pattern: string, items): bool {
 fn glob_count(pattern: string, items): int {
     let n = 0
     for item in items {
-        if glob_match(pattern, str(item)) {
+        if glob_match(pattern, "" + item) {
             n = n + 1
         }
     }

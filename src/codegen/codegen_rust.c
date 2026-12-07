@@ -639,6 +639,12 @@ static void generate_expr_rust_as(StringBuilder *sb, ASTNode *node, DataType wan
         sb_append(sb, "%s.0", node->value);
         return;
     }
+    if (want == TYPE_FLOAT && node && infer_expr_type(node) == TYPE_INT) {
+        sb_append(sb, "((");
+        generate_expr_rust(sb, node);
+        sb_append(sb, ") as f64)");
+        return;
+    }
     generate_expr_rust(sb, node);
 }
 
@@ -717,8 +723,10 @@ static void generate_expr_rust(StringBuilder *sb, ASTNode *node) {
             }
             if (node->value && strcmp(node->value, "+") == 0 &&
                 (node->data_type == TYPE_STRING ||
-                 (node->left && node->left->data_type == TYPE_STRING) ||
-                 (node->right && node->right->data_type == TYPE_STRING))) {
+                 (node->left && (node->left->data_type == TYPE_STRING ||
+                                 infer_expr_type(node->left) == TYPE_STRING)) ||
+                 (node->right && (node->right->data_type == TYPE_STRING ||
+                                  infer_expr_type(node->right) == TYPE_STRING)))) {
                 /* String concatenation: use format! because Rust cannot
                    use + between &str and String without explicit .to_string() */
                 sb_append(sb, "format!(\"{}{}\", ");
@@ -779,6 +787,8 @@ static void generate_expr_rust(StringBuilder *sb, ASTNode *node) {
                         sb_append(sb, ".push(");
                         generate_expr_rust_as(sb, node->children[1],
                                               infer_elem_type(node->children[0]));
+                        if (rust_needs_clone(node->children[1]))
+                            sb_append(sb, ".clone()");
                         sb_append(sb, ")");
                         break;
                     }

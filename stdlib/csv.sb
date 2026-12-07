@@ -72,7 +72,7 @@ fn csv_escape_field(field: string): string {
 fn csv_format_row(fields): string {
     let out = []
     for f in fields {
-        push(out, csv_escape_field(str(f)))
+        push(out, csv_escape_field("" + f))
     }
     return join(out, ",")
 }

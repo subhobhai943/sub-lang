@@ -96,7 +96,7 @@ fn rng_shuffle_int(a) {
 fn rng_shuffle_str(a) {
     let out = []
     for v in a {
-        push(out, v)
+        push(out, "" + v)
     }
     let i = len(out) - 1
     while i > 0 {

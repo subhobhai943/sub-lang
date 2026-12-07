@@ -548,6 +548,48 @@ static char* escape_string_for_codegen(const char *raw) {
     return escaped;
 }
 
+static char* escape_string_for_kotlin(const char *raw) {
+    if (!raw) return strdup("");
+    size_t len = strlen(raw);
+    char *escaped = malloc((len * 2) + 1);
+    if (!escaped) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        switch ((unsigned char)raw[i]) {
+            case '\n': escaped[out++] = '\\'; escaped[out++] = 'n'; break;
+            case '\t': escaped[out++] = '\\'; escaped[out++] = 't'; break;
+            case '\r': escaped[out++] = '\\'; escaped[out++] = 'r'; break;
+            case '\\': escaped[out++] = '\\'; escaped[out++] = '\\'; break;
+            case '"':  escaped[out++] = '\\'; escaped[out++] = '"'; break;
+            case '$':  escaped[out++] = '\\'; escaped[out++] = '$'; break;
+            default:   escaped[out++] = raw[i]; break;
+        }
+    }
+    escaped[out] = '\0';
+    return escaped;
+}
+
+static char* escape_string_for_ruby(const char *raw) {
+    if (!raw) return strdup("");
+    size_t len = strlen(raw);
+    char *escaped = malloc((len * 2) + 1);
+    if (!escaped) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        switch ((unsigned char)raw[i]) {
+            case '\n': escaped[out++] = '\\'; escaped[out++] = 'n'; break;
+            case '\t': escaped[out++] = '\\'; escaped[out++] = 't'; break;
+            case '\r': escaped[out++] = '\\'; escaped[out++] = 'r'; break;
+            case '\\': escaped[out++] = '\\'; escaped[out++] = '\\'; break;
+            case '"':  escaped[out++] = '\\'; escaped[out++] = '"'; break;
+            case '#':  escaped[out++] = '\\'; escaped[out++] = '#'; break;
+            default:   escaped[out++] = raw[i]; break;
+        }
+    }
+    escaped[out] = '\0';
+    return escaped;
+}
+
 /* ========================================
    PYTHON CODE GENERATOR - REAL
    ======================================== */
@@ -2779,6 +2821,14 @@ static void generate_expr_java(StringBuilder *sb, ASTNode *node) {
                 char *escaped = escape_string_for_codegen(node->value ? node->value : "");
                 sb_append(sb, "\"%s\"", escaped ? escaped : "");
                 free(escaped);
+            } else if (node->data_type == TYPE_INT && node->value) {
+                char *endp = NULL;
+                long long v = strtoll(node->value, &endp, 10);
+                if (endp && *endp == '\0' && (v > 2147483647LL || v < -2147483648LL)) {
+                    sb_append(sb, "%sL", node->value);
+                } else {
+                    sb_append(sb, "%s", node->value);
+                }
             } else if (node->value) {
                 sb_append(sb, "%s", node->value);
             } else {
@@ -4095,7 +4145,7 @@ static void generate_expr_kotlin(StringBuilder *sb, ASTNode *node) {
     switch (node->type) {
         case AST_LITERAL:
             if (node->data_type == TYPE_STRING) {
-                char *escaped = escape_string_for_codegen(node->value ? node->value : "");
+                char *escaped = escape_string_for_kotlin(node->value ? node->value : "");
                 sb_append(sb, "\"%s\"", escaped ? escaped : "");
                 free(escaped);
             } else if (node->data_type == TYPE_INT && node->value) {
@@ -5232,7 +5282,7 @@ static void generate_expr_ruby(StringBuilder *sb, ASTNode *node) {
     switch (node->type) {
         case AST_LITERAL:
             if (node->data_type == TYPE_STRING) {
-                char *escaped = escape_string_for_codegen(node->value ? node->value : "");
+                char *escaped = escape_string_for_ruby(node->value ? node->value : "");
                 sb_append(sb, "\"%s\"", escaped ? escaped : "");
                 free(escaped);
             } else if (expr_is_null_literal(node)) {
