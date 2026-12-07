@@ -1,0 +1,215 @@
+# ============================================================
+# SUB Standard Library - url
+#
+#   import "url"
+#
+# Pure string URL decomposition (scheme, authority, host, port, path,
+# query, fragment) and query-string parsing/building using url_encode
+# and url_decode from stdlib/encoding. Portable across all backends.
+# ============================================================
+
+import "strings"
+import "encoding"
+
+# Extract the scheme before "://" (e.g. "https"), or "" if absent.
+fn url_scheme(u: string): string {
+    let idx = find(u, "://")
+    if idx <= 0 {
+        return ""
+    }
+    return lower(substring(u, 0, idx))
+}
+
+# Extract the authority segment ("host" or "host:port" or "user@host:port").
+fn url_authority(u: string): string {
+    let idx = find(u, "://")
+    if idx < 0 {
+        return ""
+    }
+    let rest = substring(u, idx + 3, len(u))
+    let stop = len(rest)
+    let slash = find(rest, "/")
+    if slash >= 0 && slash < stop {
+        stop = slash
+    }
+    let q = find(rest, "?")
+    if q >= 0 && q < stop {
+        stop = q
+    }
+    let h = find(rest, "#")
+    if h >= 0 && h < stop {
+        stop = h
+    }
+    return substring(rest, 0, stop)
+}
+
+# Extract the hostname without userinfo or port.
+fn url_host(u: string): string {
+    let auth = url_authority(u)
+    let at = find(auth, "@")
+    if at >= 0 {
+        auth = substring(auth, at + 1, len(auth))
+    }
+    let colon = find(auth, ":")
+    if colon >= 0 {
+        return substring(auth, 0, colon)
+    }
+    return auth
+}
+
+# Extract the port string (e.g. "8080"), or "" if none is specified.
+fn url_port(u: string): string {
+    let auth = url_authority(u)
+    let at = find(auth, "@")
+    if at >= 0 {
+        auth = substring(auth, at + 1, len(auth))
+    }
+    let colon = find(auth, ":")
+    if colon < 0 {
+        return ""
+    }
+    return substring(auth, colon + 1, len(auth))
+}
+
+# Extract the path portion (e.g. "/api/v1/items"), or "/" if empty on a full URL.
+fn url_path(u: string): string {
+    let rest = u
+    let idx = find(rest, "://")
+    let has_scheme = idx >= 0
+    if has_scheme {
+        rest = substring(rest, idx + 3, len(rest))
+        let slash = find(rest, "/")
+        if slash < 0 {
+            return "/"
+        }
+        rest = substring(rest, slash, len(rest))
+    }
+    let stop = len(rest)
+    let q = find(rest, "?")
+    if q >= 0 && q < stop {
+        stop = q
+    }
+    let h = find(rest, "#")
+    if h >= 0 && h < stop {
+        stop = h
+    }
+    return substring(rest, 0, stop)
+}
+
+# Extract the raw query string after "?" and before "#", or "".
+fn url_query(u: string): string {
+    let q = find(u, "?")
+    if q < 0 {
+        return ""
+    }
+    let rest = substring(u, q + 1, len(u))
+    let h = find(rest, "#")
+    if h >= 0 {
+        return substring(rest, 0, h)
+    }
+    return rest
+}
+
+# Extract the fragment after "#", or "".
+fn url_fragment(u: string): string {
+    let h = find(u, "#")
+    if h < 0 {
+        return ""
+    }
+    return substring(u, h + 1, len(u))
+}
+
+# ---------- query string helpers ----------
+
+fn _url_clean_query(query: string): string {
+    if starts_with(query, "?") {
+        return substring(query, 1, len(query))
+    }
+    return query
+}
+
+# Look up the first decoded value for `key` in a query string, or "".
+fn query_get(query: string, key: string): string {
+    let q = _url_clean_query(query)
+    if len(q) == 0 {
+        return ""
+    }
+    let pairs = split(q, "&")
+    for pair in pairs {
+        if len(pair) > 0 {
+            let eq = find(pair, "=")
+            let k = ""
+            let v = ""
+            if eq >= 0 {
+                k = url_decode(substring(pair, 0, eq))
+                v = url_decode(substring(pair, eq + 1, len(pair)))
+            } else {
+                k = url_decode(pair)
+            }
+            if k == key {
+                return v
+            }
+        }
+    }
+    return ""
+}
+
+# True when `key` appears in the query string (even with an empty value).
+fn query_has(query: string, key: string): bool {
+    let q = _url_clean_query(query)
+    if len(q) == 0 {
+        return false
+    }
+    let pairs = split(q, "&")
+    for pair in pairs {
+        if len(pair) > 0 {
+            let eq = find(pair, "=")
+            let k = ""
+            if eq >= 0 {
+                k = url_decode(substring(pair, 0, eq))
+            } else {
+                k = url_decode(pair)
+            }
+            if k == key {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+# Return all decoded parameter keys from a query string in order.
+fn query_keys(query: string) {
+    let out = []
+    let q = _url_clean_query(query)
+    if len(q) == 0 {
+        return out
+    }
+    let pairs = split(q, "&")
+    for pair in pairs {
+        if len(pair) > 0 {
+            let eq = find(pair, "=")
+            if eq >= 0 {
+                push(out, url_decode(substring(pair, 0, eq)))
+            } else {
+                push(out, url_decode(pair))
+            }
+        }
+    }
+    return out
+}
+
+# Build a URL-encoded query string from parallel key and value string arrays.
+fn query_build(ks, vs): string {
+    let n = len(ks)
+    if len(vs) < n {
+        n = len(vs)
+    }
+    let parts = []
+    let i = 0
+    while i < n {
+        push(parts, url_encode(str(ks[i])) + "=" + url_encode(str(vs[i])))
+        i = i + 1
+    }
+    return join(parts, "&")
+}

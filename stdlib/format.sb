@@ -12,8 +12,8 @@ import "strings"
 # Replace {0}, {1}, ... in `template` with the corresponding element from
 # `values`. Missing indices are left as-is. This is a poor man's format
 # string, but it covers the common case without a parser.
-fn fmt(template: string, values) {
-    let out = template
+fn fmt(tmpl: string, values) {
+    let out = tmpl
     let i = 0
     while i < len(values) {
         let placeholder = "{" + str(i) + "}"

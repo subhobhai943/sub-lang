@@ -1,0 +1,250 @@
+# ============================================================
+# SUB Standard Library - stats
+#
+#   import "stats"
+#
+# Descriptive statistics, percentiles, correlation, linear regression,
+# normalization, and integer histograms. Portable across all backends.
+# ============================================================
+
+import "arrays"
+import "math"
+
+# ---------- ordering ----------
+
+# Ascending sorted copy of a float array. Leaves the input unchanged.
+fn sorted_float(a) {
+    let out = []
+    for v in a {
+        push(out, v)
+    }
+    let i = 1
+    while i < len(out) {
+        let key = out[i]
+        let j = i - 1
+        while j >= 0 {
+            if out[j] <= key {
+                break
+            }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+# ---------- central tendency & spread ----------
+
+# Exact median of a float array. Returns 0.0 for an empty array.
+fn median_float(a): float {
+    let n = len(a)
+    if n == 0 {
+        return 0.0
+    }
+    let s = sorted_float(a)
+    let mid = n / 2
+    if n % 2 == 1 {
+        return s[mid]
+    }
+    return (s[mid - 1] + s[mid]) / 2.0
+}
+
+# Population variance (divides by N). Returns 0.0 for an empty array.
+fn variance_float(a): float {
+    let n = len(a)
+    if n == 0 {
+        return 0.0
+    }
+    let m = mean_float(a)
+    let acc = 0.0
+    for v in a {
+        let d = v - m
+        acc = acc + d * d
+    }
+    return acc / float(n)
+}
+
+# Sample variance (Bessel's correction, divides by N - 1). Returns 0.0 if N < 2.
+fn sample_variance_float(a): float {
+    let n = len(a)
+    if n < 2 {
+        return 0.0
+    }
+    let m = mean_float(a)
+    let acc = 0.0
+    for v in a {
+        let d = v - m
+        acc = acc + d * d
+    }
+    return acc / float(n - 1)
+}
+
+# Population standard deviation.
+fn std_dev_float(a): float {
+    return sqrt(variance_float(a))
+}
+
+# Sample standard deviation.
+fn sample_std_dev_float(a): float {
+    return sqrt(sample_variance_float(a))
+}
+
+# Difference between maximum and minimum value. Returns 0.0 if empty.
+fn range_float(a): float {
+    if len(a) == 0 {
+        return 0.0
+    }
+    return max_float(a) - min_float(a)
+}
+
+# Linear-interpolated percentile p in [0.0, 100.0]. Returns 0.0 if empty.
+fn percentile_float(a, p: float): float {
+    let n = len(a)
+    if n == 0 {
+        return 0.0
+    }
+    let s = sorted_float(a)
+    if n == 1 || p <= 0.0 {
+        return s[0]
+    }
+    if p >= 100.0 {
+        return s[n - 1]
+    }
+    let rank = (p / 100.0) * float(n - 1)
+    let lo = int(floor(rank))
+    let hi = lo + 1
+    if hi >= n {
+        return s[n - 1]
+    }
+    let frac = rank - float(lo)
+    return s[lo] + frac * (s[hi] - s[lo])
+}
+
+# ---------- bivariate statistics ----------
+
+# Population covariance between two equal-length float arrays.
+fn covariance_float(xs, ys): float {
+    let n = len(xs)
+    if len(ys) < n {
+        n = len(ys)
+    }
+    if n == 0 {
+        return 0.0
+    }
+    let mx = mean_float(xs)
+    let my = mean_float(ys)
+    let acc = 0.0
+    let i = 0
+    while i < n {
+        acc = acc + (xs[i] - mx) * (ys[i] - my)
+        i = i + 1
+    }
+    return acc / float(n)
+}
+
+# Pearson correlation coefficient r in [-1.0, 1.0]. Returns 0.0 if degenerate.
+fn correlation_float(xs, ys): float {
+    let sx = std_dev_float(xs)
+    let sy = std_dev_float(ys)
+    if sx == 0.0 || sy == 0.0 {
+        return 0.0
+    }
+    return covariance_float(xs, ys) / (sx * sy)
+}
+
+# Ordinary least-squares slope m for y = m*x + b.
+fn linear_slope(xs, ys): float {
+    let vx = variance_float(xs)
+    if vx == 0.0 {
+        return 0.0
+    }
+    return covariance_float(xs, ys) / vx
+}
+
+# Ordinary least-squares intercept b for y = m*x + b.
+fn linear_intercept(xs, ys): float {
+    return mean_float(ys) - linear_slope(xs, ys) * mean_float(xs)
+}
+
+# ---------- scaling & frequencies ----------
+
+# Min-max normalize a float array to [0.0, 1.0]. Constant arrays map to 0.0.
+fn normalize_float(a) {
+    let out = []
+    if len(a) == 0 {
+        return out
+    }
+    let lo = min_float(a)
+    let span = max_float(a) - lo
+    if span == 0.0 {
+        for v in a {
+            push(out, 0.0)
+        }
+        return out
+    }
+    for v in a {
+        push(out, (v - lo) / span)
+    }
+    return out
+}
+
+# Standardize a float array to z-scores: (x - mean) / std_dev.
+fn z_scores_float(a) {
+    let out = []
+    if len(a) == 0 {
+        return out
+    }
+    let m = mean_float(a)
+    let sd = std_dev_float(a)
+    if sd == 0.0 {
+        for v in a {
+            push(out, 0.0)
+        }
+        return out
+    }
+    for v in a {
+        push(out, (v - m) / sd)
+    }
+    return out
+}
+
+# Most frequent value in an integer array (first-seen wins ties). Returns 0 if empty.
+fn mode_int(a): int {
+    if len(a) == 0 {
+        return 0
+    }
+    let best = a[0]
+    let best_count = 0
+    let i = 0
+    while i < len(a) {
+        let c = count_int(a, a[i])
+        if c > best_count {
+            best_count = c
+            best = a[i]
+        }
+        i = i + 1
+    }
+    return best
+}
+
+# Count integer values into `bins` equal-width buckets spanning [lo, hi].
+# Values outside [lo, hi] are ignored.
+fn histogram_int(a, lo: int, hi: int, bins: int) {
+    let counts = repeat_int(0, bins)
+    if bins <= 0 || hi <= lo {
+        return counts
+    }
+    let span = hi - lo
+    for v in a {
+        if v >= lo && v <= hi {
+            let idx = (v - lo) * bins / span
+            if idx >= bins {
+                idx = bins - 1
+            }
+            counts[idx] = counts[idx] + 1
+        }
+    }
+    return counts
+}

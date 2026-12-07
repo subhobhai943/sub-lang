@@ -1,0 +1,184 @@
+# Self-checking assertion suite verifying exact expected values and RFC/IEEE
+# test vectors for all expanded stdlib modules.
+
+import "testing"
+import "encoding"
+import "stats"
+import "random"
+import "datetime"
+import "csv"
+import "url"
+import "glob"
+import "cli"
+import "bits"
+import "vec"
+import "ini"
+
+test("encoding: ASCII, hex, URL, Base64 RFC 4648, ROT13")
+assert_eq(ascii_code("A"), 65, "ascii_code A")
+assert_eq(ascii_code("\n"), 10, "ascii_code LF")
+assert_eq(ascii_char(90), "Z", "ascii_char Z")
+assert_eq(hex_encode_str("SUB"), "535542", "hex_encode_str")
+assert_eq(hex_decode_str("535542"), "SUB", "hex_decode_str")
+assert_eq(url_decode(url_encode("a b&c=d/e?f")), "a b&c=d/e?f", "url roundtrip")
+assert_eq(base64_encode_str(""), "", "b64 empty")
+assert_eq(base64_encode_str("f"), "Zg==", "b64 f")
+assert_eq(base64_encode_str("fo"), "Zm8=", "b64 fo")
+assert_eq(base64_encode_str("foo"), "Zm9v", "b64 foo")
+assert_eq(base64_encode_str("foob"), "Zm9vYg==", "b64 foob")
+assert_eq(base64_encode_str("fooba"), "Zm9vYmE=", "b64 fooba")
+assert_eq(base64_encode_str("foobar"), "Zm9vYmFy", "b64 foobar")
+assert_eq(base64_decode_str("Zm9vYmFy"), "foobar", "b64 decode foobar")
+assert_eq(base64_decode_str("Zg=="), "f", "b64 decode f")
+let raw_bytes = [0, 127, 128, 255]
+let b64_bytes = base64_decode(base64_encode(raw_bytes))
+assert_eq(len(b64_bytes), 4, "b64 binary len")
+assert_eq(b64_bytes[0], 0, "b64 byte 0")
+assert_eq(b64_bytes[1], 127, "b64 byte 1")
+assert_eq(b64_bytes[2], 128, "b64 byte 2")
+assert_eq(b64_bytes[3], 255, "b64 byte 3")
+assert_eq(rot13("Uryyb, FHO!"), "Hello, SUB!", "rot13 decode")
+
+test("stats: descriptive statistics and linear regression")
+assert_true(close_to(median_float([5.0, 1.0, 9.0]), 5.0, 0.0001), "median odd")
+assert_true(close_to(median_float([4.0, 1.0, 3.0, 2.0]), 2.5, 0.0001), "median even")
+assert_true(close_to(variance_float([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]), 4.0, 0.0001), "pop variance")
+assert_true(close_to(std_dev_float([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]), 2.0, 0.0001), "pop std_dev")
+assert_true(close_to(sample_variance_float([2.0, 4.0, 6.0]), 4.0, 0.0001), "sample variance")
+assert_true(close_to(percentile_float([10.0, 20.0, 30.0, 40.0, 50.0], 50.0), 30.0, 0.0001), "p50")
+assert_true(close_to(correlation_float([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]), 1.0, 0.0001), "perfect corr")
+assert_true(close_to(linear_slope([1.0, 2.0, 3.0], [5.0, 7.0, 9.0]), 2.0, 0.0001), "ols slope")
+assert_true(close_to(linear_intercept([1.0, 2.0, 3.0], [5.0, 7.0, 9.0]), 3.0, 0.0001), "ols intercept")
+assert_eq(mode_int([7, 2, 7, 3, 2, 7]), 7, "mode_int")
+let hist = histogram_int([0, 1, 5, 9, 10], 0, 10, 2)
+assert_eq(hist[0], 2, "hist bin 0")
+assert_eq(hist[1], 3, "hist bin 1")
+
+test("random: deterministic MINSTD PRNG")
+rng_seed(1)
+assert_eq(rng_next(), 48271, "minstd first step from seed 1")
+rng_seed(999)
+let r1 = rng_next()
+let r2 = rng_next()
+rng_seed(999)
+assert_eq(rng_next(), r1, "seed repeatability 1")
+assert_eq(rng_next(), r2, "seed repeatability 2")
+let in_bounds = true
+let k = 0
+while k < 50 {
+    let v = rng_int(5, 10)
+    if v < 5 || v > 10 {
+        in_bounds = false
+    }
+    k = k + 1
+}
+assert_true(in_bounds, "rng_int stays in [5, 10]")
+let orig = [1, 2, 3, 4, 5, 6]
+let shuf = rng_shuffle_int(orig)
+assert_eq(len(shuf), 6, "shuffle preserves len")
+assert_eq(sum_int(shuf), sum_int(orig), "shuffle preserves sum")
+assert_eq(orig[0], 1, "shuffle does not mutate input")
+
+test("datetime: Gregorian calendar and ISO dates")
+assert_false(is_leap_year(1900), "1900 not leap")
+assert_true(is_leap_year(2000), "2000 leap")
+assert_true(is_leap_year(2024), "2024 leap")
+assert_eq(date_to_days(1970, 1, 1), 0, "unix epoch is day 0")
+assert_eq(date_to_days(1970, 1, 2), 1, "day 1")
+assert_eq(date_to_days(1969, 12, 31), 0 - 1, "day -1")
+let d2024 = days_to_date(date_to_days(2024, 2, 29))
+assert_eq(d2024[0], 2024, "roundtrip year")
+assert_eq(d2024[1], 2, "roundtrip month")
+assert_eq(d2024[2], 29, "roundtrip day")
+let next_day = date_add_days(2024, 2, 28, 2)
+assert_eq(format_date(next_day[0], next_day[1], next_day[2]), "2024-03-01", "leap add days")
+assert_eq(date_diff_days(2024, 1, 1, 2025, 1, 1), 366, "leap year diff")
+assert_eq(day_name(day_of_week(1970, 1, 1)), "Thursday", "epoch Thursday")
+assert_eq(day_name(day_of_week(2026, 12, 7)), "Monday", "2026-12-07 Monday")
+assert_eq(format_duration(90061), "1d 1h 1m 1s", "format_duration")
+assert_eq(len(parse_iso_date("2024-02-29")), 3, "valid iso leap date")
+assert_eq(len(parse_iso_date("2025-02-29")), 0, "invalid iso leap date")
+
+test("csv: RFC-4180 parsing and formatting")
+let parsed = csv_parse_line("a,\"hello, world\",\"quote \"\"x\"\"\",end")
+assert_eq(len(parsed), 4, "csv 4 fields")
+assert_eq(parsed[1], "hello, world", "csv comma inside quotes")
+assert_eq(parsed[2], "quote \"x\"", "csv escaped quotes")
+assert_eq(csv_format_row(["plain", "a,b", "c\"d"]), "plain,\"a,b\",\"c\"\"d\"", "csv format row")
+let table = "id,name\r\n1,\"Ada, Lovelace\"\r\n2,Grace\r\n"
+assert_eq(csv_row_count(table), 3, "csv row count")
+assert_eq(csv_get_cell(table, 1, 1), "Ada, Lovelace", "csv get cell")
+assert_eq(csv_find_column("id,name", "name"), 1, "csv find col")
+
+test("url: parsing and query strings")
+let sample_url = "https://example.org:8080/docs/page?lang=sub&q=a+b%21#sec1"
+assert_eq(url_scheme(sample_url), "https", "url_scheme")
+assert_eq(url_host(sample_url), "example.org", "url_host")
+assert_eq(url_port(sample_url), "8080", "url_port")
+assert_eq(url_path(sample_url), "/docs/page", "url_path")
+assert_eq(url_fragment(sample_url), "sec1", "url_fragment")
+assert_eq(query_get(url_query(sample_url), "q"), "a b!", "query_get decoded")
+assert_true(query_has(url_query(sample_url), "lang"), "query_has")
+assert_eq(query_build(["x", "y"], ["1 2", "a&b"]), "x=1+2&y=a%26b", "query_build")
+
+test("glob: wildcards and character classes")
+assert_true(glob_match("src/*.sb", "src/main.sb"), "glob star")
+assert_false(glob_match("src/*.sb", "src/main.c"), "glob star mismatch")
+assert_true(glob_match("v[0-9].[0-9].*", "v1.2.3-rc1"), "glob range")
+assert_true(glob_match("[!a-z]est", "Test"), "glob negated class")
+assert_false(glob_match("[!a-z]est", "test"), "glob negated class fail")
+assert_eq(glob_count("*.sb", ["a.sb", "b.c", "c.sb"]), 2, "glob_count")
+
+test("cli: flags, options, positionals")
+let args_demo = ["compile", "--target=win64", "-O", "--jobs", "8", "--", "--raw"]
+assert_eq(cli_command(args_demo), "compile", "cli_command")
+assert_true(cli_has_flag(args_demo, "--optimize", "-O"), "cli_has_flag short")
+assert_false(cli_has_flag(args_demo, "--raw", ""), "cli stops at --")
+assert_eq(cli_get_option(args_demo, "--target", "linux"), "win64", "cli --opt=val")
+assert_eq(cli_get_int(args_demo, "--jobs", 1), 8, "cli_get_int")
+let pos = cli_positionals(["run", "-v", "app.sb", "--", "-x"])
+assert_eq(len(pos), 3, "cli_positionals count")
+assert_eq(pos[2], "-x", "cli_positionals after --")
+
+test("bits: bases, bitwise ops, IEEE CRC-32, RFC 1950 Adler-32, FNV-1a")
+assert_eq(to_binary(42), "101010", "to_binary")
+assert_eq(from_binary("0b101010"), 42, "from_binary")
+assert_eq(to_hex(3735928559), "deadbeef", "to_hex deadbeef")
+assert_eq(from_hex("0xDEADBEEF"), 3735928559, "from_hex deadbeef")
+assert_eq(bit_and(240, 170), 160, "bit_and")
+assert_eq(bit_or(240, 15), 255, "bit_or")
+assert_eq(bit_xor(255, 170), 85, "bit_xor")
+assert_eq(bit_not32(0), 4294967295, "bit_not32")
+assert_eq(bit_shl32(1, 16), 65536, "bit_shl32")
+assert_eq(bit_shr32(65536, 8), 256, "bit_shr32")
+assert_eq(popcount(255), 8, "popcount 255")
+assert_true(is_power_of_two(1024), "pow2 true")
+assert_false(is_power_of_two(0), "pow2 0 false")
+assert_eq(adler32("Wikipedia"), 300286872, "RFC 1950 Adler-32 Wikipedia")
+assert_eq(crc32("123456789"), 3421780262, "IEEE 802.3 CRC-32 123456789")
+assert_eq(fnv1a_32("foobar"), 3214735720, "FNV-1a 32-bit foobar")
+
+test("vec: interpolation and 2D/3D vectors")
+assert_true(close_to(lerp(0.0, 10.0, 0.3), 3.0, 0.0001), "lerp")
+assert_true(close_to(remap(5.0, 0.0, 10.0, 20.0, 40.0), 30.0, 0.0001), "remap")
+assert_true(close_to(smoothstep(0.0, 1.0, 0.5), 0.5, 0.0001), "smoothstep mid")
+assert_true(close_to(vec2_len(vec2(3.0, 4.0)), 5.0, 0.0001), "vec2_len")
+let n2 = vec2_norm(vec2(3.0, 4.0))
+assert_true(close_to(vec2_len(n2), 1.0, 0.0001), "vec2_norm unit")
+let cr = vec3_cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
+assert_true(close_to(cr[2], 1.0, 0.0001), "vec3_cross i x j = k")
+
+test("ini: .env and [section] INI parsing")
+let env_text = "# comment\nPORT=3000\nexport HOST='localhost'\n"
+assert_eq(env_parse_get(env_text, "PORT", ""), "3000", "env PORT")
+assert_eq(env_parse_get(env_text, "HOST", ""), "localhost", "env export unquoted")
+assert_eq(env_parse_get(env_text, "NONE", "def"), "def", "env default")
+assert_eq(len(env_parse_keys(env_text)), 2, "env keys count")
+let ini_text = "mode = prod\n[http]\nport = 8080\n[cache]\nttl = 60\n"
+assert_eq(ini_get(ini_text, "", "mode", ""), "prod", "ini root key")
+assert_eq(ini_get(ini_text, "http", "port", ""), "8080", "ini section key")
+assert_true(ini_has(ini_text, "cache", "ttl"), "ini_has true")
+assert_false(ini_has(ini_text, "http", "ttl"), "ini_has false")
+assert_eq(len(ini_sections(ini_text)), 2, "ini_sections count")
+
+summary()

@@ -1,0 +1,199 @@
+# Cross-backend conformance test for the expanded SUB standard library.
+# Imports all portable modules together to verify zero symbol collisions
+# and identical output across subi, subc native, and all transpiler targets.
+
+import "encoding"
+import "stats"
+import "random"
+import "datetime"
+import "csv"
+import "url"
+import "glob"
+import "cli"
+import "bits"
+import "vec"
+import "ini"
+
+# ---------- encoding ----------
+println(ascii_code("A"))
+println(ascii_char(65))
+println(hex_encode_str("Hi!"))
+println(hex_decode_str("486921"))
+println(url_encode("hello world & more=1"))
+println(url_decode("hello+world+%26+more%3D1"))
+println(base64_encode_str(""))
+println(base64_encode_str("f"))
+println(base64_encode_str("fo"))
+println(base64_encode_str("foo"))
+println(base64_encode_str("foobar"))
+println(base64_decode_str("Zm9vYmFy"))
+println(base64_decode_str("SGVsbG8sIFNVQiE="))
+println(rot13("Hello, SUB!"))
+println(rot13(rot13("Hello, SUB!")))
+
+# ---------- stats ----------
+let data = [10.0, 2.0, 38.0, 23.0, 38.0, 23.0, 21.0]
+println(sorted_float([3.5, 1.0, 2.5]))
+println(median_float([1.0, 3.0, 5.0]))
+println(median_float([1.0, 2.0, 3.0, 4.0]))
+println(round_to(variance_float([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]), 4))
+println(round_to(std_dev_float([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]), 4))
+println(round_to(sample_variance_float([2.0, 4.0, 6.0]), 4))
+println(round_to(sample_std_dev_float([2.0, 4.0, 6.0]), 4))
+println(range_float(data))
+println(percentile_float([10.0, 20.0, 30.0, 40.0, 50.0], 25.0))
+println(percentile_float([10.0, 20.0, 30.0, 40.0, 50.0], 75.0))
+let xs = [1.0, 2.0, 3.0, 4.0]
+let ys = [3.0, 5.0, 7.0, 9.0]
+println(round_to(covariance_float(xs, ys), 4))
+println(round_to(correlation_float(xs, ys), 4))
+println(round_to(linear_slope(xs, ys), 4))
+println(round_to(linear_intercept(xs, ys), 4))
+println(normalize_float([10.0, 20.0, 30.0]))
+println(mode_int([4, 2, 4, 3, 2, 4]))
+println(histogram_int([0, 1, 2, 5, 6, 9, 10], 0, 10, 5))
+
+# ---------- random ----------
+rng_seed(42)
+println(rng_next())
+println(rng_next())
+println(rng_int(1, 100))
+println(rng_bool())
+println(round_to(rng_float(), 4))
+println(rng_choice_int([10, 20, 30, 40]))
+println(rng_choice_str(["alpha", "beta", "gamma"]))
+let deck = [1, 2, 3, 4, 5]
+println(rng_shuffle_int(deck))
+println(deck)
+println(rng_sample_int([10, 20, 30, 40, 50], 3))
+
+# ---------- datetime ----------
+println(is_leap_year(1900))
+println(is_leap_year(2000))
+println(is_leap_year(2024))
+println(days_in_month(2024, 2))
+println(days_in_month(2025, 2))
+println(days_in_year(2024))
+println(is_valid_date(2024, 2, 29))
+println(is_valid_date(2025, 2, 29))
+println(day_of_year(2024, 3, 1))
+println(date_to_days(1970, 1, 1))
+println(date_to_days(1969, 12, 31))
+println(date_to_days(2024, 2, 29))
+println(days_to_date(0))
+println(days_to_date(0 - 1))
+println(days_to_date(date_to_days(2024, 2, 29)))
+println(date_diff_days(2024, 2, 28, 2024, 3, 1))
+println(date_add_days(2024, 2, 28, 2))
+println(day_name(day_of_week(1970, 1, 1)))
+println(day_name(day_of_week(2000, 1, 1)))
+println(month_name(12))
+println(format_date(2026, 7, 4))
+println(format_time(9, 5, 3))
+println(format_duration(90061))
+println(format_duration(0))
+println(parse_iso_date("2024-02-29"))
+println(parse_iso_date("2025-02-29"))
+
+# ---------- csv ----------
+let row1 = csv_parse_line("alice,\"New York, NY\",\"said \"\"hi\"\"\",42")
+println(len(row1))
+println(row1[0])
+println(row1[1])
+println(row1[2])
+println(row1[3])
+println(csv_format_row(["a", "b,c", "d\"e"]))
+let doc = "name,city,score\nalice,\"Boston, MA\",95\nbob,Austin,88\n"
+println(csv_row_count(doc))
+println(csv_find_column("name,city,score", "city"))
+println(csv_get_cell(doc, 1, 1))
+println(csv_get_column(doc, 0))
+
+# ---------- url ----------
+let u = "https://user@api.example.com:8443/v1/search?q=hello+world&tag=sub%2Blang&flag#top"
+println(url_scheme(u))
+println(url_host(u))
+println(url_port(u))
+println(url_path(u))
+println(url_query(u))
+println(url_fragment(u))
+println(query_get(url_query(u), "q"))
+println(query_get(url_query(u), "tag"))
+println(query_has(url_query(u), "flag"))
+println(query_has(url_query(u), "missing"))
+println(query_keys(url_query(u)))
+println(query_build(["a", "msg"], ["1", "hi there"]))
+
+# ---------- glob ----------
+println(glob_match("*.sb", "hello.sb"))
+println(glob_match("*.sb", "hello.py"))
+println(glob_match("test_??.sb", "test_01.sb"))
+println(glob_match("file_[a-c][0-9].txt", "file_b7.txt"))
+println(glob_match("file_[!0-9].txt", "file_x.txt"))
+println(glob_match("file_[!0-9].txt", "file_5.txt"))
+println(glob_match("a*b*c", "axxxbyyyc"))
+let files = ["main.sb", "util.sb", "README.md", "test.py"]
+println(glob_filter("*.sb", files))
+println(glob_any("*.md", files))
+println(glob_count("*.sb", files))
+
+# ---------- cli ----------
+let argv = ["build", "--release", "-v", "--out=dist/app", "--jobs", "4", "--", "--not-a-flag"]
+println(cli_command(argv))
+println(cli_has_flag(argv, "--release", "-r"))
+println(cli_has_flag(argv, "--verbose", "-v"))
+println(cli_has_flag(argv, "--not-a-flag", ""))
+println(cli_get_option(argv, "--out", "a.out"))
+println(cli_get_int(argv, "--jobs", 1))
+println(cli_get_int(argv, "--missing", 9))
+println(cli_positionals(["run", "-v", "src.sb", "--", "-x"]))
+
+# ---------- bits ----------
+println(to_binary(42))
+println(to_octal(255))
+println(to_hex(255))
+println(to_base(1295, 36))
+println(from_binary("0b101010"))
+println(from_octal("0o377"))
+println(from_hex("0xFF"))
+println(from_base("zz", 36))
+println(bit_and(240, 170))
+println(bit_or(240, 15))
+println(bit_xor(255, 170))
+println(bit_shl32(1, 10))
+println(bit_shr32(1024, 3))
+println(popcount(255))
+println(is_power_of_two(64))
+println(is_power_of_two(63))
+println(djb2_hash("hello"))
+println(fnv1a_32("foobar"))
+println(adler32("Wikipedia"))
+println(crc32("123456789"))
+
+# ---------- vec ----------
+println(lerp(10.0, 20.0, 0.25))
+println(inv_lerp(10.0, 20.0, 12.5))
+println(remap(5.0, 0.0, 10.0, 100.0, 200.0))
+println(smoothstep(0.0, 1.0, 0.5))
+println(vec2_add(vec2(1.0, 2.0), vec2(3.0, 4.0)))
+println(vec2_dot(vec2(1.0, 2.0), vec2(3.0, 4.0)))
+println(vec2_len(vec2(3.0, 4.0)))
+println(vec2_dist(vec2(0.0, 0.0), vec2(3.0, 4.0)))
+println(vec3_cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)))
+println(vec3_dot(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0)))
+println(round_to(vec3_len(vec3(2.0, 3.0, 6.0)), 4))
+
+# ---------- ini ----------
+let env_doc = "# app config\nPORT=8080\nexport APP_NAME=\"SUB Studio\"\nDEBUG=true\n"
+println(env_parse_get(env_doc, "PORT", "3000"))
+println(env_parse_get(env_doc, "APP_NAME", ""))
+println(env_parse_get(env_doc, "MISSING", "fallback"))
+println(env_parse_has(env_doc, "DEBUG"))
+println(env_parse_keys(env_doc))
+let ini_doc = "version = 1\n[server]\nhost = \"127.0.0.1\"\nport = 3000\n[db]\nname = subdb\n"
+println(ini_get(ini_doc, "", "version", "0"))
+println(ini_get(ini_doc, "server", "host", ""))
+println(ini_get(ini_doc, "db", "name", ""))
+println(ini_has(ini_doc, "server", "port"))
+println(ini_has(ini_doc, "db", "port"))
+println(ini_sections(ini_doc))

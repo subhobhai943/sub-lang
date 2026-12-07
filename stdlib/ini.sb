@@ -1,0 +1,171 @@
+# ============================================================
+# SUB Standard Library - ini
+#
+#   import "ini"
+#
+# Pure string parsers for `.env` key-value files and `[section]` INI
+# configuration files. Ignores blank lines and `#` / `;` comments, and
+# strips optional surrounding single or double quotes from values.
+# Portable across all backends.
+# ============================================================
+
+import "strings"
+
+fn _ini_unquote(raw: string): string {
+    let s = trim(raw)
+    let n = len(s)
+    if n >= 2 {
+        let first = char_at(s, 0)
+        let last = char_at(s, n - 1)
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            return substring(s, 1, n - 1)
+        }
+    }
+    return s
+}
+
+fn _ini_is_comment(line: string): bool {
+    return len(line) == 0 || starts_with(line, "#") || starts_with(line, ";")
+}
+
+# ---------- .env key=value parsing ----------
+
+# Look up `key` in a `.env`-formatted string, returning `default_val` if absent.
+fn env_parse_get(text: string, key: string, default_val: string): string {
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    for raw in ls {
+        let line = trim(raw)
+        if !_ini_is_comment(line) {
+            let eq = find(line, "=")
+            if eq > 0 {
+                let k = trim(substring(line, 0, eq))
+                if starts_with(k, "export ") {
+                    k = trim(substring(k, 7, len(k)))
+                }
+                if k == key {
+                    return _ini_unquote(substring(line, eq + 1, len(line)))
+                }
+            }
+        }
+    }
+    return default_val
+}
+
+# True when `key` is defined in a `.env`-formatted string.
+fn env_parse_has(text: string, key: string): bool {
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    for raw in ls {
+        let line = trim(raw)
+        if !_ini_is_comment(line) {
+            let eq = find(line, "=")
+            if eq > 0 {
+                let k = trim(substring(line, 0, eq))
+                if starts_with(k, "export ") {
+                    k = trim(substring(k, 7, len(k)))
+                }
+                if k == key {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+# Return all key names defined in a `.env`-formatted string in order.
+fn env_parse_keys(text: string) {
+    let out = []
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    for raw in ls {
+        let line = trim(raw)
+        if !_ini_is_comment(line) {
+            let eq = find(line, "=")
+            if eq > 0 {
+                let k = trim(substring(line, 0, eq))
+                if starts_with(k, "export ") {
+                    k = trim(substring(k, 7, len(k)))
+                }
+                if len(k) > 0 {
+                    push(out, k)
+                }
+            }
+        }
+    }
+    return out
+}
+
+# ---------- [section] INI parsing ----------
+
+# Look up `key` inside `[section]` (pass "" for top-level keys before any section).
+fn ini_get(text: string, section: string, key: string, default_val: string): string {
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    let current = ""
+    for raw in ls {
+        let line = trim(raw)
+        if !_ini_is_comment(line) {
+            if starts_with(line, "[") && ends_with(line, "]") {
+                current = trim(substring(line, 1, len(line) - 1))
+            } else if current == section {
+                let eq = find(line, "=")
+                if eq > 0 {
+                    let k = trim(substring(line, 0, eq))
+                    if k == key {
+                        return _ini_unquote(substring(line, eq + 1, len(line)))
+                    }
+                }
+            }
+        }
+    }
+    return default_val
+}
+
+# True when `key` exists inside `[section]`.
+fn ini_has(text: string, section: string, key: string): bool {
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    let current = ""
+    for raw in ls {
+        let line = trim(raw)
+        if !_ini_is_comment(line) {
+            if starts_with(line, "[") && ends_with(line, "]") {
+                current = trim(substring(line, 1, len(line) - 1))
+            } else if current == section {
+                let eq = find(line, "=")
+                if eq > 0 {
+                    let k = trim(substring(line, 0, eq))
+                    if k == key {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+# List all section names appearing in an INI document, in order without duplicates.
+fn ini_sections(text: string) {
+    let out = []
+    let normalized = replace(text, "\r\n", "\n")
+    let ls = split(normalized, "\n")
+    for raw in ls {
+        let line = trim(raw)
+        if starts_with(line, "[") && ends_with(line, "]") {
+            let name = trim(substring(line, 1, len(line) - 1))
+            let seen = false
+            for existing in out {
+                if existing == name {
+                    seen = true
+                }
+            }
+            if len(name) > 0 && !seen {
+                push(out, name)
+            }
+        }
+    }
+    return out
+}

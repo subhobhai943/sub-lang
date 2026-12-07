@@ -3,21 +3,115 @@
 #
 #   import "encoding"
 #
-# Encoding helpers built on string operations. SUB has no char-from-code
-# builtin, so url_decode is not offered: a percent escape cannot be turned
-# back into the character it names in pure SUB, and the previous attempt
-# emitted the byte value as decimal digits instead.
+# Portable encoding helpers built only on string and array operations
+# implemented by every backend: hex, URL percent-encoding/decoding,
+# ASCII byte conversion, RFC 4648 Base64, and ROT13.
 # ============================================================
 
 import "strings"
+
+# ---------- ASCII conversion ----------
+
+let _ascii_chars = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+# Get the byte value of a single ASCII character (printable 32..126 plus
+# tab/LF/CR). Returns 0 for unknown characters to preserve legacy callers.
+fn _char_code(c: string): int {
+    if c == "\t" {
+        return 9
+    }
+    if c == "\n" {
+        return 10
+    }
+    if c == "\r" {
+        return 13
+    }
+    let at = find(_ascii_chars, c)
+    if at >= 0 {
+        return at + 32
+    }
+    return 0
+}
+
+# Byte value of a single ASCII character, or -1 if outside printable ASCII / tab / LF / CR.
+fn ascii_code(c: string): int {
+    if len(c) == 0 {
+        return 0 - 1
+    }
+    let ch = char_at(c, 0)
+    if ch == "\t" {
+        return 9
+    }
+    if ch == "\n" {
+        return 10
+    }
+    if ch == "\r" {
+        return 13
+    }
+    let at = find(_ascii_chars, ch)
+    if at >= 0 {
+        return at + 32
+    }
+    return 0 - 1
+}
+
+# Single-character string for an ASCII byte value (32..126 plus 9/10/13), or "".
+fn ascii_char(code: int): string {
+    if code == 9 {
+        return "\t"
+    }
+    if code == 10 {
+        return "\n"
+    }
+    if code == 13 {
+        return "\r"
+    }
+    if code >= 32 && code <= 126 {
+        return char_at(_ascii_chars, code - 32)
+    }
+    return ""
+}
+
+# Convert an ASCII string into an array of integer byte values.
+fn str_to_bytes(s: string) {
+    let out = []
+    let i = 0
+    while i < len(s) {
+        push(out, _char_code(char_at(s, i)))
+        i = i + 1
+    }
+    return out
+}
+
+# Convert an array of ASCII byte values into a string.
+fn bytes_to_str(bytes): string {
+    let out = ""
+    let i = 0
+    while i < len(bytes) {
+        out = out + ascii_char(bytes[i])
+        i = i + 1
+    }
+    return out
+}
 
 # ---------- hex encoding ----------
 
 let _hex_lower = "0123456789abcdef"
 let _hex_all = "0123456789abcdefABCDEF"
 
+fn _hex_val(c: string): int {
+    let d = find(_hex_all, c)
+    if d < 0 {
+        return 0 - 1
+    }
+    if d > 15 {
+        return d - 6
+    }
+    return d
+}
+
 # Convert an array of integer byte values to a hex string.
-fn hex_encode(bytes) {
+fn hex_encode(bytes): string {
     let out = ""
     let i = 0
     while i < len(bytes) {
@@ -36,37 +130,27 @@ fn hex_decode(s: string) {
     let out = []
     let i = 0
     while i + 1 < len(s) {
-        let h1 = char_at(s, i)
-        let h2 = char_at(s, i + 1)
-        let d1 = find(_hex_all, h1)
-        let d2 = find(_hex_all, h2)
-        if d1 > 15 {
-            d1 = d1 - 6
-        }
-        if d2 > 15 {
-            d2 = d2 - 6
-        }
+        let d1 = _hex_val(char_at(s, i))
+        let d2 = _hex_val(char_at(s, i + 1))
         push(out, d1 * 16 + d2)
         i = i + 2
     }
     return out
 }
 
+# Hex-encode an ASCII string.
+fn hex_encode_str(s: string): string {
+    return hex_encode(str_to_bytes(s))
+}
+
+# Decode a hex string into an ASCII string.
+fn hex_decode_str(s: string): string {
+    return bytes_to_str(hex_decode(s))
+}
+
 # ---------- URL encoding ----------
 
 let _url_safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~"
-
-# Get the byte value of a single ASCII character. Uses a lookup table since
-# SUB has no char-to-int builtin.
-let _ascii_chars = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-
-fn _char_code(c: string): int {
-    let at = find(_ascii_chars, c)
-    if at >= 0 {
-        return at + 32
-    }
-    return 0
-}
 
 # Percent-encode a string for use in a URL. Unreserved characters pass
 # through; spaces become '+'; everything else becomes %HH.
@@ -78,19 +162,164 @@ fn url_encode(s: string): string {
         let c = char_at(s, i)
         if c == " " {
             out = out + "+"
+        } else if find(_url_safe, c) >= 0 {
+            out = out + c
+        } else {
+            let code = _char_code(c)
+            let hi = code / 16
+            let lo = code % 16
+            out = out + "%" + char_at(hex, hi) + char_at(hex, lo)
         }
-        if find(_url_safe, c) >= 0 {
-            if c != " " {
+        i = i + 1
+    }
+    return out
+}
+
+# Decode a percent-encoded URL string ('+' -> ' ', '%HH' -> ASCII char).
+fn url_decode(s: string): string {
+    let out = ""
+    let i = 0
+    let n = len(s)
+    while i < n {
+        let c = char_at(s, i)
+        if c == "+" {
+            out = out + " "
+            i = i + 1
+        } else if c == "%" && i + 2 < n {
+            let d1 = _hex_val(char_at(s, i + 1))
+            let d2 = _hex_val(char_at(s, i + 2))
+            if d1 >= 0 && d2 >= 0 {
+                out = out + ascii_char(d1 * 16 + d2)
+                i = i + 3
+            } else {
                 out = out + c
+                i = i + 1
             }
+        } else {
+            out = out + c
+            i = i + 1
         }
-        if find(_url_safe, c) < 0 {
-            if c != " " {
-                let code = _char_code(c)
-                let hi = code / 16
-                let lo = code % 16
-                out = out + "%" + char_at(hex, hi) + char_at(hex, lo)
-            }
+    }
+    return out
+}
+
+# ---------- Base64 (RFC 4648) ----------
+
+let _b64_alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+# Encode an array of integer byte values (0..255) to standard Base64.
+fn base64_encode(bytes): string {
+    let out = ""
+    let n = len(bytes)
+    let i = 0
+    while i < n {
+        let b0 = bytes[i]
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = 0
+        let b2 = 0
+        if has1 {
+            b1 = bytes[i + 1]
+        }
+        if has2 {
+            b2 = bytes[i + 2]
+        }
+        let triple = b0 * 65536 + b1 * 256 + b2
+        let c0 = triple / 262144
+        let c1 = (triple / 4096) % 64
+        let c2 = (triple / 64) % 64
+        let c3 = triple % 64
+        out = out + char_at(_b64_alpha, c0) + char_at(_b64_alpha, c1)
+        if has1 {
+            out = out + char_at(_b64_alpha, c2)
+        } else {
+            out = out + "="
+        }
+        if has2 {
+            out = out + char_at(_b64_alpha, c3)
+        } else {
+            out = out + "="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+# Decode a standard Base64 string into an array of byte values (0..255).
+# Whitespace characters are ignored.
+fn base64_decode(s: string) {
+    let clean = ""
+    let i = 0
+    while i < len(s) {
+        let c = char_at(s, i)
+        if c != " " && c != "\n" && c != "\r" && c != "\t" {
+            clean = clean + c
+        }
+        i = i + 1
+    }
+    let out = []
+    let n = len(clean)
+    let j = 0
+    while j + 3 < n {
+        let s0 = char_at(clean, j)
+        let s1 = char_at(clean, j + 1)
+        let s2 = char_at(clean, j + 2)
+        let s3 = char_at(clean, j + 3)
+        let v0 = find(_b64_alpha, s0)
+        let v1 = find(_b64_alpha, s1)
+        let v2 = 0
+        let v3 = 0
+        if s2 != "=" {
+            v2 = find(_b64_alpha, s2)
+        }
+        if s3 != "=" {
+            v3 = find(_b64_alpha, s3)
+        }
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+            return out
+        }
+        let triple = v0 * 262144 + v1 * 4096 + v2 * 64 + v3
+        push(out, (triple / 65536) % 256)
+        if s2 != "=" {
+            push(out, (triple / 256) % 256)
+        }
+        if s3 != "=" {
+            push(out, triple % 256)
+        }
+        j = j + 4
+    }
+    return out
+}
+
+# Base64-encode an ASCII string.
+fn base64_encode_str(s: string): string {
+    return base64_encode(str_to_bytes(s))
+}
+
+# Decode a Base64 string into an ASCII string.
+fn base64_decode_str(s: string): string {
+    return bytes_to_str(base64_decode(s))
+}
+
+# ---------- ROT13 ----------
+
+let _rot_lo = "abcdefghijklmnopqrstuvwxyz"
+let _rot_hi = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# Apply ROT13 letter substitution (involution: rot13(rot13(s)) == s).
+fn rot13(s: string): string {
+    let out = ""
+    let i = 0
+    while i < len(s) {
+        let c = char_at(s, i)
+        let lo = find(_rot_lo, c)
+        let hi = find(_rot_hi, c)
+        if lo >= 0 {
+            out = out + char_at(_rot_lo, (lo + 13) % 26)
+        } else if hi >= 0 {
+            out = out + char_at(_rot_hi, (hi + 13) % 26)
+        } else {
+            out = out + c
         }
         i = i + 1
     }

@@ -1127,7 +1127,11 @@ static ASTNode* parse_if(ParserState *state) {
     } else if (match(state, TOKEN_ELSE)) {
         advance(state);
         skip_separators(state);
-        if_node->right = parse_block(state, false);
+        if (match(state, TOKEN_IF)) {
+            if_node->right = parse_if(state);
+        } else {
+            if_node->right = parse_block(state, false);
+        }
     }
 
     if (match(state, TOKEN_END)) {

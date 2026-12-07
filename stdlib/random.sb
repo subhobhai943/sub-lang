@@ -1,0 +1,129 @@
+# ============================================================
+# SUB Standard Library - random
+#
+#   import "random"
+#
+# Deterministic Park-Miller MINSTD pseudo-random number generator
+# (a = 48271, m = 2147483647). All intermediate products stay below
+# 2^47, so every backend (including JavaScript's 53-bit integer range
+# and 64-bit native/C/Rust/Go/Java) produces the exact same sequence.
+# ============================================================
+
+const _RNG_MOD = 2147483647
+const _RNG_MUL = 48271
+
+let _rng_state = 123456789
+
+# Seed the global generator. Any integer is normalized into [1, 2^31 - 2].
+fn rng_seed(seed: int): void {
+    let s = seed
+    if s < 0 {
+        s = 0 - s
+    }
+    s = s % (_RNG_MOD - 1)
+    if s == 0 {
+        s = 1
+    }
+    _rng_state = s
+}
+
+# Next raw pseudo-random integer in [1, 2147483646].
+fn rng_next(): int {
+    _rng_state = (_rng_state * _RNG_MUL) % _RNG_MOD
+    return _rng_state
+}
+
+# Uniform floating-point value in [0.0, 1.0).
+fn rng_float(): float {
+    return float(rng_next() - 1) / float(_RNG_MOD - 1)
+}
+
+# Uniform integer in the inclusive range [lo, hi].
+fn rng_int(lo: int, hi: int): int {
+    if hi <= lo {
+        return lo
+    }
+    let span = hi - lo + 1
+    return lo + (rng_next() % span)
+}
+
+# Fair coin flip.
+fn rng_bool(): bool {
+    return rng_next() % 2 == 0
+}
+
+# True with probability `prob` in [0.0, 1.0].
+fn rng_chance(prob: float): bool {
+    if prob <= 0.0 {
+        return false
+    }
+    if prob >= 1.0 {
+        return true
+    }
+    return rng_float() < prob
+}
+
+# Random element from a non-empty integer array.
+fn rng_choice_int(a): int {
+    let idx = rng_int(0, len(a) - 1)
+    return a[idx]
+}
+
+# Random element from a non-empty string array.
+fn rng_choice_str(a): string {
+    let idx = rng_int(0, len(a) - 1)
+    return a[idx]
+}
+
+# Fisher-Yates shuffled copy of an integer array. Leaves input unchanged.
+fn rng_shuffle_int(a) {
+    let out = []
+    for v in a {
+        push(out, v)
+    }
+    let i = len(out) - 1
+    while i > 0 {
+        let j = rng_int(0, i)
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+        i = i - 1
+    }
+    return out
+}
+
+# Fisher-Yates shuffled copy of a string array. Leaves input unchanged.
+fn rng_shuffle_str(a) {
+    let out = []
+    for v in a {
+        push(out, v)
+    }
+    let i = len(out) - 1
+    while i > 0 {
+        let j = rng_int(0, i)
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+        i = i - 1
+    }
+    return out
+}
+
+# Sample up to `k` elements without replacement from an integer array.
+fn rng_sample_int(a, k: int) {
+    let shuf = rng_shuffle_int(a)
+    let limit = k
+    if limit < 0 {
+        limit = 0
+    }
+    if limit > len(shuf) {
+        limit = len(shuf)
+    }
+    let out = []
+    let i = 0
+    while i < limit {
+        push(out, shuf[i])
+        i = i + 1
+    }
+    return out
+}

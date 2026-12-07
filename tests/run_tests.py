@@ -450,6 +450,13 @@ def main():
     else:
         fail("subi: package stdlib modules", f"exit {rc}: {out}")
 
+    extended_stdlib_file = os.path.join(SCRIPT_DIR, "test_stdlib_extended.sb")
+    rc, out = run([SUBI, extended_stdlib_file], cwd=ROOT_DIR)
+    if rc == 0 and "0 failed" in out:
+        print("  OK   subi: extended stdlib modules")
+    else:
+        fail("subi: extended stdlib modules", f"exit {rc}: {out}")
+
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
     # concatenation.

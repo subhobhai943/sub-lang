@@ -10,12 +10,23 @@ import "format"
 import "testing"
 import "encoding"
 import "collections"
+import "stats"
+import "random"
+import "datetime"
+import "csv"
+import "url"
+import "glob"
+import "cli"
+import "bits"
+import "vec"
+import "ini"
 ```
 
-The original portable modules are written in SUB and produce identical output
-through all the backends. The package-manager modules described below are
-currently interpreter-oriented and compiled backends refuse their unsupported
-dynamic/system operations explicitly.
+The portable modules above are written in SUB and produce identical output
+through all the backends (verified by `tests/conformance/19_stdlib.sb`,
+`20_stdlib_tour.sb`, `23_stdlib_strings.sb`, and `27_stdlib_extended.sb`). The
+package-manager modules described below are currently interpreter-oriented and
+compiled backends refuse their unsupported dynamic/system operations explicitly.
 
 The interpreter also provides the system layer needed by a future package
 manager: `read_file`, `write_file`, `append_file`, `file_exists`, `is_dir`,
@@ -261,9 +272,14 @@ import "encoding"
 
 | | |
 |---|---|
-| `hex_encode(bytes)` | array of byte values → hex string |
-| `hex_decode(s)` | hex string → array of byte values |
-| `url_encode(s)` | percent-encode for a URL |
+| `ascii_code(c)`, `ascii_char(code)` | ASCII byte value ↔ single-character string (32..126 + `\t`/`\n`/`\r`) |
+| `str_to_bytes(s)`, `bytes_to_str(bytes)` | ASCII string ↔ array of byte integers |
+| `hex_encode(bytes)`, `hex_decode(s)` | byte array ↔ lowercase hex string |
+| `hex_encode_str(s)`, `hex_decode_str(s)` | ASCII string ↔ lowercase hex string |
+| `url_encode(s)`, `url_decode(s)` | percent-encode / decode for URLs (`+` ↔ space, `%HH` ↔ ASCII) |
+| `base64_encode(bytes)`, `base64_decode(s)` | RFC 4648 standard Base64 over byte arrays |
+| `base64_encode_str(s)`, `base64_decode_str(s)` | RFC 4648 standard Base64 over ASCII strings |
+| `rot13(s)` | ROT13 letter substitution |
 
 ## collections
 
@@ -277,6 +293,167 @@ import "collections"
 | `set_difference(a, b)`, `set_has(s, item)` | difference and membership |
 | `peek(arr)`, `peek_front(arr)` | look without removing |
 
+## stats
+
+```coffee
+import "stats"
+```
+
+| | |
+|---|---|
+| `sorted_float(a)` | ascending sorted copy of a float array |
+| `median_float(a)`, `range_float(a)` | median and `max - min` |
+| `variance_float(a)`, `std_dev_float(a)` | population variance and standard deviation |
+| `sample_variance_float(a)`, `sample_std_dev_float(a)` | sample variance and standard deviation (Bessel-corrected) |
+| `percentile_float(a, p)` | linear-interpolated percentile `p` in `[0.0, 100.0]` |
+| `covariance_float(xs, ys)`, `correlation_float(xs, ys)` | population covariance and Pearson `r` |
+| `linear_slope(xs, ys)`, `linear_intercept(xs, ys)` | ordinary least-squares line `y = m*x + b` |
+| `normalize_float(a)`, `z_scores_float(a)` | min-max `[0, 1]` scaling and z-score standardization |
+| `mode_int(a)`, `histogram_int(a, lo, hi, bins)` | most frequent int and equal-width bin counts |
+
+## random
+
+```coffee
+import "random"
+```
+
+Deterministic Park-Miller MINSTD PRNG (`a = 48271, m = 2147483647`), producing
+the exact same sequence on every backend.
+
+| | |
+|---|---|
+| `rng_seed(seed)` | seed the global generator |
+| `rng_next()` | next integer in `[1, 2147483646]` |
+| `rng_float()` | uniform float in `[0.0, 1.0)` |
+| `rng_int(lo, hi)` | uniform integer in inclusive `[lo, hi]` |
+| `rng_bool()`, `rng_chance(prob)` | fair coin flip and Bernoulli trial |
+| `rng_choice_int(a)`, `rng_choice_str(a)` | random element from an array |
+| `rng_shuffle_int(a)`, `rng_shuffle_str(a)` | Fisher-Yates shuffled copy (non-mutating) |
+| `rng_sample_int(a, k)` | sample up to `k` elements without replacement |
+
+## datetime
+
+```coffee
+import "datetime"
+```
+
+Pure proleptic Gregorian calendar and duration arithmetic (deterministic across
+all backends, no OS timezone or clock dependency).
+
+| | |
+|---|---|
+| `is_leap_year(y)`, `days_in_month(y, m)`, `days_in_year(y)` | calendar predicates and lengths |
+| `is_valid_date(y, m, d)`, `day_of_year(y, m, d)` | validation and 1-based ordinal day |
+| `date_to_days(y, m, d)`, `days_to_date(days)` | days since Unix epoch `1970-01-01` ↔ `[y, m, d]` |
+| `date_diff_days(y1, m1, d1, y2, m2, d2)` | signed days between two dates |
+| `date_add_days(y, m, d, delta)` | add positive or negative days → `[y, m, d]` |
+| `day_of_week(y, m, d)`, `day_name(dow)`, `month_name(m)` | weekday (`0 = Sunday`) and English names |
+| `format_date(y, m, d)`, `format_time(h, m, s)` | ISO `"YYYY-MM-DD"` and `"HH:MM:SS"` |
+| `format_duration(seconds)` | human-readable duration (`"1d 1h 1m 1s"`) |
+| `parse_iso_date(s)` | parse `"YYYY-MM-DD"` → `[y, m, d]` (or `[]` if invalid) |
+
+## csv
+
+```coffee
+import "csv"
+```
+
+| | |
+|---|---|
+| `csv_parse_line(line)` | parse one RFC-4180 CSV line (quotes, commas, `""` escapes) → `string[]` |
+| `csv_escape_field(field)` | quote and escape a CSV field when needed |
+| `csv_format_row(fields)` | format a `string[]` as an escaped CSV line |
+| `csv_row_count(text)` | count non-empty rows (handles LF and CRLF) |
+| `csv_get_cell(text, row, col)` | fetch cell at `(row, col)` or `""` |
+| `csv_get_column(text, col)` | extract column `col` across all rows |
+| `csv_find_column(header_line, name)` | find 0-based column index by header name, or `-1` |
+
+## url
+
+```coffee
+import "url"
+```
+
+| | |
+|---|---|
+| `url_scheme(u)`, `url_authority(u)` | scheme and `host[:port]` authority |
+| `url_host(u)`, `url_port(u)`, `url_path(u)` | hostname, port, and path |
+| `url_query(u)`, `url_fragment(u)` | raw query string and `#fragment` |
+| `query_get(q, key)`, `query_has(q, key)` | decoded query parameter lookup and presence |
+| `query_keys(q)` | decoded parameter keys in order |
+| `query_build(ks, vs)` | build URL-encoded `k1=v1&k2=v2` string |
+
+## glob
+
+```coffee
+import "glob"
+```
+
+| | |
+|---|---|
+| `glob_match(pattern, text)` | match `*`, `?`, `[abc]`, `[a-z]`, `[!a-z]` wildcards |
+| `glob_filter(pattern, items)` | return items matching `pattern` |
+| `glob_any(pattern, items)`, `glob_count(pattern, items)` | existence check and match tally |
+
+## cli
+
+```coffee
+import "cli"
+```
+
+| | |
+|---|---|
+| `cli_has_flag(argv, long_flag, short_flag)` | check `--flag` / `-f` before `--` |
+| `cli_get_option(argv, name, default_val)` | read `--name val` or `--name=val` |
+| `cli_get_int(argv, name, default_val)` | parse integer option with fallback |
+| `cli_positionals(argv)`, `cli_command(argv)` | extract positional args (respecting `--`) and first subcommand |
+
+## bits
+
+```coffee
+import "bits"
+```
+
+| | |
+|---|---|
+| `to_base(n, base)`, `from_base(s, base)` | base 2..36 integer formatting and parsing |
+| `to_binary(n)`, `to_octal(n)`, `to_hex(n)` | base 2, 8, and 16 formatters |
+| `from_binary(s)`, `from_octal(s)`, `from_hex(s)` | parse with optional `0b`/`0o`/`0x` prefix |
+| `bit_and(a, b)`, `bit_or(a, b)`, `bit_xor(a, b)` | portable unsigned 32-bit bitwise logic |
+| `bit_not32(a)`, `bit_shl32(a, n)`, `bit_shr32(a, n)` | unsigned 32-bit invert and shifts |
+| `popcount(n)`, `is_power_of_two(n)` | bit count and power-of-two predicate |
+| `djb2_hash(s)`, `fnv1a_32(s)` | unsigned 32-bit DJB2 and FNV-1a string hashes |
+| `adler32(s)`, `crc32(s)` | RFC 1950 Adler-32 and IEEE 802.3 CRC-32 checksums |
+
+## vec
+
+```coffee
+import "vec"
+```
+
+| | |
+|---|---|
+| `lerp(a, b, t)`, `inv_lerp(a, b, v)` | linear and inverse linear interpolation |
+| `remap(v, in_lo, in_hi, out_lo, out_hi)` | map value between ranges |
+| `smoothstep(edge0, edge1, x)` | Hermite smoothstep clamped to `[0, 1]` |
+| `vec2(x, y)`, `vec2_add`, `vec2_sub`, `vec2_scale` | 2D vector construction and arithmetic |
+| `vec2_dot`, `vec2_len`, `vec2_dist`, `vec2_norm` | 2D dot product, length, distance, unit vector |
+| `vec3(x, y, z)`, `vec3_add`, `vec3_sub`, `vec3_scale` | 3D vector construction and arithmetic |
+| `vec3_dot`, `vec3_cross`, `vec3_len`, `vec3_dist`, `vec3_norm` | 3D dot/cross product, length, distance, unit vector |
+
+## ini
+
+```coffee
+import "ini"
+```
+
+| | |
+|---|---|
+| `env_parse_get(text, key, default_val)` | read `KEY=VALUE` (supports `#` comments, `export`, quotes) |
+| `env_parse_has(text, key)`, `env_parse_keys(text)` | `.env` presence check and key listing |
+| `ini_get(text, section, key, default_val)` | read `[section]` or top-level `""` key |
+| `ini_has(text, section, key)`, `ini_sections(text)` | INI key presence and unique section list |
+
 ---
 
 ## Known limits
@@ -286,16 +463,10 @@ each is why some obvious function is missing:
 
 - **`str()` of an array** is interpreter-only; print arrays directly with
   `println(a)`.
-- **No file or process access.** There are no builtins for either, so there is
-  no `file` or `system` module. The versions that used to sit here called
-  `open()` and `exec()`, which have never existed.
 - **No higher-order functions**, so no `map`/`filter`/`reduce`.
-- **No object key iteration.** SUB cannot list the keys of an object —
-  `for k in obj` is a runtime error — so `collections` offers set algebra
-  and stack/queue helpers only, with no `keys`/`values`/`merge`.
-- **No char-from-code builtin**, so `encoding` offers `url_encode` but not
-  `url_decode`: a percent escape cannot be turned back into its character
-  in pure SUB.
+- **Portable character conversion is ASCII-only**: `encoding.ascii_code` and
+  `encoding.ascii_char` handle printable ASCII (`32..126`) plus `\t`, `\n`,
+  and `\r` via a lookup table so they work identically across all backends.
 
 ## Writing your own module
 

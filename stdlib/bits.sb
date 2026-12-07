@@ -1,0 +1,291 @@
+# ============================================================
+# SUB Standard Library - bits
+#
+#   import "bits"
+#
+# Number base conversion (base 2..36), portable unsigned 32-bit bitwise
+# operations, bit counting, and standard non-cryptographic checksums
+# (DJB2, FNV-1a 32-bit, Adler-32, IEEE 802.3 CRC-32).
+#
+# All arithmetic stays non-negative and within 53-bit safe integers so
+# every backend (native, C, Rust, Go, Java, Python, JavaScript, etc.)
+# computes the exact same bit-for-bit values.
+# ============================================================
+
+import "strings"
+import "encoding"
+
+let _base_digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+# ---------- base conversion ----------
+
+# Convert integer `n` to a string in base `base` (2..36).
+fn to_base(n: int, base: int): string {
+    if base < 2 || base > 36 {
+        return ""
+    }
+    if n == 0 {
+        return "0"
+    }
+    let neg = false
+    let v = n
+    if v < 0 {
+        neg = true
+        v = 0 - v
+    }
+    let out = ""
+    while v > 0 {
+        let rem = v % base
+        out = char_at(_base_digits, rem) + out
+        v = v / base
+    }
+    if neg {
+        return "-" + out
+    }
+    return out
+}
+
+# Parse a non-negative integer string in `base` (2..36). Returns -1 on error.
+fn from_base(s: string, base: int): int {
+    if base < 2 || base > 36 {
+        return 0 - 1
+    }
+    let clean = lower(trim(s))
+    if len(clean) == 0 {
+        return 0 - 1
+    }
+    let acc = _u32(0)
+    let i = 0
+    while i < len(clean) {
+        let d = find(_base_digits, char_at(clean, i))
+        if d < 0 || d >= base {
+            return 0 - 1
+        }
+        acc = acc * base + d
+        i = i + 1
+    }
+    return acc
+}
+
+fn to_binary(n: int): string {
+    return to_base(n, 2)
+}
+
+fn to_octal(n: int): string {
+    return to_base(n, 8)
+}
+
+fn to_hex(n: int): string {
+    return to_base(n, 16)
+}
+
+fn from_binary(s: string): int {
+    return from_base(strip_prefix(lower(trim(s)), "0b"), 2)
+}
+
+fn from_octal(s: string): int {
+    return from_base(strip_prefix(lower(trim(s)), "0o"), 8)
+}
+
+fn from_hex(s: string): int {
+    return from_base(strip_prefix(lower(trim(s)), "0x"), 16)
+}
+
+# ---------- unsigned 32-bit bitwise operations ----------
+
+const _U32_MOD = 4294967296
+
+fn _u32(n: int): int {
+    let v = n % _U32_MOD
+    if v < 0 {
+        v = v + _U32_MOD
+    }
+    return v
+}
+
+fn bit_and(a: int, b: int): int {
+    let x = _u32(a)
+    let y = _u32(b)
+    let out = _u32(0)
+    let bit = _u32(1)
+    let i = 0
+    while i < 32 {
+        if (x % 2 == 1) && (y % 2 == 1) {
+            out = out + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return out
+}
+
+fn bit_or(a: int, b: int): int {
+    let x = _u32(a)
+    let y = _u32(b)
+    let out = _u32(0)
+    let bit = _u32(1)
+    let i = 0
+    while i < 32 {
+        if (x % 2 == 1) || (y % 2 == 1) {
+            out = out + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return out
+}
+
+fn bit_xor(a: int, b: int): int {
+    let x = _u32(a)
+    let y = _u32(b)
+    let out = _u32(0)
+    let bit = _u32(1)
+    let i = 0
+    while i < 32 {
+        if (x % 2) != (y % 2) {
+            out = out + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return out
+}
+
+fn bit_not32(a: int): int {
+    return 4294967295 - _u32(a)
+}
+
+fn bit_shl32(a: int, shift: int): int {
+    if shift <= 0 {
+        return _u32(a)
+    }
+    if shift >= 32 {
+        return 0
+    }
+    let v = _u32(a)
+    let i = 0
+    while i < shift {
+        v = (v * 2) % _U32_MOD
+        i = i + 1
+    }
+    return v
+}
+
+fn bit_shr32(a: int, shift: int): int {
+    if shift <= 0 {
+        return _u32(a)
+    }
+    if shift >= 32 {
+        return 0
+    }
+    let v = _u32(a)
+    let i = 0
+    while i < shift {
+        v = v / 2
+        i = i + 1
+    }
+    return v
+}
+
+# Number of 1-bits in a non-negative integer.
+fn popcount(n: int): int {
+    if n <= 0 {
+        return 0
+    }
+    let v = n
+    let count = 0
+    while v > 0 {
+        if v % 2 == 1 {
+            count = count + 1
+        }
+        v = v / 2
+    }
+    return count
+}
+
+fn is_power_of_two(n: int): bool {
+    if n <= 0 {
+        return false
+    }
+    return popcount(n) == 1
+}
+
+# ---------- checksums & fast hashes ----------
+
+# Multiply two unsigned 32-bit integers modulo 2^32 without exceeding 2^52.
+fn _mul_u32(a: int, b: int): int {
+    let x = _u32(a)
+    let y = _u32(b)
+    let x_hi = x / 65536
+    let x_lo = x % 65536
+    let part_hi = ((x_hi * y) % 65536) * 65536
+    return (part_hi + x_lo * y) % _U32_MOD
+}
+
+# Unsigned 32-bit DJB2 string hash.
+fn djb2_hash(s: string): int {
+    let h = _u32(5381)
+    let i = 0
+    while i < len(s) {
+        let b = _char_code(char_at(s, i))
+        h = (h * 33 + b) % _U32_MOD
+        i = i + 1
+    }
+    return h
+}
+
+# Unsigned 32-bit FNV-1a string hash (offset basis 2166136261, prime 16777619).
+fn fnv1a_32(s: string): int {
+    let h = _u32(2166136261)
+    let i = 0
+    while i < len(s) {
+        let b = _char_code(char_at(s, i))
+        h = bit_xor(h, b)
+        h = _mul_u32(h, 16777619)
+        i = i + 1
+    }
+    return h
+}
+
+# Standard RFC 1950 Adler-32 checksum.
+# Test vector: adler32("Wikipedia") == 300286872 (0x11E60398).
+fn adler32(s: string): int {
+    let s1 = _u32(1)
+    let s2 = _u32(0)
+    let i = 0
+    while i < len(s) {
+        let b = _char_code(char_at(s, i))
+        s1 = (s1 + b) % 65521
+        s2 = (s2 + s1) % 65521
+        i = i + 1
+    }
+    return s2 * 65536 + s1
+}
+
+# Standard IEEE 802.3 CRC-32 checksum (reversed polynomial 0xEDB88320).
+# Test vector: crc32("123456789") == 3421780262 (0xCBF43926).
+fn crc32(s: string): int {
+    let crc = 4294967295
+    let i = 0
+    while i < len(s) {
+        let b = _char_code(char_at(s, i))
+        crc = bit_xor(crc, b)
+        let bit = 0
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = bit_xor(crc / 2, 3988292384)
+            } else {
+                crc = crc / 2
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return bit_xor(crc, 4294967295)
+}

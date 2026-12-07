@@ -1,0 +1,137 @@
+# ============================================================
+# SUB Standard Library - csv
+#
+#   import "csv"
+#
+# RFC-4180-style CSV line parser, field escaper, row formatter, and
+# tabular query helpers. Uses flat string arrays so every statically
+# typed backend compiles it identically.
+# ============================================================
+
+import "strings"
+
+# Parse a single CSV line into an array of field strings.
+# Handles quoted fields, embedded commas, and doubled "" escapes.
+fn csv_parse_line(line: string) {
+    let fields = []
+    let n = len(line)
+    if n == 0 {
+        return fields
+    }
+    let clean = line
+    if ends_with(clean, "\r") {
+        clean = substring(clean, 0, len(clean) - 1)
+    }
+    n = len(clean)
+    let i = 0
+    let cur = ""
+    let in_quotes = false
+    while i < n {
+        let c = char_at(clean, i)
+        if in_quotes {
+            if c == "\"" {
+                if i + 1 < n && char_at(clean, i + 1) == "\"" {
+                    cur = cur + "\""
+                    i = i + 2
+                } else {
+                    in_quotes = false
+                    i = i + 1
+                }
+            } else {
+                cur = cur + c
+                i = i + 1
+            }
+        } else {
+            if c == "\"" && len(cur) == 0 {
+                in_quotes = true
+                i = i + 1
+            } else if c == "," {
+                push(fields, cur)
+                cur = ""
+                i = i + 1
+            } else {
+                cur = cur + c
+                i = i + 1
+            }
+        }
+    }
+    push(fields, cur)
+    return fields
+}
+
+# Quote and escape a CSV field if it contains commas, quotes, CR, or LF.
+fn csv_escape_field(field: string): string {
+    let needs_quote = contains(field, ",") || contains(field, "\"") || contains(field, "\n") || contains(field, "\r")
+    if !needs_quote {
+        return field
+    }
+    return "\"" + replace(field, "\"", "\"\"") + "\""
+}
+
+# Format an array of strings into a properly escaped CSV row.
+fn csv_format_row(fields): string {
+    let out = []
+    for f in fields {
+        push(out, csv_escape_field(str(f)))
+    }
+    return join(out, ",")
+}
+
+# Split CSV text into non-empty raw lines (normalizing CRLF to LF).
+fn _csv_raw_rows(text: string) {
+    let normalized = replace(text, "\r\n", "\n")
+    let raw = split(normalized, "\n")
+    let rows = []
+    for r in raw {
+        if len(r) > 0 {
+            push(rows, r)
+        }
+    }
+    return rows
+}
+
+# Number of non-empty rows in a CSV document.
+fn csv_row_count(text: string): int {
+    return len(_csv_raw_rows(text))
+}
+
+# Fetch a single cell at (row_idx, col_idx), or "" if out of bounds.
+fn csv_get_cell(text: string, row_idx: int, col_idx: int): string {
+    let rows = _csv_raw_rows(text)
+    if row_idx < 0 || row_idx >= len(rows) {
+        return ""
+    }
+    let fields = csv_parse_line(rows[row_idx])
+    if col_idx < 0 || col_idx >= len(fields) {
+        return ""
+    }
+    return fields[col_idx]
+}
+
+# Extract all values in column `col_idx` across every non-empty row.
+fn csv_get_column(text: string, col_idx: int) {
+    let rows = _csv_raw_rows(text)
+    let out = []
+    for r in rows {
+        let fields = csv_parse_line(r)
+        if col_idx >= 0 && col_idx < len(fields) {
+            push(out, fields[col_idx])
+        } else {
+            push(out, "")
+        }
+    }
+    return out
+}
+
+# Find the 0-based index of a column header by exact name, or -1 if missing.
+fn csv_find_column(header_line: string, name: string): int {
+    let cols = csv_parse_line(header_line)
+    let i = 0
+    while i < len(cols) {
+        if trim(cols[i]) == name {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
