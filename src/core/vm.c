@@ -112,6 +112,7 @@ typedef enum {
     OP_PRINT_ONE,        /* pop val -> print_val + '\n' (a=0 stdout, a=1 stderr) */
     OP_PRINTLN,          /* pop a vals -> space-separated + '\n' (b=0 stdout, b=1 stderr) */
     OP_CLASS_NEW,        /* call class constructor funcs[a] */
+    OP_CLEAR_LOCALS,     /* release & null bp[a..b) on block/loop scope exit */
 
     OP_COUNT
 } VmOp;
@@ -637,6 +638,12 @@ static void local_restore(Compiler *c, int mark) {
     c->local_n = mark;
 }
 
+static void emit_clear_locals(Compiler *c, int slot_start) {
+    if (c->next_slot > slot_start) {
+        emit(c, OP_CLEAR_LOCALS, (uint16_t)slot_start, (uint16_t)c->next_slot, 0, 0);
+    }
+}
+
 static int local_alloc_temp(Compiler *c) {
     int slot = c->next_slot++;
     if (c->next_slot > c->max_slot) c->max_slot = c->next_slot;
@@ -727,6 +734,7 @@ static int is_known_builtin(const char *name) {
         "env", "args", "ord", "chr", "object_keys", "keys", "has_key",
         "read_bytes", "write_bytes", "chmod", "exit", "exec",
         "net_fetch", "net_post", "net_download",
+        "gc_collect", "gc_stats", "gc_threshold",
         NULL
     };
     for (int i = 0; builtins[i]; i++)
@@ -1160,8 +1168,10 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
 
     case AST_BLOCK: {
         int mark = local_mark(c);
+        int sm = c->next_slot;
         compile_block_stmts(c, n, block_depth + 1);
         local_restore(c, mark);
+        emit_clear_locals(c, sm);
         return;
     }
 
@@ -1332,8 +1342,10 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
             jf = emit(c, OP_JMP_FALSE, 0, 0, 0, 0);
         }
         int mark = local_mark(c);
+        int sm = c->next_slot;
         compile_block_stmts(c, n->body, block_depth + 1);
         local_restore(c, mark);
+        emit_clear_locals(c, sm);
 
         if (n->right) {
             int jend = emit(c, OP_JMP, 0, 0, 0, 0);
@@ -1341,8 +1353,10 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
             if (is_c) patch_c(c, jf, else_pc);
             else      patch_jmp(c, jf, else_pc);
             int mark2 = local_mark(c);
+            int sm2 = c->next_slot;
             compile_block_stmts(c, n->right, block_depth + 1);
             local_restore(c, mark2);
+            emit_clear_locals(c, sm2);
             patch_jmp(c, jend, c->fn->code_len);
         } else {
             int end_pc = c->fn->code_len;
@@ -1362,6 +1376,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
             jexit = emit(c, OP_JMP_FALSE, 0, 0, 0, 0);
         }
         int mark = local_mark(c);
+        int sm = c->next_slot;
         compile_block_stmts(c, n->body, block_depth + 1);
         local_restore(c, mark);
         emit(c, OP_JMP, 0, 0, 0, (int32_t)loop_start);
@@ -1369,6 +1384,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
         if (is_c) patch_c(c, jexit, loop_end);
         else      patch_jmp(c, jexit, loop_end);
         loop_pop(c, loop_end, loop_start);
+        emit_clear_locals(c, sm);
         return;
     }
 
@@ -1376,6 +1392,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
         int loop_start = c->fn->code_len;
         loop_push(c, 0);
         int mark = local_mark(c);
+        int sm = c->next_slot;
         compile_block_stmts(c, n->body, block_depth + 1);
         local_restore(c, mark);
         int cond_pc = c->fn->code_len;
@@ -1383,6 +1400,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
         emit(c, OP_JMP_TRUE, 0, 0, 0, (int32_t)loop_start);
         int loop_end = c->fn->code_len;
         loop_pop(c, loop_end, cond_pc);
+        emit_clear_locals(c, sm);
         return;
     }
 
@@ -1391,6 +1409,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
         ASTNode *range_node = (n->children && n->child_count > 0) ? n->children[0] : NULL;
         if (range_node && range_node->type == AST_RANGE_EXPR) {
             int mark = local_mark(c);
+            int sm = c->next_slot;
             int end_slot = local_alloc_temp(c);
             /* Evaluate bounds in outer scope BEFORE declaring shadowing loop var */
             if (range_node->left && range_node->right) {
@@ -1428,10 +1447,12 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
             patch_jmp(c, jexit, loop_end);
             loop_pop(c, loop_end, step_pc);
             local_restore(c, mark);
+            emit_clear_locals(c, sm);
             return;
         }
         if (n->condition) {
             int mark = local_mark(c);
+            int sm = c->next_slot;
             int coll_slot = local_alloc_temp(c);
             int len_slot  = local_alloc_temp(c);
             int idx_slot  = local_alloc_temp(c);
@@ -1468,6 +1489,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
             patch_jmp(c, jexit, loop_end);
             loop_pop(c, loop_end, step_pc);
             local_restore(c, mark);
+            emit_clear_locals(c, sm);
             return;
         }
         return;
@@ -1476,6 +1498,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
     case AST_SWITCH_STMT: {
         if (!n->children) return;
         int mark = local_mark(c);
+        int sm = c->next_slot;
         int scrut_slot = local_alloc_temp(c);
         if (n->condition) compile_expr(c, n->condition);
         else emit(c, OP_NULL, 0, 0, 0, 0);
@@ -1536,6 +1559,7 @@ static void compile_stmt(Compiler *c, ASTNode *n, int block_depth) {
         free(case_jmps);
         free(end_jmps);
         local_restore(c, mark);
+        emit_clear_locals(c, sm);
         return;
     }
 
@@ -1885,6 +1909,7 @@ static int vm_run(VmProg *prog) {
         [OP_PRINT_ONE]           = &&L_OP_PRINT_ONE,
         [OP_PRINTLN]             = &&L_OP_PRINTLN,
         [OP_CLASS_NEW]           = &&L_OP_CLASS_NEW,
+        [OP_CLEAR_LOCALS]        = &&L_OP_CLEAR_LOCALS,
     };
     VmInst ins;
     #define DISPATCH() do { if (interp_aborted()) goto vm_done; ins = *ip++; goto *dispatch_table[ins.op]; } while (0)
@@ -1953,6 +1978,14 @@ static int vm_run(VmProg *prog) {
         SubVal v = *--sp;
         vm_free_fast(bp[ins.a]);
         bp[ins.a] = v;
+        DISPATCH();
+    }
+
+    TARGET(OP_CLEAR_LOCALS) {
+        for (uint16_t k = ins.a; k < ins.b; k++) {
+            vm_free_fast(bp[k]);
+            bp[k] = vm_make_null();
+        }
         DISPATCH();
     }
 

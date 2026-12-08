@@ -16,23 +16,41 @@ struct SubVal;
 typedef struct SubVal SubVal;
 typedef struct SubProvenance SubProvenance;
 
+/* ---------- Cycle-Collecting GC Header ---------- */
+
+typedef enum {
+    GC_KIND_ARRAY  = 1,
+    GC_KIND_OBJECT = 2
+} SubGcKind;
+
+typedef struct SubGcHeader {
+    struct SubGcHeader *prev;
+    struct SubGcHeader *next;
+    int                 gc_refs;
+    unsigned char       kind;       /* SubGcKind */
+    unsigned char       mark;       /* 0 = white, 1 = live, 2 = dying */
+    unsigned char       visiting;   /* cycle guard for print_val / val_to_str */
+} SubGcHeader;
+
 /* ---------- Dynamic Array Value ---------- */
 
 typedef struct SubArray {
-    SubVal   *items;
-    int       count;
-    int       capacity;
-    int       refcount;
+    SubGcHeader gc;
+    SubVal     *items;
+    int         count;
+    int         capacity;
+    int         refcount;
 } SubArray;
 
 /* ---------- Dynamic Object Value ---------- */
 
 typedef struct SubObject {
-    char    **keys;
-    SubVal   *values;
-    int       count;
-    int       capacity;
-    int       refcount;
+    SubGcHeader gc;
+    char      **keys;
+    SubVal     *values;
+    int         count;
+    int         capacity;
+    int         refcount;
 } SubObject;
 
 /* ---------- Runtime Value ---------- */

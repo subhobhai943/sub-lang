@@ -334,17 +334,230 @@ static SubVal make_str(const char *s) {
     return r;
 }
 
+/* ================================================================
+   Cycle-Collecting Garbage Collector (Trial-Deletion on RC Heap)
+   ----------------------------------------------------------------
+   Non-cyclic SubArray / SubObject containers are freed immediately
+   when refcount drops to 0. Cyclic graphs (e.g. a.next = b; b.next = a
+   or push(a, a)) are tracked in an intrusive doubly-linked list and
+   reclaimed via CPython-style trial deletion:
+     1. Copy refcount -> gc_refs for every tracked container.
+     2. Subtract all internal container-to-container edges.
+     3. Any container with gc_refs > 0 has an external root (local/global
+        Env, VM operand stack, or C temporary). BFS-mark all reachable
+        containers from those roots.
+     4. Unlink and safely free all unmarked (provably unreachable) cyclic
+        containers, releasing non-cycle children normally.
+   ================================================================ */
+
+static SubGcHeader *g_gc_head = NULL;
+static SubGcHeader *g_gc_tail = NULL;
+static long long    g_gc_tracked = 0;
+static long long    g_gc_allocs_since_collect = 0;
+static long long    g_gc_threshold = 4096;
+static long long    g_gc_collections = 0;
+static long long    g_gc_total_freed = 0;
+static int          g_gc_in_progress = 0;
+
+static long long gc_collect_internal(void);
+
+static void gc_track(SubGcHeader *h, SubGcKind kind) {
+    h->kind     = (unsigned char)kind;
+    h->gc_refs  = 0;
+    h->mark     = 0;
+    h->visiting = 0;
+    h->prev     = NULL;
+    h->next     = g_gc_head;
+    if (g_gc_head) g_gc_head->prev = h;
+    else           g_gc_tail = h;
+    g_gc_head = h;
+    g_gc_tracked++;
+    g_gc_allocs_since_collect++;
+}
+
+static void gc_untrack(SubGcHeader *h) {
+    if (h->prev) h->prev->next = h->next;
+    else if (g_gc_head == h) g_gc_head = h->next;
+    if (h->next) h->next->prev = h->prev;
+    else if (g_gc_tail == h) g_gc_tail = h->prev;
+    h->prev = NULL;
+    h->next = NULL;
+    if (g_gc_tracked > 0) g_gc_tracked--;
+}
+
+static void gc_maybe_collect(void) {
+    if (g_gc_in_progress || g_gc_threshold <= 0) return;
+    long long eff = g_gc_threshold;
+    long long half_live = g_gc_tracked / 2;
+    if (half_live > eff) eff = half_live;
+    if (g_gc_allocs_since_collect >= eff) {
+        gc_collect_internal();
+    }
+}
+
+static inline SubGcHeader *gc_val_header(SubVal v) {
+    if (v.type == VAL_ARRAY && v.arr)   return &v.arr->gc;
+    if (v.type == VAL_OBJECT && v.obj)  return &v.obj->gc;
+    return NULL;
+}
+
+static long long gc_collect_internal(void) {
+    if (g_gc_in_progress) return 0;
+    g_gc_in_progress = 1;
+    g_gc_allocs_since_collect = 0;
+    g_gc_collections++;
+
+    if (g_gc_tracked <= 0 || !g_gc_head) {
+        g_gc_in_progress = 0;
+        return 0;
+    }
+
+    /* Pass 1: snapshot refcounts and clear marks */
+    for (SubGcHeader *h = g_gc_head; h; h = h->next) {
+        h->mark = 0;
+        h->gc_refs = (h->kind == GC_KIND_ARRAY)
+                         ? ((SubArray *)h)->refcount
+                         : ((SubObject *)h)->refcount;
+    }
+
+    /* Pass 2: subtract internal container-to-container references */
+    for (SubGcHeader *h = g_gc_head; h; h = h->next) {
+        if (h->kind == GC_KIND_ARRAY) {
+            SubArray *a = (SubArray *)h;
+            for (int i = 0; i < a->count; i++) {
+                SubGcHeader *ch = gc_val_header(a->items[i]);
+                if (ch) ch->gc_refs--;
+            }
+        } else {
+            SubObject *o = (SubObject *)h;
+            for (int i = 0; i < o->count; i++) {
+                SubGcHeader *ch = gc_val_header(o->values[i]);
+                if (ch) ch->gc_refs--;
+            }
+        }
+    }
+
+    /* Pass 3: BFS from external roots (gc_refs > 0) */
+    SubGcHeader **queue = malloc((size_t)g_gc_tracked * sizeof(SubGcHeader *));
+    if (!queue) {
+        g_gc_in_progress = 0;
+        return 0;
+    }
+    size_t qh = 0, qt = 0;
+    for (SubGcHeader *h = g_gc_head; h; h = h->next) {
+        if (h->gc_refs > 0) {
+            h->mark = 1;
+            queue[qt++] = h;
+        }
+    }
+    while (qh < qt) {
+        SubGcHeader *cur = queue[qh++];
+        if (cur->kind == GC_KIND_ARRAY) {
+            SubArray *a = (SubArray *)cur;
+            for (int i = 0; i < a->count; i++) {
+                SubGcHeader *ch = gc_val_header(a->items[i]);
+                if (ch && ch->mark == 0) {
+                    ch->mark = 1;
+                    queue[qt++] = ch;
+                }
+            }
+        } else {
+            SubObject *o = (SubObject *)cur;
+            for (int i = 0; i < o->count; i++) {
+                SubGcHeader *ch = gc_val_header(o->values[i]);
+                if (ch && ch->mark == 0) {
+                    ch->mark = 1;
+                    queue[qt++] = ch;
+                }
+            }
+        }
+    }
+    free(queue);
+
+    /* Pass 4: unlink unreachable cyclic containers into garbage list */
+    SubGcHeader *garbage = NULL;
+    long long freed = 0;
+    for (SubGcHeader *h = g_gc_head; h; ) {
+        SubGcHeader *next = h->next;
+        if (h->mark == 0) {
+            gc_untrack(h);
+            h->mark = 2; /* dying */
+            h->next = garbage;
+            garbage = h;
+            freed++;
+        }
+        h = next;
+    }
+
+    /* Pass 5a: break cycles & release non-garbage children safely */
+    for (SubGcHeader *h = garbage; h; h = h->next) {
+        if (h->kind == GC_KIND_ARRAY) {
+            SubArray *a = (SubArray *)h;
+            for (int i = 0; i < a->count; i++) {
+                SubVal child = a->items[i];
+                SubGcHeader *ch = gc_val_header(child);
+                if (ch && ch->mark == 2) {
+                    provenance_release(child.provenance);
+                } else {
+                    val_free(child);
+                }
+            }
+            free(a->items);
+            a->items = NULL;
+            a->count = 0;
+            a->capacity = 0;
+        } else {
+            SubObject *o = (SubObject *)h;
+            for (int i = 0; i < o->count; i++) {
+                free(o->keys[i]);
+                SubVal child = o->values[i];
+                SubGcHeader *ch = gc_val_header(child);
+                if (ch && ch->mark == 2) {
+                    provenance_release(child.provenance);
+                } else {
+                    val_free(child);
+                }
+            }
+            free(o->keys);
+            free(o->values);
+            o->keys = NULL;
+            o->values = NULL;
+            o->count = 0;
+            o->capacity = 0;
+        }
+    }
+
+    /* Pass 5b: free the container structs themselves */
+    for (SubGcHeader *h = garbage; h; ) {
+        SubGcHeader *next = h->next;
+        free(h);
+        h = next;
+    }
+
+    g_gc_total_freed += freed;
+    g_gc_in_progress = 0;
+    return freed;
+}
+
 static SubVal make_array_val(void) {
+    gc_maybe_collect();
     SubVal r = {VAL_ARRAY, {.arr = NULL}, NULL};
     r.arr = calloc(1, sizeof(SubArray));
-    if (r.arr) r.arr->refcount = 1;
+    if (r.arr) {
+        r.arr->refcount = 1;
+        gc_track(&r.arr->gc, GC_KIND_ARRAY);
+    }
     return r;
 }
 
 static SubVal make_object_val(void) {
+    gc_maybe_collect();
     SubVal r = {VAL_OBJECT, {.obj = NULL}, NULL};
     r.obj = calloc(1, sizeof(SubObject));
-    if (r.obj) r.obj->refcount = 1;
+    if (r.obj) {
+        r.obj->refcount = 1;
+        gc_track(&r.obj->gc, GC_KIND_OBJECT);
+    }
     return r;
 }
 
@@ -360,7 +573,9 @@ static void val_free(SubVal v) {
         break;
     case VAL_ARRAY:
         if (v.arr) {
+            if (v.arr->gc.mark == 2) break;
             if (--v.arr->refcount > 0) break;
+            gc_untrack(&v.arr->gc);
             for (int i = 0; i < v.arr->count; i++)
                 val_free(v.arr->items[i]);
             free(v.arr->items);
@@ -369,7 +584,9 @@ static void val_free(SubVal v) {
         break;
     case VAL_OBJECT:
         if (v.obj) {
+            if (v.obj->gc.mark == 2) break;
             if (--v.obj->refcount > 0) break;
+            gc_untrack(&v.obj->gc);
             for (int i = 0; i < v.obj->count; i++) {
                 free(v.obj->keys[i]);
                 val_free(v.obj->values[i]);
@@ -699,6 +916,8 @@ static SubVal val_to_str(SubVal v) {
     case VAL_FUNC:
         return make_str("<function>");
     case VAL_ARRAY: {
+        if (v.arr && v.arr->gc.visiting) return make_str("[...]");
+        if (v.arr) v.arr->gc.visiting = 1;
         size_t cap = 256;
         char  *str = malloc(cap);
         size_t len = 0;
@@ -715,10 +934,13 @@ static SubVal val_to_str(SubVal v) {
         }
         str[len++] = ']';
         str[len]   = '\0';
+        if (v.arr) v.arr->gc.visiting = 0;
         SubVal r = {VAL_STRING, .sv = str};
         return r;
     }
     case VAL_OBJECT: {
+        if (v.obj && v.obj->gc.visiting) return make_str("{...}");
+        if (v.obj) v.obj->gc.visiting = 1;
         size_t cap = 256;
         char  *str = malloc(cap);
         size_t len = 0;
@@ -735,6 +957,7 @@ static SubVal val_to_str(SubVal v) {
         }
         str[len++] = '}';
         str[len]   = '\0';
+        if (v.obj) v.obj->gc.visiting = 0;
         SubVal r = {VAL_STRING, .sv = str};
         return r;
     }
@@ -756,16 +979,20 @@ static void print_val(SubVal v) {
     case VAL_NULL:   printf("null"); break;
     case VAL_FUNC:   printf("<function>"); break;
     case VAL_ARRAY: {
+        if (v.arr && v.arr->gc.visiting) { printf("[...]"); break; }
+        if (v.arr) v.arr->gc.visiting = 1;
         printf("[");
         for (int i = 0; i < (v.arr ? v.arr->count : 0); i++) {
             if (i > 0) printf(", ");
             print_val(v.arr->items[i]);
         }
-
         printf("]");
+        if (v.arr) v.arr->gc.visiting = 0;
         break;
     }
     case VAL_OBJECT: {
+        if (v.obj && v.obj->gc.visiting) { printf("{...}"); break; }
+        if (v.obj) v.obj->gc.visiting = 1;
         printf("{");
         for (int i = 0; i < (v.obj ? v.obj->count : 0); i++) {
             if (i > 0) printf(", ");
@@ -773,6 +1000,7 @@ static void print_val(SubVal v) {
             print_val(v.obj->values[i]);
         }
         printf("}");
+        if (v.obj) v.obj->gc.visiting = 0;
         break;
     }
     }
@@ -2063,6 +2291,38 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
         if (fn && strcmp(fn, "args") == 0)
             return builtin_args();
+
+        if (fn && strcmp(fn, "gc_collect") == 0) {
+            return make_int(gc_collect_internal());
+        }
+
+        if (fn && strcmp(fn, "gc_stats") == 0) {
+            /* Snapshot counters before allocating the stats object itself. */
+            long long tracked     = g_gc_tracked;
+            long long collections = g_gc_collections;
+            long long freed       = g_gc_total_freed;
+            long long threshold   = g_gc_threshold;
+            SubVal obj = make_object_val();
+            if (obj.obj) {
+                object_set(obj.obj, "tracked",     make_int(tracked));
+                object_set(obj.obj, "collections", make_int(collections));
+                object_set(obj.obj, "freed",       make_int(freed));
+                object_set(obj.obj, "threshold",   make_int(threshold));
+            }
+            return obj;
+        }
+
+        if (fn && strcmp(fn, "gc_threshold") == 0) {
+            long long prev = g_gc_threshold;
+            if (node->child_count >= 1) {
+                SubVal tv = eval(node->children[0], env);
+                long long next = val_as_int(tv);
+                val_free(tv);
+                if (next < 0) next = 0;
+                g_gc_threshold = next;
+            }
+            return make_int(prev);
+        }
 
         if (fn && strcmp(fn, "ord") == 0) {
             if (node->child_count < 1) {
@@ -3690,6 +3950,9 @@ int interpret_file(const char *path) {
         env_free(global);
         vm_rc = g_runtime_aborted ? 1 : 0;
     }
+
+    /* Reclaim any remaining cyclic container graphs cleanly before exit. */
+    gc_collect_internal();
 
     parser_free_ast(ast);
     lexer_free_tokens(toks, ntok);

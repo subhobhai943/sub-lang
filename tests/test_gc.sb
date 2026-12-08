@@ -1,0 +1,114 @@
+# ============================================================
+# SUB Cycle-Collecting Garbage Collector Test Suite
+# ============================================================
+
+fn assert_true(cond, msg) {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn tracked_now() {
+    let s = gc_stats()
+    return s.tracked
+}
+
+fn freed_total() {
+    let s = gc_stats()
+    return s.freed
+}
+
+# 1. Start from a clean baseline
+gc_collect()
+assert_true(tracked_now() == 0, "baseline tracked should be 0")
+
+# 2. Direct object self-cycle is reclaimed by gc_collect()
+fn make_self_cycle() {
+    let node = {name: "self"}
+    node.self = node
+}
+make_self_cycle()
+assert_true(tracked_now() == 1, "orphaned self-cycle should be tracked before GC")
+let freed_self = gc_collect()
+assert_true(freed_self == 1, "gc_collect should reclaim self-cycle")
+assert_true(tracked_now() == 0, "tracked should return to 0 after self-cycle GC")
+
+# 3. Mutual object cycle + mixed array cycle
+fn make_mutual_and_array_cycles() {
+    let a = {id: 1}
+    let b = {id: 2}
+    a.next = b
+    b.next = a
+
+    let arr = [10, 20]
+    push(arr, arr)
+}
+make_mutual_and_array_cycles()
+assert_true(tracked_now() == 3, "mutual pair + cyclic array should be 3 tracked containers")
+let freed_mix = gc_collect()
+assert_true(freed_mix == 3, "gc_collect should reclaim mutual pair + self-referencing array")
+assert_true(tracked_now() == 0, "tracked should return to 0 after mixed cycle GC")
+
+# 4. Live cyclic graph & shared live child survive collection intact
+let live_shared = {tag: "alive", value: 99}
+let live_ring_a = {name: "A", shared: live_shared}
+let live_ring_b = {name: "B", next: live_ring_a}
+live_ring_a.next = live_ring_b
+
+fn make_dead_cycle_referencing_live(keep) {
+    let d1 = {keep: keep, payload: "temp-string-1"}
+    let d2 = {keep: keep, payload: "temp-string-2"}
+    d1.peer = d2
+    d2.peer = d1
+}
+make_dead_cycle_referencing_live(live_shared)
+
+let freed_dead = gc_collect()
+assert_true(freed_dead == 2, "dead cycle pointing to live object should free exactly 2 objects")
+assert_true(tracked_now() == 3, "3 live containers (shared + ring A/B) should remain tracked")
+assert_true(live_shared.tag == "alive" && live_shared.value == 99, "shared live object must survive")
+assert_true(live_ring_a.next.name == "B" && live_ring_b.next.name == "A", "live ring must survive")
+
+# 5. Cycle-safe formatting (str / println must not stack-overflow)
+let cyc_obj = {k: 1}
+cyc_obj.me = cyc_obj
+let obj_s = str(cyc_obj)
+assert_true(obj_s == "{k: 1, me: {...}}", "cycle-safe str(obj) mismatch: " + obj_s)
+
+let cyc_arr = [7]
+push(cyc_arr, cyc_arr)
+let arr_s = str(cyc_arr)
+assert_true(arr_s == "[7, [...]]", "cycle-safe str(arr) mismatch: " + arr_s)
+
+cyc_obj = null
+cyc_arr = null
+let freed_fmt = gc_collect()
+assert_true(freed_fmt == 2, "formatted cyclic obj+arr should be reclaimed")
+
+# 6. Automatic threshold-triggered collection prevents unbounded cycle leaks
+let old_thresh = gc_threshold(128)
+assert_true(old_thresh == 4096, "default gc_threshold should be 4096")
+
+let i = 0
+while i < 1500 {
+    let x = {v: i}
+    let y = {v: i + 1}
+    x.other = y
+    y.other = x
+    i = i + 1
+}
+
+assert_true(tracked_now() < 400, "auto-GC should keep tracked containers bounded")
+assert_true(freed_total() >= 2500, "auto-GC should have reclaimed thousands of cyclic objects")
+
+# Restore threshold and clean up remaining live refs
+gc_threshold(old_thresh)
+live_ring_a = null
+live_ring_b = null
+live_shared = null
+let final_freed = gc_collect()
+assert_true(final_freed >= 2, "live ring should be reclaimed once unreferenced")
+assert_true(tracked_now() == 0, "all containers should be freed at end")
+
+println("GC_TESTS_OK")

@@ -575,7 +575,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "net_download") == 0 ||
                                 strcmp(fn_name, "write_file") == 0 ||
                                 strcmp(fn_name, "append_file") == 0 ||
-                                strcmp(fn_name, "write_bytes") == 0)) {
+                                strcmp(fn_name, "write_bytes") == 0 ||
+                                strcmp(fn_name, "gc_collect") == 0 ||
+                                strcmp(fn_name, "gc_threshold") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_INT;
@@ -635,7 +637,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     node->data_type = TYPE_ARRAY;
                     return TYPE_ARRAY;
                 }
-                if (fn_name && strcmp(fn_name, "exec") == 0) {
+                if (fn_name && (strcmp(fn_name, "exec") == 0 ||
+                                strcmp(fn_name, "gc_stats") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_OBJECT;

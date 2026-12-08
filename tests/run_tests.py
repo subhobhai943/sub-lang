@@ -457,6 +457,13 @@ def main():
     else:
         fail("subi: extended stdlib modules", f"exit {rc}: {out}")
 
+    gc_file = os.path.join(SCRIPT_DIR, "test_gc.sb")
+    rc, out = run([SUBI, gc_file], cwd=ROOT_DIR)
+    if rc == 0 and "GC_TESTS_OK" in out:
+        print("  OK   subi: cycle-collecting GC")
+    else:
+        fail("subi: cycle-collecting GC", f"exit {rc}: {out}")
+
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
     # concatenation.
