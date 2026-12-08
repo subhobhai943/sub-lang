@@ -213,12 +213,12 @@ jobs:
           make USE_RUST=1 all
           ./subi tests/test_fast_kernels.sb
           python3 -c 'import subprocess, tempfile, os
-f = tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False)
-f.write("println(fast_backend())\n"); f.close()
-out = subprocess.check_output(["./subi", f.name], text=True).strip()
-os.unlink(f.name)
-assert out == "rust", f"expected rust fast backend, got {out!r}"
-print("Verified fast_backend() == rust")'
+          f = tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False)
+          f.write("println(fast_backend())\n"); f.close()
+          out = subprocess.check_output(["./subi", f.name], text=True).strip()
+          os.unlink(f.name)
+          assert out == "rust", f"expected rust fast backend, got {out!r}"
+          print("Verified fast_backend() == rust")'
 
       - name: Record which toolchains are present
         # The harness skips a target whose toolchain is missing, so print the
