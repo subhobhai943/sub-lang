@@ -464,6 +464,13 @@ def main():
     else:
         fail("subi: cycle-collecting GC", f"exit {rc}: {out}")
 
+    fast_file = os.path.join(SCRIPT_DIR, "test_fast_kernels.sb")
+    rc, out = run([SUBI, fast_file], cwd=ROOT_DIR)
+    if rc == 0 and "FAST_KERNELS_OK:" in out:
+        print("  OK   subi: fast runtime kernels")
+    else:
+        fail("subi: fast runtime kernels", f"exit {rc}: {out}")
+
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
     # concatenation.

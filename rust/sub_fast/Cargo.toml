@@ -1,0 +1,21 @@
+[package]
+name = "sub_fast"
+version = "1.0.12"
+edition = "2021"
+description = "Performance-critical, memory-safe Rust kernels for the SUB language runtime"
+license = "MIT"
+
+[lib]
+name = "sub_fast"
+crate-type = ["staticlib", "rlib"]
+
+# Zero external dependencies so offline builds, Linux distro packaging,
+# and cross-platform CI never require crates.io downloads.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

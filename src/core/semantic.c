@@ -595,7 +595,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     node->data_type = TYPE_STRING;
                     return TYPE_STRING;
                 }
-                if (fn_name && strcmp(fn_name, "sha256") == 0) {
+                if (fn_name && (strcmp(fn_name, "sha256") == 0 ||
+                                strcmp(fn_name, "fast_backend") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_STRING;
@@ -614,7 +615,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_BOOL;
                 }
                 if (fn_name && (strcmp(fn_name, "list_dir") == 0 ||
-                                strcmp(fn_name, "read_bytes") == 0)) {
+                                strcmp(fn_name, "read_bytes") == 0 ||
+                                strcmp(fn_name, "fast_sort") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_ARRAY;

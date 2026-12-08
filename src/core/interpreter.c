@@ -25,6 +25,7 @@
 #include "interpreter.h"
 #include "vm.h"
 #include "module.h"
+#include "sub_fast.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -520,8 +521,10 @@ static long long gc_collect_internal(void) {
             }
             free(o->keys);
             free(o->values);
+            sub_fast_map_free(o->index);
             o->keys = NULL;
             o->values = NULL;
+            o->index = NULL;
             o->count = 0;
             o->capacity = 0;
         }
@@ -593,6 +596,7 @@ static void val_free(SubVal v) {
             }
             free(v.obj->keys);
             free(v.obj->values);
+            sub_fast_map_free(v.obj->index);
             free(v.obj);
         }
         break;
@@ -652,14 +656,39 @@ static SubVal array_pop(SubArray *arr) {
    Object Helpers
    ================================================================ */
 
-static void object_set(SubObject *obj, const char *key, SubVal val) {
-    if (!obj) return;
+#define SUB_OBJECT_INDEX_THRESHOLD 12
+
+static int object_find_index(const SubObject *obj, const char *key) {
+    if (!obj || !key) return -1;
+    if (obj->index) {
+        size_t klen = strlen(key);
+        uint64_t h = sub_fast_hash64((const uint8_t *)key, klen);
+        return sub_fast_map_get(obj->index, (const uint8_t *)key, klen, h);
+    }
     for (int i = 0; i < obj->count; i++) {
-        if (strcmp(obj->keys[i], key) == 0) {
-            val_free(obj->values[i]);
-            obj->values[i] = val;
-            return;
-        }
+        if (strcmp(obj->keys[i], key) == 0) return i;
+    }
+    return -1;
+}
+
+static void object_ensure_index(SubObject *obj) {
+    if (!obj || obj->index || obj->count < SUB_OBJECT_INDEX_THRESHOLD) return;
+    obj->index = sub_fast_map_new((uint32_t)(obj->count * 2));
+    if (!obj->index) return;
+    for (int i = 0; i < obj->count; i++) {
+        size_t klen = strlen(obj->keys[i]);
+        uint64_t h = sub_fast_hash64((const uint8_t *)obj->keys[i], klen);
+        sub_fast_map_insert(obj->index, (const uint8_t *)obj->keys[i], klen, h, i);
+    }
+}
+
+static void object_set(SubObject *obj, const char *key, SubVal val) {
+    if (!obj || !key) return;
+    int existing = object_find_index(obj, key);
+    if (existing >= 0) {
+        val_free(obj->values[existing]);
+        obj->values[existing] = val;
+        return;
     }
     if (obj->count >= obj->capacity) {
         int new_cap = obj->capacity ? obj->capacity * 2 : 8;
@@ -667,17 +696,21 @@ static void object_set(SubObject *obj, const char *key, SubVal val) {
         obj->values = realloc(obj->values,  (size_t)new_cap * sizeof(SubVal));
         obj->capacity = new_cap;
     }
-    obj->keys[obj->count]   = strdup(key);
-    obj->values[obj->count] = val;
+    int idx = obj->count;
+    obj->keys[idx]   = strdup(key);
+    obj->values[idx] = val;
     obj->count++;
+    if (obj->index) {
+        size_t klen = strlen(key);
+        uint64_t h = sub_fast_hash64((const uint8_t *)key, klen);
+        sub_fast_map_insert(obj->index, (const uint8_t *)key, klen, h, idx);
+    } else if (obj->count >= SUB_OBJECT_INDEX_THRESHOLD) {
+        object_ensure_index(obj);
+    }
 }
 
 static int object_has_key(SubObject *obj, const char *key) {
-    if (!obj || !key) return 0;
-    for (int i = 0; i < obj->count; i++) {
-        if (strcmp(obj->keys[i], key) == 0) return 1;
-    }
-    return 0;
+    return object_find_index(obj, key) >= 0;
 }
 
 static SubVal object_get(SubObject *obj, const char *key) {
@@ -685,10 +718,8 @@ static SubVal object_get(SubObject *obj, const char *key) {
         runtime_error("cannot access property '%s' of null", key);
         return NULL_VAL;
     }
-    for (int i = 0; i < obj->count; i++) {
-        if (strcmp(obj->keys[i], key) == 0)
-            return obj->values[i];
-    }
+    int idx = object_find_index(obj, key);
+    if (idx >= 0) return obj->values[idx];
     runtime_error("undefined object property '%s'", key);
     return NULL_VAL;
 }
@@ -727,71 +758,19 @@ static char *read_file_bytes(const char *path, size_t *out_len) {
     return data;
 }
 
-static uint32_t sha256_rotr(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32 - n));
-}
-
 static char *sha256_string(const char *input) {
-    static const uint32_t k[64] = {
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
-        0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
-        0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
-        0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
-        0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
-        0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
-        0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
-        0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
-        0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-    };
-    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-                     0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    size_t len = strlen(input ? input : "");
-    if (len > (SIZE_MAX - 72) / 8) {
-        runtime_error("sha256: input is too large");
-        return NULL;
-    }
-    size_t total = ((len + 9 + 63) / 64) * 64;
-    unsigned char *msg = calloc(total, 1);
-    if (!msg) {
-        runtime_error("sha256: out of memory");
-        return NULL;
-    }
-    memcpy(msg, input ? input : "", len);
-    msg[len] = 0x80;
-    uint64_t bits = (uint64_t)len * 8;
-    for (int i = 0; i < 8; i++) msg[total - 1 - i] = (unsigned char)(bits >> (i * 8));
-    for (size_t off = 0; off < total; off += 64) {
-        uint32_t w[64];
-        for (int i = 0; i < 16; i++)
-            w[i] = ((uint32_t)msg[off+i*4] << 24) | ((uint32_t)msg[off+i*4+1] << 16) |
-                   ((uint32_t)msg[off+i*4+2] << 8) | msg[off+i*4+3];
-        for (int i = 16; i < 64; i++) {
-            uint32_t s0 = sha256_rotr(w[i-15],7) ^ sha256_rotr(w[i-15],18) ^ (w[i-15] >> 3);
-            uint32_t s1 = sha256_rotr(w[i-2],17) ^ sha256_rotr(w[i-2],19) ^ (w[i-2] >> 10);
-            w[i] = w[i-16] + s0 + w[i-7] + s1;
-        }
-        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], q=h[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t s1 = sha256_rotr(e,6) ^ sha256_rotr(e,11) ^ sha256_rotr(e,25);
-            uint32_t ch = (e & f) ^ (~e & g);
-            uint32_t t1 = q + s1 + ch + k[i] + w[i];
-            uint32_t s0 = sha256_rotr(a,2) ^ sha256_rotr(a,13) ^ sha256_rotr(a,22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = s0 + maj;
-            q=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
-        }
-        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=q;
-    }
-    free(msg);
+    const char *s = input ? input : "";
+    size_t len = strlen(s);
     char *out = malloc(65);
     if (!out) {
         runtime_error("sha256: out of memory");
         return NULL;
     }
-    for (int i = 0; i < 8; i++)
-        snprintf(out + i * 8, 9, "%08x", h[i]);
+    if (sub_fast_sha256_hex((const uint8_t *)s, len, out) != 0) {
+        free(out);
+        runtime_error("sha256: hashing failed");
+        return NULL;
+    }
     return out;
 }
 
@@ -2322,6 +2301,75 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
                 g_gc_threshold = next;
             }
             return make_int(prev);
+        }
+
+        if (fn && strcmp(fn, "fast_backend") == 0) {
+            return make_str(sub_fast_backend_name());
+        }
+
+        if (fn && strcmp(fn, "fast_sort") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("fast_sort needs an array");
+                return make_array_val();
+            }
+            SubVal av = eval(node->children[0], env);
+            if (av.type != VAL_ARRAY || !av.arr) {
+                val_free(av);
+                runtime_error("fast_sort expects an array");
+                return make_array_val();
+            }
+            int n = av.arr->count;
+            SubVal out = make_array_val();
+            if (n == 0 || !out.arr) {
+                val_free(av);
+                return out;
+            }
+            int all_int = 1, all_num = 1;
+            for (int i = 0; i < n; i++) {
+                ValType t = av.arr->items[i].type;
+                if (t != VAL_INT) all_int = 0;
+                if (t != VAL_INT && t != VAL_FLOAT) { all_num = 0; break; }
+            }
+            if (all_int) {
+                int64_t *buf = malloc((size_t)n * sizeof(int64_t));
+                if (buf) {
+                    for (int i = 0; i < n; i++) buf[i] = (int64_t)av.arr->items[i].iv;
+                    sub_fast_sort_i64(buf, (size_t)n);
+                    for (int i = 0; i < n; i++) array_push(out.arr, make_int((long long)buf[i]));
+                    free(buf);
+                }
+            } else if (all_num) {
+                double *buf = malloc((size_t)n * sizeof(double));
+                if (buf) {
+                    for (int i = 0; i < n; i++) {
+                        SubVal it = av.arr->items[i];
+                        buf[i] = (it.type == VAL_FLOAT) ? it.fv : (double)it.iv;
+                    }
+                    sub_fast_sort_f64(buf, (size_t)n);
+                    for (int i = 0; i < n; i++) array_push(out.arr, make_float(buf[i]));
+                    free(buf);
+                }
+            } else {
+                for (int i = 0; i < n; i++) array_push(out.arr, val_copy(av.arr->items[i]));
+                /* Fallback insertion/merge ordering by string representation */
+                for (int i = 1; i < n; i++) {
+                    SubVal key_v = out.arr->items[i];
+                    SubVal ks = val_to_str(key_v);
+                    int j = i - 1;
+                    while (j >= 0) {
+                        SubVal js = val_to_str(out.arr->items[j]);
+                        int cmp = strcmp(js.sv ? js.sv : "", ks.sv ? ks.sv : "");
+                        val_free(js);
+                        if (cmp <= 0) break;
+                        out.arr->items[j + 1] = out.arr->items[j];
+                        j--;
+                    }
+                    out.arr->items[j + 1] = key_v;
+                    val_free(ks);
+                }
+            }
+            val_free(av);
+            return out;
         }
 
         if (fn && strcmp(fn, "ord") == 0) {
@@ -3972,6 +4020,7 @@ void   interp_array_push(SubArray *arr, SubVal item)      { array_push(arr, item
 SubVal interp_array_pop(SubArray *arr)                    { return array_pop(arr); }
 void   interp_object_set(SubObject *obj, const char *k, SubVal v) { object_set(obj, k, v); }
 SubVal interp_object_get(SubObject *obj, const char *k)   { return object_get(obj, k); }
+int    interp_object_find(const SubObject *obj, const char *k) { return object_find_index(obj, k); }
 SubVal interp_val_to_str(SubVal v)                        { return val_to_str(v); }
 void   interp_print_val(SubVal v)                         { print_val(v); }
 int    interp_is_truthy(SubVal v)                         { return is_truthy(v); }

@@ -1,0 +1,68 @@
+# ============================================================
+# SUB Fast Native Kernels Test Suite (Rust staticlib / C11 ABI)
+# ============================================================
+
+fn assert_true(cond, msg) {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+# 1. Backend identification
+let backend = fast_backend()
+assert_true(backend == "rust" || backend == "c", "unexpected fast_backend(): " + backend)
+
+# 2. O(1) hash-indexed SubObject dictionary (>12 keys promotes to SubFastMap)
+let dict = {}
+let i = 0
+while i < 3000 {
+    let k = "k_" + str(i)
+    dict[k] = i * 3 + 1
+    i = i + 1
+}
+
+# Verify updates & reads across 3,000 keys
+i = 0
+while i < 1000 {
+    let k = "k_" + str(i)
+    dict[k] = i * 5
+    i = i + 1
+}
+
+assert_true(len(object_keys(dict)) == 3000, "dict should have 3000 unique keys")
+assert_true(dict["k_0"] == 0, "updated key k_0 mismatch")
+assert_true(dict["k_999"] == 4995, "updated key k_999 mismatch")
+assert_true(dict["k_1000"] == 3001, "original key k_1000 mismatch")
+assert_true(dict["k_2999"] == 8998, "original key k_2999 mismatch")
+assert_true(has_key(dict, "k_1500"), "has_key should find k_1500")
+assert_true(!has_key(dict, "k_99999"), "has_key should reject missing key")
+
+# Release indexed object and verify cycle GC cleans up SubFastMap safely
+dict = null
+gc_collect()
+
+# 3. Streaming zero-allocation SHA-256 vectors
+assert_true(sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty string mismatch")
+assert_true(sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 'abc' mismatch")
+let multi_h = sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+assert_true(multi_h == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 multi-block mismatch")
+
+# 4. fast_sort() on integers, floats, strings, and edge cases
+let nums = [42, -7, 100, 0, 42, -999, 13]
+let sorted_nums = fast_sort(nums)
+assert_true(str(sorted_nums) == "[-999, -7, 0, 13, 42, 42, 100]", "fast_sort int mismatch: " + str(sorted_nums))
+assert_true(nums[0] == 42, "fast_sort must not mutate input array")
+
+let flts = [3.5, -1.25, 0.0, 2.0, -1.25]
+let sorted_flts = fast_sort(flts)
+assert_true(sorted_flts[0] == -1.25 && sorted_flts[1] == -1.25 && sorted_flts[4] == 3.5, "fast_sort float mismatch")
+
+let words = ["zebra", "apple", "mango", "banana"]
+let sorted_words = fast_sort(words)
+assert_true(str(sorted_words) == "[apple, banana, mango, zebra]", "fast_sort string mismatch: " + str(sorted_words))
+
+assert_true(len(fast_sort([])) == 0, "fast_sort empty array mismatch")
+assert_true(str(fast_sort([7])) == "[7]", "fast_sort singleton mismatch")
+
+println("FAST_KERNELS_OK:" + backend)

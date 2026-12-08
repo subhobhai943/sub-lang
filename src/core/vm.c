@@ -735,6 +735,7 @@ static int is_known_builtin(const char *name) {
         "read_bytes", "write_bytes", "chmod", "exit", "exec",
         "net_fetch", "net_post", "net_download",
         "gc_collect", "gc_stats", "gc_threshold",
+        "fast_sort", "fast_backend",
         NULL
     };
     for (int i = 0; builtins[i]; i++)
@@ -2692,14 +2693,13 @@ static int vm_run(VmProg *prog) {
                 *sp++ = vm_make_int(n);
                 DISPATCH();
             }
-            for (int i = 0; i < o->count; i++) {
-                if (strcmp(o->keys[i], key) == 0) {
-                    if (i < 65535) ip[-1].b = (uint16_t)i;
-                    SubVal res = vm_copy_fast(o->values[i]);
-                    vm_free_fast(obj);
-                    *sp++ = res;
-                    DISPATCH();
-                }
+            int found = interp_object_find(o, key);
+            if (found >= 0) {
+                if (found < 65535) ip[-1].b = (uint16_t)found;
+                SubVal res = vm_copy_fast(o->values[found]);
+                vm_free_fast(obj);
+                *sp++ = res;
+                DISPATCH();
             }
             vm_free_fast(obj);
             char msg[128];
@@ -2743,12 +2743,8 @@ static int vm_run(VmProg *prog) {
                 DISPATCH();
             }
             interp_object_set(o, key, vm_copy_fast(val));
-            for (int i = 0; i < o->count; i++) {
-                if (strcmp(o->keys[i], key) == 0) {
-                    if (i < 65535) ip[-1].b = (uint16_t)i;
-                    break;
-                }
-            }
+            int found = interp_object_find(o, key);
+            if (found >= 0 && found < 65535) ip[-1].b = (uint16_t)found;
             vm_free_fast(obj);
             *sp++ = val;
         } else {
@@ -2769,13 +2765,8 @@ static int vm_run(VmProg *prog) {
             if (ic < (uint16_t)o->count && strcmp(o->keys[ic], key) == 0) {
                 found = (int)ic;
             } else {
-                for (int i = 0; i < o->count; i++) {
-                    if (strcmp(o->keys[i], key) == 0) {
-                        found = i;
-                        if (i < 65535) ip[-1].b = (uint16_t)i;
-                        break;
-                    }
-                }
+                found = interp_object_find(o, key);
+                if (found >= 0 && found < 65535) ip[-1].b = (uint16_t)found;
             }
             if (found >= 0) {
                 SubVal *slot = &o->values[found];

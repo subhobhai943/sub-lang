@@ -15,6 +15,7 @@
 struct SubVal;
 typedef struct SubVal SubVal;
 typedef struct SubProvenance SubProvenance;
+struct SubFastMap;
 
 /* ---------- Cycle-Collecting GC Header ---------- */
 
@@ -45,12 +46,13 @@ typedef struct SubArray {
 /* ---------- Dynamic Object Value ---------- */
 
 typedef struct SubObject {
-    SubGcHeader gc;
-    char      **keys;
-    SubVal     *values;
-    int         count;
-    int         capacity;
-    int         refcount;
+    SubGcHeader        gc;
+    char             **keys;
+    SubVal            *values;
+    struct SubFastMap *index;
+    int                count;
+    int                capacity;
+    int                refcount;
 } SubObject;
 
 /* ---------- Runtime Value ---------- */

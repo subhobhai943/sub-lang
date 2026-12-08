@@ -60,6 +60,7 @@ build/
 dist/
 out/
 target/
+rust/sub_fast/target/
 
 # Test outputs
 *_output.txt

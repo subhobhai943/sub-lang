@@ -29,6 +29,7 @@ void   interp_array_push(SubArray *arr, SubVal item);
 SubVal interp_array_pop(SubArray *arr);
 void   interp_object_set(SubObject *obj, const char *key, SubVal val);
 SubVal interp_object_get(SubObject *obj, const char *key);
+int    interp_object_find(const SubObject *obj, const char *key);
 SubVal interp_val_to_str(SubVal v);
 void   interp_print_val(SubVal v);
 int    interp_is_truthy(SubVal v);

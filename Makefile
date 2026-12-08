@@ -44,6 +44,50 @@ endif
 # warnings job while the ordinary build kept working.
 CFLAGS += $(ARCH_CFLAGS) $(EXTRA_CFLAGS)
 
+# Optional Rust acceleration crate (`rust/sub_fast`, zero external crates).
+# USE_RUST=auto (default): uses Rust when `cargo` is on PATH for native builds,
+#                          otherwise falls back seamlessly to C11.
+# USE_RUST=1:              require and link rust/sub_fast/target/release/libsub_fast.a.
+# USE_RUST=0:              force the portable C11 fallback.
+USE_RUST ?= auto
+HAS_CARGO := $(shell command -v cargo 2>/dev/null)
+IS_CROSS_WIN := $(if $(findstring mingw,$(CC_TARGET)),$(if $(findstring MINGW,$(UNAME_S)),,yes),)
+ifeq ($(USE_RUST),1)
+    RUST_ENABLED = yes
+else ifeq ($(USE_RUST),auto)
+    ifneq ($(HAS_CARGO),)
+        ifneq ($(IS_CROSS_WIN),yes)
+            RUST_ENABLED = yes
+        endif
+    endif
+endif
+
+# Portable baseline CPU flags for Rust staticlib (never target-cpu=native).
+ifneq (,$(filter x86_64% amd64%,$(TARGET_ARCH)))
+    RUST_CPU_FLAGS = -C target-cpu=x86-64
+else ifneq (,$(filter aarch64% arm64%,$(TARGET_ARCH)))
+    RUST_CPU_FLAGS = -C target-cpu=generic
+else
+    RUST_CPU_FLAGS =
+endif
+
+SUB_FAST_RUST_LIB = rust/sub_fast/target/release/libsub_fast.a
+SUB_FAST_RUST_SRC = rust/sub_fast/Cargo.toml rust/sub_fast/src/lib.rs rust/sub_fast/src/map.rs rust/sub_fast/src/sha256.rs
+SUB_FAST_FALLBACK_OBJ = src/core/sub_fast_fallback.o
+
+ifeq ($(RUST_ENABLED),yes)
+    SUB_FAST_LINK = $(SUB_FAST_RUST_LIB)
+    RUST_SYS_LIBS =
+    ifneq (,$(findstring mingw,$(CC_TARGET)))
+        RUST_SYS_LIBS += -lws2_32 -luserenv -lbcrypt -lntdll
+    else ifeq ($(UNAME_S),Linux)
+        RUST_SYS_LIBS += -ldl
+    endif
+else
+    SUB_FAST_LINK = $(SUB_FAST_FALLBACK_OBJ)
+    RUST_SYS_LIBS =
+endif
+
 # Retargetable multi-architecture native backends (zero GCC/as/ld required):
 # Linux/Android static ELF (x86-64, AArch64, ARM32, RISC-V 64/32, x86-32)
 # and Windows x86-64 standalone PE32+ (.exe) emitter.
@@ -100,33 +144,39 @@ else
     CFLAGS += -DLINUX
 endif
 
-.PHONY: all clean compiler native_compiler interpreter install install-tools \
+.PHONY: all clean compiler native_compiler interpreter rust-test install install-tools \
         install-doc install-desktop uninstall help
 
 # Default target - build all three
 all: compiler native_compiler interpreter
-	@echo "Build complete!"
+	@echo "Build complete! (fast kernels: $(if $(filter yes,$(RUST_ENABLED)),Rust staticlib,portable C11))"
 	@echo "Compiler/Transpiler: ./$(COMPILER_TARGET)"
 	@echo "Native Compiler:     ./$(NATIVE_COMPILER_TARGET)"
 	@echo "Interpreter:         ./$(INTERP_TARGET)"
 
+$(SUB_FAST_RUST_LIB): $(SUB_FAST_RUST_SRC)
+	RUSTFLAGS="$(RUST_CPU_FLAGS) $(RUSTFLAGS)" cargo build --release --manifest-path rust/sub_fast/Cargo.toml
+
+rust-test:
+	cargo test --manifest-path rust/sub_fast/Cargo.toml
+
 # Main compiler/transpiler
 compiler: $(COMPILER_TARGET)
 
-$(COMPILER_TARGET): $(COMPILER_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+$(COMPILER_TARGET): $(COMPILER_OBJ) $(SUB_FAST_LINK)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # Native compiler (now uses C backend + gcc)
 native_compiler: $(NATIVE_COMPILER_TARGET)
 
-$(NATIVE_COMPILER_TARGET): $(NATIVE_COMPILER_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+$(NATIVE_COMPILER_TARGET): $(NATIVE_COMPILER_OBJ) $(SUB_FAST_LINK)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # Interpreter
 interpreter: $(INTERP_TARGET)
 
-$(INTERP_TARGET): $(INTERP_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+$(INTERP_TARGET): $(INTERP_OBJ) $(SUB_FAST_LINK)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # -MMD -MP records which headers each object used, so editing a header
 # rebuilds what depends on it. Without this a change to an enum in a shared
@@ -135,17 +185,18 @@ $(INTERP_TARGET): $(INTERP_OBJ)
 %.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-DEPS = $(COMPILER_OBJ:.o=.d) $(NATIVE_COMPILER_OBJ:.o=.d) $(INTERP_OBJ:.o=.d)
+DEPS = $(COMPILER_OBJ:.o=.d) $(NATIVE_COMPILER_OBJ:.o=.d) $(INTERP_OBJ:.o=.d) $(SUB_FAST_FALLBACK_OBJ:.o=.d)
 -include $(DEPS)
 
 # Clean build artifacts
 clean:
 	@echo "Cleaning build artifacts..."
-	@rm -f $(COMPILER_OBJ) $(NATIVE_COMPILER_OBJ) $(INTERP_OBJ)
-	@rm -f $(COMPILER_OBJ:.o=.d) $(NATIVE_COMPILER_OBJ:.o=.d) $(INTERP_OBJ:.o=.d)
+	@rm -f $(COMPILER_OBJ) $(NATIVE_COMPILER_OBJ) $(INTERP_OBJ) $(SUB_FAST_FALLBACK_OBJ)
+	@rm -f $(COMPILER_OBJ:.o=.d) $(NATIVE_COMPILER_OBJ:.o=.d) $(INTERP_OBJ:.o=.d) $(SUB_FAST_FALLBACK_OBJ:.o=.d)
 	@rm -f $(COMPILER_TARGET) $(NATIVE_COMPILER_TARGET) $(INTERP_TARGET)
 	@rm -f sub.exe subc.exe subi.exe
 	@rm -f *.o
+	@rm -rf rust/sub_fast/target
 	@echo "Clean complete."
 
 # Install. The binaries go in bin/ and the standard library in
