@@ -1,0 +1,310 @@
+# Comprehensive test suite for SUB's unique Reversible & Self-Explaining State Engine:
+#   1. First-class atomic transactions (`tx`)
+#   2. Cycle-safe deep `snapshot()` & in-place `restore()`
+#   3. Deep structural `diff()`
+#   4. Canonical key-order-independent SHA-256 `fingerprint()`
+#   5. Live reactive property invariants (`guard()` / `guards()`)
+#   6. Deep runtime immutability (`freeze()` / `is_frozen()`)
+#   7. Built-in per-object time-travel (`timeline()` / `undo()` / `redo()` / `history()`)
+
+fn check(cond, label) {
+    if (!cond) {
+        println("FAIL:", label)
+        exit(1)
+    }
+}
+
+# ------------------------------------------------------------------
+# 1. Live reactive guards (declarative + predicate + wildcard)
+# ------------------------------------------------------------------
+let alice = { name: "Alice", balance: 100, tier: "gold" }
+let bob   = { name: "Bob",   balance: 50,  tier: "silver" }
+
+guard(alice, "balance", { type: "number", min: 0 })
+guard(bob,   "balance", { type: "number", min: 0 })
+guard(alice, "name",    { type: "string", non_empty: true, readonly: true })
+
+fn no_huge_jump(new_val, old_val) {
+    return (new_val - old_val) <= 500
+}
+guard(bob, "balance", no_huge_jump)
+
+let gs = guards(alice)
+check(len(gs) == 2, "guards(alice) has 2 guarded keys")
+
+# Valid write succeeds
+alice.balance = 120
+check(alice.balance == 120, "valid guarded write succeeds")
+
+# Violating min guard throws catchable error and leaves value untouched
+let caught = ""
+try {
+    alice.balance = -10
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "below min"), "min guard violation caught")
+check(alice.balance == 120, "rejected write did not mutate balance")
+
+# Violating type guard
+caught = ""
+try {
+    alice.balance = "oops"
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "expected type"), "type guard violation caught")
+check(alice.balance == 120, "type-rejected write left balance intact")
+
+# Violating readonly guard
+caught = ""
+try {
+    alice.name = "Mallory"
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "readonly"), "readonly guard violation caught")
+check(alice.name == "Alice", "readonly property unchanged")
+
+# Violating predicate guard (new_val, old_val)
+caught = ""
+try {
+    bob.balance = 999
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "predicate"), "predicate guard rejected jump > 500")
+check(bob.balance == 50, "bob balance unchanged after predicate rejection")
+
+# Wildcard guard "*" + unguard with null
+let scores = { math: 90, science: 85 }
+guard(scores, "*", { type: "int", min: 0, max: 100 })
+caught = ""
+try {
+    scores.art = 150
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "exceeds max"), "wildcard guard enforces max on new keys")
+check(!has_key(scores, "art"), "rejected new key was not inserted")
+guard(scores, "*", null)
+scores.art = 150
+check(scores.art == 150, "null removes guard cleanly")
+
+# ------------------------------------------------------------------
+# 2. First-class atomic transactions (`tx`)
+# ------------------------------------------------------------------
+# Successful multi-object transfer commits both atomically
+let alice_ref = alice
+let bob_ref   = bob
+
+tx alice, bob {
+    alice.balance -= 40
+    bob.balance   += 40
+}
+check(alice.balance == 80, "tx commit updates alice")
+check(bob.balance == 90,   "tx commit updates bob")
+
+# Failed transfer: bob gets credited first, then alice violates min:0 guard
+# -> BOTH bob and alice roll back atomically!
+caught = ""
+try {
+    tx alice, bob {
+        bob.balance   += 200
+        alice.balance -= 200
+    }
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "below min"), "tx propagates guard error to catch")
+check(alice.balance == 80,           "tx rolled back alice")
+check(bob.balance == 90,             "tx rolled back bob too")
+check(alice_ref.balance == 80,       "tx rollback preserved alice object identity")
+check(bob_ref.balance == 90,         "tx rollback preserved bob object identity")
+
+# Explicit throw inside nested tx
+let ledger = [10, 20]
+caught = ""
+try {
+    tx alice, ledger {
+        alice.balance += 5
+        push(ledger, 30)
+        tx bob {
+            bob.balance += 10
+            throw "network_timeout"
+        }
+    }
+} catch (e) {
+    caught = e
+}
+check(caught == "network_timeout", "nested tx propagates throw")
+check(alice.balance == 80,         "outer tx rolled back alice")
+check(bob.balance == 90,           "inner tx rolled back bob")
+check(len(ledger) == 2,            "outer tx rolled back array push")
+
+# ------------------------------------------------------------------
+# 3. Cycle-safe snapshot() & atomic in-place restore()
+# ------------------------------------------------------------------
+let cfg = { host: "127.0.0.1", ports: [80, 443], nested: { tls: true } }
+let cfg_alias = cfg
+let snap = snapshot(cfg)
+
+cfg.host = "0.0.0.0"
+push(cfg.ports, 8080)
+cfg.nested.tls = false
+cfg.extra = "temp"
+
+check(snap.host == "127.0.0.1", "snapshot isolated from mutations")
+check(len(snap.ports) == 2,     "snapshot deep-cloned nested array")
+check(snap.nested.tls == true,  "snapshot deep-cloned nested object")
+
+restore(cfg, snap)
+check(cfg.host == "127.0.0.1",        "restore reverted host")
+check(len(cfg.ports) == 2,            "restore reverted nested array")
+check(cfg.nested.tls == true,         "restore reverted nested object")
+check(!has_key(cfg, "extra"),         "restore removed added key")
+check(cfg_alias.host == "127.0.0.1",  "restore preserved live reference identity")
+
+# Cycle-safe snapshot & restore
+let cyc = { id: 1 }
+cyc.self = cyc
+let cyc_snap = snapshot(cyc)
+cyc.id = 999
+restore(cyc, cyc_snap)
+check(cyc.id == 1,        "cyclic restore reverted id")
+check(cyc.self.id == 1,   "cyclic restore preserved self-cycle")
+cyc.self = null
+cyc_snap.self = null
+
+# ------------------------------------------------------------------
+# 4. Deep structural diff()
+# ------------------------------------------------------------------
+let v1 = { a: 1, b: { x: 10, y: 20 }, tags: ["alpha", "beta"], old_key: true }
+let v2 = { a: 1, b: { x: 10, y: 99 }, tags: ["alpha", "beta", "gamma"], new_key: 42 }
+
+let same_d = diff(v1, snapshot(v1))
+check(len(same_d) == 0, "diff of identical values is empty")
+
+let changes = diff(v1, v2)
+check(len(changes) == 4, "diff found exactly 4 structural changes")
+
+let saw_y = false
+let saw_tag = false
+let saw_old = false
+let saw_new = false
+for c in changes {
+    if (c.path == "b.y" && c.kind == "changed" && c.before == 20 && c.after == 99) { saw_y = true }
+    if (c.path == "tags[2]" && c.kind == "added" && c.after == "gamma")            { saw_tag = true }
+    if (c.path == "old_key" && c.kind == "removed" && c.before == true)            { saw_old = true }
+    if (c.path == "new_key" && c.kind == "added" && c.after == 42)                 { saw_new = true }
+}
+check(saw_y && saw_tag && saw_old && saw_new, "diff reported exact paths, kinds, before, after")
+
+# ------------------------------------------------------------------
+# 5. Canonical structural SHA-256 fingerprint()
+# ------------------------------------------------------------------
+let obj_a = { z: 3, a: 1, nested: { second: "two", first: "one" } }
+let obj_b = { a: 1, nested: { first: "one", second: "two" }, z: 3 }
+let obj_c = { a: 1, nested: { first: "one", second: "TWO" }, z: 3 }
+
+let fp_a = fingerprint(obj_a)
+let fp_b = fingerprint(obj_b)
+let fp_c = fingerprint(obj_c)
+
+check(len(fp_a) == 64, "fingerprint returns 64-char SHA-256 hex digest")
+check(fp_a == fp_b,    "fingerprint is key-order independent")
+check(fp_a != fp_c,    "fingerprint changes when nested content changes")
+
+# Cycle-safe fingerprint
+let c1 = { name: "ring" }
+c1.next = c1
+let c2 = { name: "ring" }
+c2.next = c2
+check(fingerprint(c1) == fingerprint(c2), "cyclic graphs produce identical fingerprints")
+c1.next = null
+c2.next = null
+
+# ------------------------------------------------------------------
+# 6. Deep freeze() & is_frozen()
+# ------------------------------------------------------------------
+let settings = freeze({
+    env: "prod",
+    limits: { max_conn: 100 },
+    allowed: ["us", "eu"]
+})
+check(is_frozen(settings) == true,         "root object is frozen")
+check(is_frozen(settings.limits) == true,  "nested object is deeply frozen")
+check(is_frozen(settings.allowed) == true, "nested array is deeply frozen")
+check(is_frozen({ a: 1 }) == false,        "unfrozen object reports false")
+
+caught = ""
+try {
+    settings.limits.max_conn = 999
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "frozen"), "frozen nested object rejects write")
+check(settings.limits.max_conn == 100, "frozen nested object unchanged")
+
+caught = ""
+try {
+    push(settings.allowed, "ap")
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "frozen"), "frozen nested array rejects push")
+check(len(settings.allowed) == 2, "frozen nested array unchanged")
+
+caught = ""
+try {
+    settings.allowed[0] = "xx"
+} catch (e) {
+    caught = e
+}
+check(contains(caught, "frozen"), "frozen nested array rejects index write")
+check(settings.allowed[0] == "us", "frozen array element unchanged")
+
+# ------------------------------------------------------------------
+# 7. Built-in per-object time-travel timeline / undo / redo / history
+# ------------------------------------------------------------------
+let doc = timeline({ title: "Draft", views: 0 })
+doc.title = "Review"
+doc.views = 10
+doc.author = "Ada"
+
+check(len(history(doc)) == 3, "history recorded 3 mutations")
+check(undo(doc) == true,      "undo #1 succeeded")
+check(!has_key(doc, "author"), "undo #1 removed newly added key")
+check(undo(doc) == true,      "undo #2 succeeded")
+check(doc.views == 0,         "undo #2 restored views")
+check(redo(doc) == true,      "redo #1 succeeded")
+check(doc.views == 10,        "redo #1 reapplied views")
+
+# Branching timeline: writing after undo discards the undone future branch
+doc.title = "Published"
+let h = history(doc)
+check(len(h) == 3,             "writing after undo pruned undone branch")
+check(redo(doc) == false,      "redo is false at tip of timeline")
+check(h[2].key == "title" && h[2].before == "Review" && h[2].after == "Published" && h[2].active == true, "history entry contains rev, key, before, after, active")
+
+# Failed tx on timeline-tracked object leaves ZERO ghost entries in history
+let before_hist_len = len(history(doc))
+try {
+    tx doc {
+        doc.views = 9999
+        throw "abort_edit"
+    }
+} catch (e) {
+    # rolled back
+}
+check(doc.views == 10, "tx rolled back timeline object value")
+check(len(history(doc)) == before_hist_len, "failed tx left zero ghost timeline entries")
+
+# Combine with SUB's signature `why` provenance
+let base = 100
+let bonus = 25
+let total = base + bonus
+let proof = why total
+check(proof.value == "125" && proof.depth > 0, "why provenance works alongside reversible state features")
+
+println("UNIQUE_FEATURES_OK")

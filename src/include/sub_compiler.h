@@ -53,6 +53,7 @@ typedef enum {
     TOKEN_FINALLY,        // finally
     TOKEN_THROW,          // throw
     TOKEN_WHY,            // why
+    TOKEN_TX,             // tx (atomic transaction block)
     
     // Embedded Languages
     TOKEN_EMBED,          // embed
@@ -192,7 +193,8 @@ typedef enum {
     AST_SWITCH_STMT,      // switch/match statement
     AST_CASE_CLAUSE,      // case clause in switch
     AST_DEFAULT_CLAUSE,   // default clause in switch
-    AST_WHY_EXPR          // why <expr>
+    AST_WHY_EXPR,         // why <expr>
+    AST_TX_STMT           // tx target1, target2 { ... }
 } ASTNodeType;
 
 /* AST Node Structure */

@@ -471,6 +471,13 @@ def main():
     else:
         fail("subi: fast runtime kernels", f"exit {rc}: {out}")
 
+    unique_file = os.path.join(SCRIPT_DIR, "test_unique_features.sb")
+    rc, out = run([SUBI, unique_file], cwd=ROOT_DIR)
+    if rc == 0 and "UNIQUE_FEATURES_OK" in out:
+        print("  OK   subi: unique reversible state features (tx/guard/diff/timeline/freeze/fingerprint)")
+    else:
+        fail("subi: unique reversible state features", f"exit {rc}: {out}")
+
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
     # concatenation.

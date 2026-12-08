@@ -1,0 +1,52 @@
+# Reversible, Self-Explaining State in SUB
+# Demonstrates language-level features you won't find built into mainstream languages:
+#   - Live reactive invariants (`guard`)
+#   - First-class atomic memory transactions (`tx`)
+#   - Structural `diff` & canonical SHA-256 `fingerprint`
+#   - Built-in per-object time-travel (`timeline`, `undo`, `redo`, `history`)
+#   - Deep immutability (`freeze`) & value provenance (`why`)
+
+let checking = timeline({ owner: "Maya", balance: 500 })
+let savings  = timeline({ owner: "Maya", balance: 1200 })
+
+# 1. Attach live runtime invariants directly to state
+guard(checking, "balance", { type: "number", min: 0 })
+guard(savings,  "balance", { type: "number", min: 0 })
+
+let before = snapshot(checking)
+let fp_initial = fingerprint(checking)
+
+# 2. Atomic multi-object transaction — commits all or rolls back all
+tx checking, savings {
+    checking.balance -= 200
+    savings.balance  += 200
+}
+println("After transfer -> checking:", checking.balance, "savings:", savings.balance)
+
+# 3. Overdraft triggers the guard invariant and atomically rolls back BOTH accounts
+try {
+    tx checking, savings {
+        savings.balance  += 1000
+        checking.balance -= 1000
+    }
+} catch (err) {
+    println("Transfer rolled back safely:", err)
+}
+println("Balances intact -> checking:", checking.balance, "savings:", savings.balance)
+
+# 4. Inspect exact structural diff & time-travel undo/redo
+let changes = diff(before, checking)
+println("Diff count:", len(changes), "path:", changes[0].path, "before:", changes[0].before, "after:", changes[0].after)
+
+undo(checking)
+println("After undo(checking) -> balance:", checking.balance, "fingerprint matches initial:", fingerprint(checking) == fp_initial)
+redo(checking)
+println("After redo(checking) -> balance:", checking.balance)
+
+# 5. Deeply freeze finalized audit snapshots
+let audit = freeze({
+    checking: checking.balance,
+    savings: savings.balance,
+    digest: fingerprint({ checking: checking, savings: savings })
+})
+println("Frozen audit digest:", audit.digest, "frozen:", is_frozen(audit))

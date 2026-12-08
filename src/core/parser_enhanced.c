@@ -1273,6 +1273,41 @@ static ASTNode* parse_do_while(ParserState *state) {
 }
 
 /* ========================================
+   Atomic Transaction Block Parsing
+   Parses:  tx obj { ... }
+            tx a, b { ... }
+            tx a, b ... end
+   ======================================== */
+
+static ASTNode* parse_tx(ParserState *state) {
+    Token *start = current_token(state);
+    advance(state); /* consume 'tx' */
+
+    ASTNode *tx_node = create_node(AST_TX_STMT, start, NULL);
+    if (!tx_node) return NULL;
+
+    /* Parse one or more comma-separated target expressions */
+    if (!match(state, TOKEN_LBRACE) && !match(state, TOKEN_NEWLINE) &&
+        !match(state, TOKEN_SEMICOLON) && !match(state, TOKEN_EOF)) {
+        ASTNode *target = parse_expression(state);
+        if (target) add_child(tx_node, target);
+        while (match(state, TOKEN_COMMA)) {
+            advance(state);
+            ASTNode *next_target = parse_expression(state);
+            if (next_target) add_child(tx_node, next_target);
+        }
+    }
+
+    skip_separators(state);
+    tx_node->body = parse_block(state, false);
+    if (match(state, TOKEN_END)) {
+        advance(state);
+    }
+
+    return tx_node;
+}
+
+/* ========================================
    try/catch/finally Statement Parsing
    Parses:  try <body> [catch (<var>) <handler>] [finally <body>] end
             try { <body> } [catch (<var>) { <handler> }] [finally { <body> }]
@@ -1788,6 +1823,10 @@ static ASTNode* parse_statement(ParserState *state) {
 
     if (match(state, TOKEN_THROW)) {
         return parse_throw(state);
+    }
+
+    if (match(state, TOKEN_TX)) {
+        return parse_tx(state);
     }
 
     /* switch/match recognized as identifiers */

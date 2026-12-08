@@ -596,7 +596,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_STRING;
                 }
                 if (fn_name && (strcmp(fn_name, "sha256") == 0 ||
-                                strcmp(fn_name, "fast_backend") == 0)) {
+                                strcmp(fn_name, "fast_backend") == 0 ||
+                                strcmp(fn_name, "fingerprint") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_STRING;
@@ -608,7 +609,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "remove") == 0 ||
                                 strcmp(fn_name, "rename") == 0 ||
                                 strcmp(fn_name, "chmod") == 0 ||
-                                strcmp(fn_name, "has_key") == 0)) {
+                                strcmp(fn_name, "has_key") == 0 ||
+                                strcmp(fn_name, "is_frozen") == 0 ||
+                                strcmp(fn_name, "undo") == 0 ||
+                                strcmp(fn_name, "redo") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_BOOL;
@@ -616,11 +620,24 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 if (fn_name && (strcmp(fn_name, "list_dir") == 0 ||
                                 strcmp(fn_name, "read_bytes") == 0 ||
-                                strcmp(fn_name, "fast_sort") == 0)) {
+                                strcmp(fn_name, "fast_sort") == 0 ||
+                                strcmp(fn_name, "diff") == 0 ||
+                                strcmp(fn_name, "guards") == 0 ||
+                                strcmp(fn_name, "history") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_ARRAY;
                     return TYPE_ARRAY;
+                }
+                if (fn_name && (strcmp(fn_name, "snapshot") == 0 ||
+                                strcmp(fn_name, "restore") == 0 ||
+                                strcmp(fn_name, "guard") == 0 ||
+                                strcmp(fn_name, "freeze") == 0 ||
+                                strcmp(fn_name, "timeline") == 0)) {
+                    for (int i = 0; i < node->child_count; i++)
+                        check_expression_type(node->children[i], table);
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
                 }
                 if (fn_name && strcmp(fn_name, "env") == 0) {
                     for (int i = 0; i < node->child_count; i++)
@@ -949,6 +966,7 @@ static LocalSymbolEntry* register_function_symbol(LocalSymbolTable *table, ASTNo
     func_entry = add_symbol(table, node->value, "function", TYPE_FUNCTION);
     if (!func_entry) return NULL;
     func_entry->is_function = true;
+    func_entry->is_initialized = true;
     DataType ret_t = node->data_type != TYPE_UNKNOWN ? node->data_type : TYPE_UNKNOWN;
     if (ret_t == TYPE_UNKNOWN && node->metadata) {
         ret_t = data_type_from_string(node->metadata);
@@ -1298,6 +1316,19 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
         case AST_THROW_STMT:
             if (node->right) {
                 check_expression_type(node->right, table);
+            }
+            break;
+
+        case AST_TX_STMT:
+            if (node->children) {
+                for (int i = 0; i < node->child_count; i++) {
+                    check_expression_type(node->children[i], table);
+                }
+            }
+            if (node->body) {
+                enter_scope(table);
+                check_statement_type(node->body, table, current_function);
+                exit_scope(table);
             }
             break;
 

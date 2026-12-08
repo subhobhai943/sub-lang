@@ -525,9 +525,14 @@ static int vm_ast_supported(ASTNode *node, int depth) {
     case AST_THROW_STMT:
     case AST_CATCH_CLAUSE:
     case AST_FINALLY_CLAUSE:
+    case AST_TX_STMT:
     case AST_EMBED_CODE:
     case AST_ARROW_FUNCTION:
         return 0;
+    case AST_CALL_EXPR:
+        /* guard() can attach SUB predicate closures that run inside the tree-walker env */
+        if (node->value && strcmp(node->value, "guard") == 0) return 0;
+        break;
     case AST_FUNCTION_DECL:
         /* Nested functions capturing enclosing locals use tree-walker */
         if (depth > 0) return 0;
@@ -736,6 +741,9 @@ static int is_known_builtin(const char *name) {
         "net_fetch", "net_post", "net_download",
         "gc_collect", "gc_stats", "gc_threshold",
         "fast_sort", "fast_backend",
+        "snapshot", "restore", "diff", "fingerprint",
+        "guard", "guards", "freeze", "is_frozen",
+        "timeline", "undo", "redo", "history",
         NULL
     };
     for (int i = 0; builtins[i]; i++)
@@ -2646,6 +2654,12 @@ static int vm_run(VmProg *prog) {
         SubVal idx = *--sp;
         SubVal cont = *--sp;
         if (cont.type == VAL_ARRAY && cont.arr) {
+            if (cont.arr->frozen) {
+                vm_free_fast(cont); vm_free_fast(idx); vm_free_fast(val);
+                interp_runtime_error_msg("cannot modify element of frozen array");
+                *sp++ = vm_make_null();
+                DISPATCH();
+            }
             long long i = (idx.type == VAL_INT) ? idx.iv
                         : (idx.type == VAL_FLOAT ? (long long)idx.fv : 0);
             if (i < 0) i += cont.arr->count;
@@ -2735,7 +2749,8 @@ static int vm_run(VmProg *prog) {
         if (obj.type == VAL_OBJECT && obj.obj) {
             SubObject *o = obj.obj;
             uint16_t ic = ins.b;
-            if (ic < (uint16_t)o->count && strcmp(o->keys[ic], key) == 0) {
+            if (!o->frozen && !o->guards && !o->timeline &&
+                ic < (uint16_t)o->count && strcmp(o->keys[ic], key) == 0) {
                 vm_free_fast(o->values[ic]);
                 o->values[ic] = vm_copy_fast(val);
                 vm_free_fast(obj);
@@ -2770,7 +2785,12 @@ static int vm_run(VmProg *prog) {
             }
             if (found >= 0) {
                 SubVal *slot = &o->values[found];
-                if (slot->type == VAL_INT) {
+                if (o->frozen || o->guards || o->timeline) {
+                    SubVal updated = (slot->type == VAL_INT)
+                        ? vm_make_int(slot->iv + (long long)ins.imm)
+                        : vm_add_slow(vm_copy_fast(*slot), vm_make_int((long long)ins.imm));
+                    interp_object_set(o, key, updated);
+                } else if (slot->type == VAL_INT) {
                     slot->iv += (long long)ins.imm;
                 } else {
                     SubVal L = vm_copy_fast(*slot);

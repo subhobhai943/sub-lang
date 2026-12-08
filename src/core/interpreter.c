@@ -211,6 +211,10 @@ static long long val_as_int(SubVal v) {
 /* Exception handling state (checked at every eval entry) */
 static SubVal g_exception    = {VAL_NULL, {.iv = 0}, NULL};
 static int    g_exception_thrown = 0;
+static int    g_try_depth         = 0; /* >0 inside try or tx: guard/freeze errors throw catchable exceptions */
+static int    g_suppress_guards   = 0; /* >0 during internal restore/undo/redo */
+static int    g_suppress_timeline = 0; /* >0 during internal restore/undo/redo */
+static Env   *g_active_env        = NULL;
 
 /* ---- Runtime error policy ----
    Continuing after a runtime error with a null placeholder is the worst of
@@ -314,6 +318,9 @@ static void   print_val(SubVal v);
 static SubVal val_to_str(SubVal v);
 static const char *type_name(ValType t);
 static void array_push(SubArray *arr, SubVal item);
+static int  object_check_guards(SubObject *obj, const char *key, SubVal new_val, int existed, SubVal old_val);
+static void timeline_record(SubObject *obj, const char *key, int had_before, SubVal old_val, SubVal new_val);
+static void raise_state_error(const char *fmt, ...);
 
 /* Networking builtins (defined near the bottom, after the helpers they
    use; eval()'s builtin dispatch appears earlier in the file). */
@@ -333,6 +340,89 @@ static SubVal make_str(const char *s) {
     SubVal r = {VAL_STRING, {.sv = NULL}, NULL};
     r.sv = strdup(s ? s : "");
     return r;
+}
+
+static void raise_state_error(const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (g_try_depth > 0) {
+        if (!g_exception_thrown) {
+            g_exception = make_str(msg);
+            g_exception_thrown = 1;
+        }
+        return;
+    }
+    runtime_error("%s", msg);
+}
+
+/* ================================================================
+   Live Reactive Guards & Per-Object Time-Travel Timeline Types
+   ================================================================ */
+
+typedef struct SubGuard {
+    char            *key;        /* property name, or "*" for all properties */
+    char            *type_req;   /* optional expected type ("int", "number", "string", ...) */
+    int              has_min;
+    double           min_val;
+    int              has_max;
+    double           max_val;
+    int              non_empty;
+    int              readonly;
+    ASTNode         *predicate;  /* optional user fn(new_val[, old_val]) -> bool */
+    struct SubGuard *next;
+} SubGuard;
+
+typedef struct SubTimelineEntry {
+    int     rev;
+    char   *key;
+    int     had_before;
+    SubVal  before;
+    SubVal  after;
+} SubTimelineEntry;
+
+typedef struct SubTimeline {
+    SubTimelineEntry *entries;
+    int               count;
+    int               capacity;
+    int               cursor;
+    int               next_rev;
+} SubTimeline;
+
+static void guards_free_list(SubGuard *g) {
+    while (g) {
+        SubGuard *next = g->next;
+        free(g->key);
+        free(g->type_req);
+        free(g);
+        g = next;
+    }
+}
+
+static inline SubGcHeader *gc_val_header(SubVal v);
+
+static void timeline_free_internal(SubTimeline *tl, int gc_sweep) {
+    if (!tl) return;
+    for (int i = 0; i < tl->count; i++) {
+        free(tl->entries[i].key);
+        SubVal b = tl->entries[i].before;
+        SubVal a = tl->entries[i].after;
+        if (gc_sweep) {
+            SubGcHeader *bh = gc_val_header(b);
+            if (bh && bh->mark == 2) provenance_release(b.provenance);
+            else val_free(b);
+            SubGcHeader *ah = gc_val_header(a);
+            if (ah && ah->mark == 2) provenance_release(a.provenance);
+            else val_free(a);
+        } else {
+            val_free(b);
+            val_free(a);
+        }
+    }
+    free(tl->entries);
+    free(tl);
 }
 
 /* ================================================================
@@ -435,6 +525,14 @@ static long long gc_collect_internal(void) {
                 SubGcHeader *ch = gc_val_header(o->values[i]);
                 if (ch) ch->gc_refs--;
             }
+            if (o->timeline) {
+                for (int i = 0; i < o->timeline->count; i++) {
+                    SubGcHeader *bh = gc_val_header(o->timeline->entries[i].before);
+                    if (bh) bh->gc_refs--;
+                    SubGcHeader *ah = gc_val_header(o->timeline->entries[i].after);
+                    if (ah) ah->gc_refs--;
+                }
+            }
         }
     }
 
@@ -469,6 +567,20 @@ static long long gc_collect_internal(void) {
                 if (ch && ch->mark == 0) {
                     ch->mark = 1;
                     queue[qt++] = ch;
+                }
+            }
+            if (o->timeline) {
+                for (int i = 0; i < o->timeline->count; i++) {
+                    SubGcHeader *bh = gc_val_header(o->timeline->entries[i].before);
+                    if (bh && bh->mark == 0) {
+                        bh->mark = 1;
+                        queue[qt++] = bh;
+                    }
+                    SubGcHeader *ah = gc_val_header(o->timeline->entries[i].after);
+                    if (ah && ah->mark == 0) {
+                        ah->mark = 1;
+                        queue[qt++] = ah;
+                    }
                 }
             }
         }
@@ -522,9 +634,13 @@ static long long gc_collect_internal(void) {
             free(o->keys);
             free(o->values);
             sub_fast_map_free(o->index);
+            guards_free_list(o->guards);
+            timeline_free_internal(o->timeline, 1);
             o->keys = NULL;
             o->values = NULL;
             o->index = NULL;
+            o->guards = NULL;
+            o->timeline = NULL;
             o->count = 0;
             o->capacity = 0;
         }
@@ -597,6 +713,8 @@ static void val_free(SubVal v) {
             free(v.obj->keys);
             free(v.obj->values);
             sub_fast_map_free(v.obj->index);
+            guards_free_list(v.obj->guards);
+            timeline_free_internal(v.obj->timeline, 0);
             free(v.obj);
         }
         break;
@@ -635,7 +753,12 @@ static SubVal val_copy(SubVal v) {
    ================================================================ */
 
 static void array_push(SubArray *arr, SubVal item) {
-    if (!arr) return;
+    if (!arr) { val_free(item); return; }
+    if (!g_suppress_guards && arr->frozen) {
+        val_free(item);
+        raise_state_error("cannot push to frozen array");
+        return;
+    }
     if (arr->count >= arr->capacity) {
         int new_cap = arr->capacity ? arr->capacity * 2 : 8;
         arr->items = realloc(arr->items, (size_t)new_cap * sizeof(SubVal));
@@ -647,6 +770,10 @@ static void array_push(SubArray *arr, SubVal item) {
 static SubVal array_pop(SubArray *arr) {
     if (!arr || arr->count <= 0) {
         runtime_error("pop from empty array");
+        return NULL_VAL;
+    }
+    if (!g_suppress_guards && arr->frozen) {
+        raise_state_error("cannot pop from frozen array");
         return NULL_VAL;
     }
     return arr->items[--arr->count];
@@ -682,9 +809,50 @@ static void object_ensure_index(SubObject *obj) {
     }
 }
 
-static void object_set(SubObject *obj, const char *key, SubVal val) {
+static void object_rebuild_index(SubObject *obj) {
+    if (!obj) return;
+    sub_fast_map_free(obj->index);
+    obj->index = NULL;
+    if (obj->count >= SUB_OBJECT_INDEX_THRESHOLD) {
+        object_ensure_index(obj);
+    }
+}
+
+static void object_delete_key(SubObject *obj, const char *key) {
     if (!obj || !key) return;
+    int idx = object_find_index(obj, key);
+    if (idx < 0) return;
+    free(obj->keys[idx]);
+    val_free(obj->values[idx]);
+    for (int i = idx; i < obj->count - 1; i++) {
+        obj->keys[i]   = obj->keys[i + 1];
+        obj->values[i] = obj->values[i + 1];
+    }
+    obj->count--;
+    if (obj->index) {
+        object_rebuild_index(obj);
+    }
+}
+
+static void object_set(SubObject *obj, const char *key, SubVal val) {
+    if (!obj || !key) { val_free(val); return; }
+    if (!g_suppress_guards && obj->frozen) {
+        val_free(val);
+        raise_state_error("cannot modify frozen object property '%s'", key);
+        return;
+    }
     int existing = object_find_index(obj, key);
+    if (!g_suppress_guards && obj->guards) {
+        SubVal old_v = (existing >= 0) ? obj->values[existing] : NULL_VAL;
+        if (!object_check_guards(obj, key, val, existing >= 0, old_v)) {
+            val_free(val);
+            return;
+        }
+    }
+    if (obj->timeline && !g_suppress_timeline) {
+        SubVal old_v = (existing >= 0) ? obj->values[existing] : NULL_VAL;
+        timeline_record(obj, key, existing >= 0, old_v, val);
+    }
     if (existing >= 0) {
         val_free(obj->values[existing]);
         obj->values[existing] = val;
@@ -946,6 +1114,756 @@ static SubVal val_to_str(SubVal v) {
 }
 
 /* ================================================================
+   Reversible, Self-Explaining State Engine
+   ----------------------------------------------------------------
+   First-class primitives built into the SUB runtime:
+     - snapshot(v) / restore(target, snap)  : cycle-safe deep clone & in-place atomic restore
+     - diff(before, after)                  : cycle-safe deep structural diff
+     - fingerprint(v)                       : canonical key-sorted SHA-256 content hash
+     - guard(obj, key, rule_or_fn) / guards : live reactive property invariants
+     - freeze(v) / is_frozen(v)             : deep cycle-safe runtime immutability
+     - timeline(obj) / undo / redo / history: built-in per-object time-travel log
+     - tx target [, ...] { ... }            : atomic transactional mutation blocks
+   ================================================================ */
+
+typedef struct {
+    const void **src;
+    void       **dst;
+    int          count;
+    int          cap;
+} CloneMap;
+
+static void *clone_map_find(const CloneMap *m, const void *src) {
+    for (int i = 0; i < m->count; i++) {
+        if (m->src[i] == src) return m->dst[i];
+    }
+    return NULL;
+}
+
+static void clone_map_put(CloneMap *m, const void *src, void *dst) {
+    if (m->count >= m->cap) {
+        int nc = m->cap ? m->cap * 2 : 16;
+        m->src = realloc(m->src, (size_t)nc * sizeof(const void *));
+        m->dst = realloc(m->dst, (size_t)nc * sizeof(void *));
+        m->cap = nc;
+    }
+    m->src[m->count] = src;
+    m->dst[m->count] = dst;
+    m->count++;
+}
+
+static SubVal snapshot_clone_rec(SubVal v, CloneMap *map) {
+    if (v.type == VAL_ARRAY && v.arr) {
+        SubArray *existing = (SubArray *)clone_map_find(map, v.arr);
+        if (existing) {
+            existing->refcount++;
+            SubVal r = {VAL_ARRAY, {.arr = existing}, NULL};
+            return r;
+        }
+        SubVal copy = make_array_val();
+        if (!copy.arr) return copy;
+        clone_map_put(map, v.arr, copy.arr);
+        g_suppress_guards++;
+        for (int i = 0; i < v.arr->count; i++) {
+            array_push(copy.arr, snapshot_clone_rec(v.arr->items[i], map));
+        }
+        g_suppress_guards--;
+        return copy;
+    }
+    if (v.type == VAL_OBJECT && v.obj) {
+        SubObject *existing = (SubObject *)clone_map_find(map, v.obj);
+        if (existing) {
+            existing->refcount++;
+            SubVal r = {VAL_OBJECT, {.obj = existing}, NULL};
+            return r;
+        }
+        SubVal copy = make_object_val();
+        if (!copy.obj) return copy;
+        clone_map_put(map, v.obj, copy.obj);
+        g_suppress_guards++;
+        g_suppress_timeline++;
+        for (int i = 0; i < v.obj->count; i++) {
+            object_set(copy.obj, v.obj->keys[i], snapshot_clone_rec(v.obj->values[i], map));
+        }
+        g_suppress_timeline--;
+        g_suppress_guards--;
+        return copy;
+    }
+    return val_copy(v);
+}
+
+static SubVal snapshot_val(SubVal v) {
+    CloneMap map = {NULL, NULL, 0, 0};
+    SubVal res = snapshot_clone_rec(v, &map);
+    free(map.src);
+    free(map.dst);
+    return res;
+}
+
+static int restore_in_place(SubVal target, SubVal snap, int allow_frozen) {
+    if (target.type == VAL_OBJECT && target.obj && snap.type == VAL_OBJECT && snap.obj) {
+        if (!allow_frozen && target.obj->frozen) {
+            raise_state_error("cannot restore into frozen object");
+            return 0;
+        }
+        CloneMap map = {NULL, NULL, 0, 0};
+        clone_map_put(&map, snap.obj, target.obj);
+
+        /* Hold old entries temporarily while cloning in case snap aliases target */
+        char   **old_keys   = target.obj->keys;
+        SubVal  *old_values = target.obj->values;
+        int      old_count  = target.obj->count;
+        sub_fast_map_free(target.obj->index);
+        target.obj->keys     = NULL;
+        target.obj->values   = NULL;
+        target.obj->index    = NULL;
+        target.obj->count    = 0;
+        target.obj->capacity = 0;
+
+        g_suppress_guards++;
+        g_suppress_timeline++;
+        for (int i = 0; i < snap.obj->count; i++) {
+            object_set(target.obj, snap.obj->keys[i], snapshot_clone_rec(snap.obj->values[i], &map));
+        }
+        g_suppress_timeline--;
+        g_suppress_guards--;
+
+        for (int i = 0; i < old_count; i++) {
+            free(old_keys[i]);
+            val_free(old_values[i]);
+        }
+        free(old_keys);
+        free(old_values);
+        free(map.src);
+        free(map.dst);
+        return 1;
+    }
+    if (target.type == VAL_ARRAY && target.arr && snap.type == VAL_ARRAY && snap.arr) {
+        if (!allow_frozen && target.arr->frozen) {
+            raise_state_error("cannot restore into frozen array");
+            return 0;
+        }
+        CloneMap map = {NULL, NULL, 0, 0};
+        clone_map_put(&map, snap.arr, target.arr);
+
+        SubVal *old_items = target.arr->items;
+        int     old_count = target.arr->count;
+        target.arr->items    = NULL;
+        target.arr->count    = 0;
+        target.arr->capacity = 0;
+
+        g_suppress_guards++;
+        for (int i = 0; i < snap.arr->count; i++) {
+            array_push(target.arr, snapshot_clone_rec(snap.arr->items[i], &map));
+        }
+        g_suppress_guards--;
+
+        for (int i = 0; i < old_count; i++) {
+            val_free(old_items[i]);
+        }
+        free(old_items);
+        free(map.src);
+        free(map.dst);
+        return 1;
+    }
+    raise_state_error("restore() requires matching object or array target and snapshot");
+    return 0;
+}
+
+/* ---- Deep Structural Diff ---- */
+
+typedef struct {
+    const void **a;
+    const void **b;
+    int          count;
+    int          cap;
+} PairSet;
+
+static int pair_set_has(const PairSet *s, const void *a, const void *b) {
+    for (int i = 0; i < s->count; i++) {
+        if (s->a[i] == a && s->b[i] == b) return 1;
+    }
+    return 0;
+}
+
+static void pair_set_add(PairSet *s, const void *a, const void *b) {
+    if (s->count >= s->cap) {
+        int nc = s->cap ? s->cap * 2 : 16;
+        s->a = realloc(s->a, (size_t)nc * sizeof(const void *));
+        s->b = realloc(s->b, (size_t)nc * sizeof(const void *));
+        s->cap = nc;
+    }
+    s->a[s->count] = a;
+    s->b[s->count] = b;
+    s->count++;
+}
+
+static void diff_emit(SubArray *out, const char *path, const char *kind, SubVal before, SubVal after) {
+    SubVal entry = make_object_val();
+    object_set(entry.obj, "path", make_str((path && path[0]) ? path : "$"));
+    object_set(entry.obj, "kind", make_str(kind));
+    object_set(entry.obj, "before", val_copy(before));
+    object_set(entry.obj, "after", val_copy(after));
+    array_push(out, entry);
+}
+
+static void diff_rec(SubVal before, SubVal after, const char *path, SubArray *out, PairSet *seen) {
+    if (before.type == VAL_OBJECT && before.obj && after.type == VAL_OBJECT && after.obj) {
+        if (before.obj == after.obj) return;
+        if (pair_set_has(seen, before.obj, after.obj)) return;
+        pair_set_add(seen, before.obj, after.obj);
+
+        for (int i = 0; i < before.obj->count; i++) {
+            const char *k = before.obj->keys[i];
+            size_t plen = strlen(path);
+            size_t klen = strlen(k);
+            char *child_path = malloc(plen + klen + 2);
+            if (plen > 0) snprintf(child_path, plen + klen + 2, "%s.%s", path, k);
+            else          snprintf(child_path, plen + klen + 2, "%s", k);
+
+            int ai = object_find_index(after.obj, k);
+            if (ai < 0) {
+                diff_emit(out, child_path, "removed", before.obj->values[i], NULL_VAL);
+            } else {
+                diff_rec(before.obj->values[i], after.obj->values[ai], child_path, out, seen);
+            }
+            free(child_path);
+        }
+        for (int i = 0; i < after.obj->count; i++) {
+            const char *k = after.obj->keys[i];
+            if (object_find_index(before.obj, k) < 0) {
+                size_t plen = strlen(path);
+                size_t klen = strlen(k);
+                char *child_path = malloc(plen + klen + 2);
+                if (plen > 0) snprintf(child_path, plen + klen + 2, "%s.%s", path, k);
+                else          snprintf(child_path, plen + klen + 2, "%s", k);
+                diff_emit(out, child_path, "added", NULL_VAL, after.obj->values[i]);
+                free(child_path);
+            }
+        }
+        return;
+    }
+
+    if (before.type == VAL_ARRAY && before.arr && after.type == VAL_ARRAY && after.arr) {
+        if (before.arr == after.arr) return;
+        if (pair_set_has(seen, before.arr, after.arr)) return;
+        pair_set_add(seen, before.arr, after.arr);
+
+        int n = before.arr->count > after.arr->count ? before.arr->count : after.arr->count;
+        for (int i = 0; i < n; i++) {
+            size_t plen = strlen(path);
+            char *child_path = malloc(plen + 24);
+            snprintf(child_path, plen + 24, "%s[%d]", path, i);
+            if (i >= before.arr->count) {
+                diff_emit(out, child_path, "added", NULL_VAL, after.arr->items[i]);
+            } else if (i >= after.arr->count) {
+                diff_emit(out, child_path, "removed", before.arr->items[i], NULL_VAL);
+            } else {
+                diff_rec(before.arr->items[i], after.arr->items[i], child_path, out, seen);
+            }
+            free(child_path);
+        }
+        return;
+    }
+
+    if (before.type == VAL_FUNC && after.type == VAL_FUNC) {
+        if (before.fn == after.fn) return;
+        diff_emit(out, path, "changed", before, after);
+        return;
+    }
+
+    if (!values_equal(before, after)) {
+        diff_emit(out, path, "changed", before, after);
+    }
+}
+
+static SubVal diff_values(SubVal before, SubVal after) {
+    SubVal res = make_array_val();
+    PairSet seen = {NULL, NULL, 0, 0};
+    diff_rec(before, after, "", res.arr, &seen);
+    free(seen.a);
+    free(seen.b);
+    return res;
+}
+
+/* ---- Canonical Structural SHA-256 Fingerprint ---- */
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} FpBuf;
+
+static void fp_append(FpBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 256;
+        while (nc < b->len + n + 1) nc *= 2;
+        b->data = realloc(b->data, nc);
+        b->cap = nc;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void fp_append_str(FpBuf *b, const char *s) {
+    fp_append(b, s, strlen(s));
+}
+
+typedef struct {
+    const void **ptrs;
+    int          count;
+    int          cap;
+} PtrList;
+
+static int ptr_list_find(const PtrList *pl, const void *p) {
+    for (int i = 0; i < pl->count; i++) {
+        if (pl->ptrs[i] == p) return i;
+    }
+    return -1;
+}
+
+static int ptr_list_add(PtrList *pl, const void *p) {
+    if (pl->count >= pl->cap) {
+        int nc = pl->cap ? pl->cap * 2 : 16;
+        pl->ptrs = realloc(pl->ptrs, (size_t)nc * sizeof(const void *));
+        pl->cap = nc;
+    }
+    int id = pl->count;
+    pl->ptrs[pl->count++] = p;
+    return id;
+}
+
+typedef struct {
+    const char *key;
+    int         idx;
+} FpKeyIdx;
+
+static int cmp_fp_key(const void *a, const void *b) {
+    const FpKeyIdx *ka = (const FpKeyIdx *)a;
+    const FpKeyIdx *kb = (const FpKeyIdx *)b;
+    return strcmp(ka->key, kb->key);
+}
+
+static void fp_encode_rec(SubVal v, FpBuf *b, PtrList *seen) {
+    char tmp[64];
+    switch (v.type) {
+    case VAL_NULL:
+        fp_append_str(b, "N;");
+        break;
+    case VAL_BOOL:
+        fp_append_str(b, v.bv ? "B:1;" : "B:0;");
+        break;
+    case VAL_INT:
+        snprintf(tmp, sizeof(tmp), "I:%lld;", v.iv);
+        fp_append_str(b, tmp);
+        break;
+    case VAL_FLOAT: {
+        double fv = (v.fv == 0.0) ? 0.0 : v.fv;
+        snprintf(tmp, sizeof(tmp), "F:%.17g;", fv);
+        fp_append_str(b, tmp);
+        break;
+    }
+    case VAL_STRING: {
+        const char *s = v.sv ? v.sv : "";
+        size_t slen = strlen(s);
+        snprintf(tmp, sizeof(tmp), "S:%zu:", slen);
+        fp_append_str(b, tmp);
+        fp_append(b, s, slen);
+        fp_append_str(b, ";");
+        break;
+    }
+    case VAL_FUNC: {
+        const char *nm = (v.fn && v.fn->value) ? v.fn->value : "<anon>";
+        snprintf(tmp, sizeof(tmp), "Fn:%zu:", strlen(nm));
+        fp_append_str(b, tmp);
+        fp_append_str(b, nm);
+        fp_append_str(b, ";");
+        break;
+    }
+    case VAL_ARRAY: {
+        if (!v.arr) { fp_append_str(b, "A:0[];"); break; }
+        int id = ptr_list_find(seen, v.arr);
+        if (id >= 0) {
+            snprintf(tmp, sizeof(tmp), "@A%d;", id);
+            fp_append_str(b, tmp);
+            break;
+        }
+        ptr_list_add(seen, v.arr);
+        snprintf(tmp, sizeof(tmp), "A:%d[", v.arr->count);
+        fp_append_str(b, tmp);
+        for (int i = 0; i < v.arr->count; i++) {
+            fp_encode_rec(v.arr->items[i], b, seen);
+        }
+        fp_append_str(b, "];");
+        break;
+    }
+    case VAL_OBJECT: {
+        if (!v.obj) { fp_append_str(b, "O:0{};"); break; }
+        int id = ptr_list_find(seen, v.obj);
+        if (id >= 0) {
+            snprintf(tmp, sizeof(tmp), "@O%d;", id);
+            fp_append_str(b, tmp);
+            break;
+        }
+        ptr_list_add(seen, v.obj);
+        int n = v.obj->count;
+        FpKeyIdx *sorted = n > 0 ? malloc((size_t)n * sizeof(FpKeyIdx)) : NULL;
+        for (int i = 0; i < n; i++) {
+            sorted[i].key = v.obj->keys[i];
+            sorted[i].idx = i;
+        }
+        if (n > 1) qsort(sorted, (size_t)n, sizeof(FpKeyIdx), cmp_fp_key);
+        snprintf(tmp, sizeof(tmp), "O:%d{", n);
+        fp_append_str(b, tmp);
+        for (int i = 0; i < n; i++) {
+            const char *k = sorted[i].key;
+            size_t klen = strlen(k);
+            snprintf(tmp, sizeof(tmp), "K:%zu:", klen);
+            fp_append_str(b, tmp);
+            fp_append(b, k, klen);
+            fp_append_str(b, "=");
+            fp_encode_rec(v.obj->values[sorted[i].idx], b, seen);
+        }
+        free(sorted);
+        fp_append_str(b, "};");
+        break;
+    }
+    }
+}
+
+static SubVal fingerprint_val(SubVal v) {
+    FpBuf b = {NULL, 0, 0};
+    PtrList seen = {NULL, 0, 0};
+    fp_encode_rec(v, &b, &seen);
+    char hex[65];
+    sub_fast_sha256_hex((const uint8_t *)(b.data ? b.data : ""), b.len, hex);
+    free(b.data);
+    free(seen.ptrs);
+    return make_str(hex);
+}
+
+/* ---- Deep Cycle-Safe Freeze ---- */
+
+static void freeze_rec(SubVal v, PtrList *seen) {
+    if (v.type == VAL_ARRAY && v.arr) {
+        if (ptr_list_find(seen, v.arr) >= 0) return;
+        ptr_list_add(seen, v.arr);
+        v.arr->frozen = 1;
+        for (int i = 0; i < v.arr->count; i++) {
+            freeze_rec(v.arr->items[i], seen);
+        }
+    } else if (v.type == VAL_OBJECT && v.obj) {
+        if (ptr_list_find(seen, v.obj) >= 0) return;
+        ptr_list_add(seen, v.obj);
+        v.obj->frozen = 1;
+        for (int i = 0; i < v.obj->count; i++) {
+            freeze_rec(v.obj->values[i], seen);
+        }
+    }
+}
+
+static SubVal freeze_val(SubVal v) {
+    PtrList seen = {NULL, 0, 0};
+    freeze_rec(v, &seen);
+    free(seen.ptrs);
+    return val_copy(v);
+}
+
+static int is_frozen_val(SubVal v) {
+    if (v.type == VAL_ARRAY && v.arr)  return v.arr->frozen != 0;
+    if (v.type == VAL_OBJECT && v.obj) return v.obj->frozen != 0;
+    return 0;
+}
+
+/* ---- Live Reactive Property Guards ---- */
+
+static int guard_matches_type(SubVal v, const char *req) {
+    if (!req) return 1;
+    if (strcmp(req, "number") == 0) {
+        return v.type == VAL_INT || v.type == VAL_FLOAT;
+    }
+    return strcmp(type_name(v.type), req) == 0;
+}
+
+static int guard_check_one(SubGuard *g, const char *key, SubVal new_val, int existed, SubVal old_val) {
+    if (g->readonly && existed) {
+        raise_state_error("guard violation on '%s': property is readonly", key);
+        return 0;
+    }
+    if (g->type_req && !guard_matches_type(new_val, g->type_req)) {
+        raise_state_error("guard violation on '%s': expected type '%s', got '%s'",
+                          key, g->type_req, type_name(new_val.type));
+        return 0;
+    }
+    if (g->non_empty) {
+        int empty = 0;
+        if (new_val.type == VAL_NULL) empty = 1;
+        else if (new_val.type == VAL_STRING) empty = (!new_val.sv || new_val.sv[0] == '\0');
+        else if (new_val.type == VAL_ARRAY)  empty = (!new_val.arr || new_val.arr->count == 0);
+        else if (new_val.type == VAL_OBJECT) empty = (!new_val.obj || new_val.obj->count == 0);
+        if (empty) {
+            raise_state_error("guard violation on '%s': value must not be empty", key);
+            return 0;
+        }
+    }
+    if (g->has_min || g->has_max) {
+        int has_measure = 0;
+        double m = 0.0;
+        if (new_val.type == VAL_INT) { has_measure = 1; m = (double)new_val.iv; }
+        else if (new_val.type == VAL_FLOAT) { has_measure = 1; m = new_val.fv; }
+        else if (new_val.type == VAL_STRING && new_val.sv) { has_measure = 1; m = (double)strlen(new_val.sv); }
+        else if (new_val.type == VAL_ARRAY && new_val.arr) { has_measure = 1; m = (double)new_val.arr->count; }
+        if (has_measure) {
+            if (g->has_min && m < g->min_val) {
+                raise_state_error("guard violation on '%s': value %g is below min %g", key, m, g->min_val);
+                return 0;
+            }
+            if (g->has_max && m > g->max_val) {
+                raise_state_error("guard violation on '%s': value %g exceeds max %g", key, m, g->max_val);
+                return 0;
+            }
+        }
+    }
+    if (g->predicate) {
+        ASTNode *fn_decl = g->predicate;
+        interp_check_stack();
+        Env *fn_env = env_new(g_active_env);
+        if (fn_decl->children) {
+            if (fn_decl->child_count >= 1)
+                env_define(fn_env, fn_decl->children[0]->value, new_val);
+            if (fn_decl->child_count >= 2)
+                env_define(fn_env, fn_decl->children[1]->value, existed ? old_val : NULL_VAL);
+        }
+        Env *prev_env = g_active_env;
+        g_active_env = fn_env;
+        SubVal body_res = eval(fn_decl->body, fn_env);
+        g_active_env = prev_env;
+        val_free(body_res);
+        SubVal ret = fn_env->returning ? fn_env->ret_val : NULL_VAL;
+        env_free(fn_env);
+        if (g_exception_thrown || g_runtime_aborted) {
+            val_free(ret);
+            return 0;
+        }
+        int ok = is_truthy(ret);
+        val_free(ret);
+        if (!ok) {
+            raise_state_error("guard violation on '%s': predicate rejected value", key);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int object_check_guards(SubObject *obj, const char *key, SubVal new_val, int existed, SubVal old_val) {
+    for (SubGuard *g = obj->guards; g; g = g->next) {
+        if (strcmp(g->key, "*") == 0 || strcmp(g->key, key) == 0) {
+            if (!guard_check_one(g, key, new_val, existed, old_val)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void guard_remove_key(SubObject *obj, const char *key) {
+    SubGuard **pp = &obj->guards;
+    while (*pp) {
+        SubGuard *g = *pp;
+        if (strcmp(g->key, key) == 0) {
+            *pp = g->next;
+            free(g->key);
+            free(g->type_req);
+            free(g);
+        } else {
+            pp = &g->next;
+        }
+    }
+}
+
+static int guard_attach(SubObject *obj, const char *key, SubVal rule) {
+    if (!obj || !key) return 0;
+    if (obj->frozen) {
+        raise_state_error("cannot attach guard to frozen object");
+        return 0;
+    }
+    if (rule.type == VAL_NULL) {
+        guard_remove_key(obj, key);
+        return 1;
+    }
+
+    SubGuard *g = calloc(1, sizeof(SubGuard));
+    if (!g) return 0;
+    g->key = strdup(key);
+
+    if (rule.type == VAL_FUNC && rule.fn) {
+        g->predicate = rule.fn;
+    } else if (rule.type == VAL_OBJECT && rule.obj) {
+        for (int i = 0; i < rule.obj->count; i++) {
+            const char *rk = rule.obj->keys[i];
+            SubVal rv = rule.obj->values[i];
+            if (strcmp(rk, "type") == 0 && rv.type == VAL_STRING && rv.sv) {
+                free(g->type_req);
+                g->type_req = strdup(rv.sv);
+            } else if (strcmp(rk, "min") == 0 && (rv.type == VAL_INT || rv.type == VAL_FLOAT)) {
+                g->has_min = 1;
+                g->min_val = (rv.type == VAL_FLOAT) ? rv.fv : (double)rv.iv;
+            } else if (strcmp(rk, "max") == 0 && (rv.type == VAL_INT || rv.type == VAL_FLOAT)) {
+                g->has_max = 1;
+                g->max_val = (rv.type == VAL_FLOAT) ? rv.fv : (double)rv.iv;
+            } else if (strcmp(rk, "non_empty") == 0) {
+                g->non_empty = is_truthy(rv);
+            } else if (strcmp(rk, "readonly") == 0) {
+                g->readonly = is_truthy(rv);
+            } else if (strcmp(rk, "check") == 0 && rv.type == VAL_FUNC && rv.fn) {
+                g->predicate = rv.fn;
+            }
+        }
+    } else {
+        free(g->key);
+        free(g);
+        raise_state_error("guard() rule must be a rule object, predicate function, or null");
+        return 0;
+    }
+
+    /* Validate existing property values immediately (skip readonly on already-present value) */
+    int saved_ro = g->readonly;
+    g->readonly = 0;
+    if (strcmp(key, "*") == 0) {
+        for (int i = 0; i < obj->count; i++) {
+            if (!guard_check_one(g, obj->keys[i], obj->values[i], 1, obj->values[i])) {
+                free(g->key); free(g->type_req); free(g);
+                return 0;
+            }
+        }
+    } else {
+        int idx = object_find_index(obj, key);
+        if (idx >= 0) {
+            if (!guard_check_one(g, key, obj->values[idx], 1, obj->values[idx])) {
+                free(g->key); free(g->type_req); free(g);
+                return 0;
+            }
+        }
+    }
+    g->readonly = saved_ro;
+
+    /* Append to guard list */
+    SubGuard **tail = &obj->guards;
+    while (*tail) tail = &(*tail)->next;
+    *tail = g;
+    return 1;
+}
+
+/* ---- Per-Object Time-Travel Timeline ---- */
+
+static void timeline_enable(SubObject *obj) {
+    if (!obj || obj->timeline) return;
+    obj->timeline = calloc(1, sizeof(SubTimeline));
+}
+
+static void timeline_record(SubObject *obj, const char *key, int had_before, SubVal old_val, SubVal new_val) {
+    SubTimeline *tl = obj->timeline;
+    if (!tl) return;
+    /* Discard redo branch if writing after undo */
+    if (tl->cursor < tl->count) {
+        for (int i = tl->cursor; i < tl->count; i++) {
+            free(tl->entries[i].key);
+            val_free(tl->entries[i].before);
+            val_free(tl->entries[i].after);
+        }
+        tl->count = tl->cursor;
+    }
+    if (tl->count >= tl->capacity) {
+        int nc = tl->capacity ? tl->capacity * 2 : 16;
+        tl->entries = realloc(tl->entries, (size_t)nc * sizeof(SubTimelineEntry));
+        tl->capacity = nc;
+    }
+    SubTimelineEntry *e = &tl->entries[tl->count++];
+    e->rev        = ++tl->next_rev;
+    e->key        = strdup(key);
+    e->had_before = had_before;
+    e->before     = had_before ? val_copy(old_val) : NULL_VAL;
+    e->after      = val_copy(new_val);
+    tl->cursor    = tl->count;
+}
+
+static SubTimeline *timeline_clone(const SubTimeline *src) {
+    if (!src) return NULL;
+    SubTimeline *dst = calloc(1, sizeof(SubTimeline));
+    if (!dst) return NULL;
+    dst->count    = src->count;
+    dst->capacity = src->count > 0 ? src->count : 0;
+    dst->cursor   = src->cursor;
+    dst->next_rev = src->next_rev;
+    if (src->count > 0) {
+        dst->entries = malloc((size_t)src->count * sizeof(SubTimelineEntry));
+        for (int i = 0; i < src->count; i++) {
+            dst->entries[i].rev        = src->entries[i].rev;
+            dst->entries[i].key        = strdup(src->entries[i].key);
+            dst->entries[i].had_before = src->entries[i].had_before;
+            dst->entries[i].before     = val_copy(src->entries[i].before);
+            dst->entries[i].after      = val_copy(src->entries[i].after);
+        }
+    }
+    return dst;
+}
+
+static int timeline_undo(SubObject *obj) {
+    if (!obj || !obj->timeline || obj->timeline->cursor <= 0) return 0;
+    if (obj->frozen) {
+        raise_state_error("cannot undo on frozen object");
+        return 0;
+    }
+    SubTimeline *tl = obj->timeline;
+    SubTimelineEntry *e = &tl->entries[tl->cursor - 1];
+    g_suppress_guards++;
+    g_suppress_timeline++;
+    if (e->had_before) {
+        object_set(obj, e->key, val_copy(e->before));
+    } else {
+        object_delete_key(obj, e->key);
+    }
+    g_suppress_timeline--;
+    g_suppress_guards--;
+    tl->cursor--;
+    return 1;
+}
+
+static int timeline_redo(SubObject *obj) {
+    if (!obj || !obj->timeline || obj->timeline->cursor >= obj->timeline->count) return 0;
+    if (obj->frozen) {
+        raise_state_error("cannot redo on frozen object");
+        return 0;
+    }
+    SubTimeline *tl = obj->timeline;
+    SubTimelineEntry *e = &tl->entries[tl->cursor];
+    g_suppress_guards++;
+    g_suppress_timeline++;
+    object_set(obj, e->key, val_copy(e->after));
+    g_suppress_timeline--;
+    g_suppress_guards--;
+    tl->cursor++;
+    return 1;
+}
+
+static SubVal timeline_history_val(SubObject *obj) {
+    SubVal arr = make_array_val();
+    if (!obj || !obj->timeline) return arr;
+    SubTimeline *tl = obj->timeline;
+    for (int i = 0; i < tl->count; i++) {
+        SubVal item = make_object_val();
+        object_set(item.obj, "rev",    make_int(tl->entries[i].rev));
+        object_set(item.obj, "key",    make_str(tl->entries[i].key));
+        object_set(item.obj, "before", val_copy(tl->entries[i].before));
+        object_set(item.obj, "after",  val_copy(tl->entries[i].after));
+        object_set(item.obj, "active", make_bool(i < tl->cursor));
+        array_push(arr.arr, item);
+    }
+    return arr;
+}
+
+/* ================================================================
    Value Printing
    ================================================================ */
 
@@ -1165,8 +2083,18 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
     /* --- Logical short-circuit (eval right lazily) --- */
     if (strcmp(op, "&&") == 0) {
         SubVal L = eval(node->left, env);
-        if (!is_truthy(L)) { val_free(L); return make_bool(0); }
+        if (!is_truthy(L)) {
+            g_binary_left = L.provenance;
+            g_binary_right = NULL;
+            provenance_retain(g_binary_left);
+            val_free(L);
+            return make_bool(0);
+        }
         SubVal R = eval(node->right, env);
+        g_binary_left = L.provenance;
+        g_binary_right = R.provenance;
+        provenance_retain(g_binary_left);
+        provenance_retain(g_binary_right);
         SubVal result = make_bool(is_truthy(R));
         val_free(L);
         val_free(R);
@@ -1174,8 +2102,18 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
     }
     if (strcmp(op, "||") == 0) {
         SubVal L = eval(node->left, env);
-        if (is_truthy(L)) { val_free(L); return make_bool(1); }
+        if (is_truthy(L)) {
+            g_binary_left = L.provenance;
+            g_binary_right = NULL;
+            provenance_retain(g_binary_left);
+            val_free(L);
+            return make_bool(1);
+        }
         SubVal R = eval(node->right, env);
+        g_binary_left = L.provenance;
+        g_binary_right = R.provenance;
+        provenance_retain(g_binary_left);
+        provenance_retain(g_binary_right);
         SubVal result = make_bool(is_truthy(R));
         val_free(L);
         val_free(R);
@@ -1257,6 +2195,8 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
     /* --- String comparison --- */
     if (ltype == VAL_STRING || rtype == VAL_STRING) {
         if (ltype != VAL_STRING || rtype != VAL_STRING) {
+            val_free(L);
+            val_free(R);
             if (strcmp(op, "==") == 0) return make_bool(0);
             if (strcmp(op, "!=") == 0) return make_bool(1);
             runtime_error("cannot compare string with %s using '%s'",
@@ -1264,6 +2204,8 @@ static SubVal eval_binary(ASTNode *node, Env *env) {
             return NULL_VAL;
         }
         int cmp = strcmp(lsv, rsv);
+        val_free(L);
+        val_free(R);
         if (strcmp(op, "==") == 0) return make_bool(cmp == 0);
         if (strcmp(op, "!=") == 0) return make_bool(cmp != 0);
         if (strcmp(op, "<")  == 0) return make_bool(cmp <  0);
@@ -2658,6 +3600,191 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return make_int((long long)wrote);
         }
 
+        /* ---- Reversible & Self-Explaining State Builtins ---- */
+
+        if (fn && strcmp(fn, "snapshot") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("snapshot needs a value");
+                return NULL_VAL;
+            }
+            SubVal v = eval(node->children[0], env);
+            SubVal snap = snapshot_val(v);
+            val_free(v);
+            return snap;
+        }
+
+        if (fn && strcmp(fn, "restore") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("restore needs a target and a snapshot");
+                return NULL_VAL;
+            }
+            SubVal target = eval(node->children[0], env);
+            SubVal snap   = eval(node->children[1], env);
+            restore_in_place(target, snap, 0);
+            val_free(snap);
+            return target;
+        }
+
+        if (fn && strcmp(fn, "diff") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("diff needs two values (before, after)");
+                return NULL_VAL;
+            }
+            SubVal before = eval(node->children[0], env);
+            SubVal after  = eval(node->children[1], env);
+            SubVal res    = diff_values(before, after);
+            val_free(before);
+            val_free(after);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "fingerprint") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("fingerprint needs a value");
+                return NULL_VAL;
+            }
+            SubVal v   = eval(node->children[0], env);
+            SubVal hex = fingerprint_val(v);
+            val_free(v);
+            return hex;
+        }
+
+        if (fn && strcmp(fn, "guard") == 0) {
+            if (node->child_count < 3) {
+                runtime_error("guard needs (obj, key, rule_or_fn)");
+                return NULL_VAL;
+            }
+            SubVal ov   = eval(node->children[0], env);
+            SubVal kv   = eval(node->children[1], env);
+            SubVal rule = eval(node->children[2], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov); val_free(kv); val_free(rule);
+                runtime_error("guard() first argument must be an object");
+                return NULL_VAL;
+            }
+            SubVal ks = val_to_str(kv);
+            val_free(kv);
+            Env *prev_env = g_active_env;
+            g_active_env = env;
+            guard_attach(ov.obj, ks.sv ? ks.sv : "", rule);
+            g_active_env = prev_env;
+            val_free(ks);
+            val_free(rule);
+            return ov;
+        }
+
+        if (fn && strcmp(fn, "guards") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("guards needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                runtime_error("guards() requires an object");
+                return NULL_VAL;
+            }
+            SubVal arr = make_array_val();
+            for (SubGuard *g = ov.obj->guards; g; g = g->next) {
+                int dup = 0;
+                for (int i = 0; i < arr.arr->count; i++) {
+                    if (arr.arr->items[i].type == VAL_STRING &&
+                        strcmp(arr.arr->items[i].sv, g->key) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup) array_push(arr.arr, make_str(g->key));
+            }
+            val_free(ov);
+            return arr;
+        }
+
+        if (fn && strcmp(fn, "freeze") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("freeze needs a value");
+                return NULL_VAL;
+            }
+            SubVal v = eval(node->children[0], env);
+            SubVal res = freeze_val(v);
+            val_free(v);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "is_frozen") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("is_frozen needs a value");
+                return NULL_VAL;
+            }
+            SubVal v = eval(node->children[0], env);
+            int f = is_frozen_val(v);
+            val_free(v);
+            return make_bool(f);
+        }
+
+        if (fn && strcmp(fn, "timeline") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("timeline needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                runtime_error("timeline() requires an object");
+                return NULL_VAL;
+            }
+            timeline_enable(ov.obj);
+            return ov;
+        }
+
+        if (fn && strcmp(fn, "undo") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("undo needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                runtime_error("undo() requires an object");
+                return NULL_VAL;
+            }
+            int ok = timeline_undo(ov.obj);
+            val_free(ov);
+            return make_bool(ok);
+        }
+
+        if (fn && strcmp(fn, "redo") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("redo needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                runtime_error("redo() requires an object");
+                return NULL_VAL;
+            }
+            int ok = timeline_redo(ov.obj);
+            val_free(ov);
+            return make_bool(ok);
+        }
+
+        if (fn && strcmp(fn, "history") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("history needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            if (ov.type != VAL_OBJECT || !ov.obj) {
+                val_free(ov);
+                runtime_error("history() requires an object");
+                return NULL_VAL;
+            }
+            SubVal res = timeline_history_val(ov.obj);
+            val_free(ov);
+            return res;
+        }
+
         /* ==== User-defined function call ==== */
         if (fn) {
             SubVal fv = env_get_node(node, env, fn);
@@ -2675,7 +3802,10 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
                         val_free(arg);
                     }
                 }
+                Env *prev_active = g_active_env;
+                g_active_env = fn_env;
                 SubVal body_res = eval(fn_decl->body, fn_env);
+                g_active_env = prev_active;
                 val_free(body_res);
                 SubVal ret = fn_env->returning ? fn_env->ret_val : NULL_VAL;
                 if (g_provenance_enabled) {
@@ -2762,7 +3892,9 @@ SubVal eval(ASTNode *node, Env *env) {
 
     case AST_WHY_EXPR: {
         SubVal value = eval(node->right, env);
-        return make_why_value(value, node->right);
+        SubVal res = make_why_value(value, node->right);
+        val_free(value);
+        return res;
     }
 
     /* ============================================================
@@ -2875,6 +4007,12 @@ SubVal eval(ASTNode *node, Env *env) {
                 return rhs;
             }
             if (target.type == VAL_ARRAY && target.arr) {
+                if (target.arr->frozen) {
+                    val_free(rhs);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    raise_state_error("cannot modify element of frozen array");
+                    return NULL_VAL;
+                }
                 SubVal idx_val = eval(node->left->right, env);
                 long long idx = val_as_int(idx_val);
                 val_free(idx_val);
@@ -2965,6 +4103,8 @@ SubVal eval(ASTNode *node, Env *env) {
             provenance_release(g_binary_left);
             provenance_release(g_binary_right);
         }
+        g_binary_left = NULL;
+        g_binary_right = NULL;
         return result;
     }
 
@@ -2993,6 +4133,12 @@ SubVal eval(ASTNode *node, Env *env) {
                 SubVal container = eval(target->left, env);
                 SubVal idx = eval(target->right, env);
                 if (container.type == VAL_ARRAY && container.arr) {
+                    if (container.arr->frozen) {
+                        val_free(idx);
+                        val_free(container);
+                        raise_state_error("cannot modify element of frozen array");
+                        return NULL_VAL;
+                    }
                     long long i = val_as_int(idx);
                     val_free(idx);
                     if (i < 0) i += (long long)container.arr->count;
@@ -3266,7 +4412,7 @@ SubVal eval(ASTNode *node, Env *env) {
         return NULL_VAL;
 
     /* ============================================================
-       Try / Catch / Throw
+       Try / Catch / Throw / Atomic Transactions (tx)
        ============================================================ */
     case AST_TRY_STMT: {
         /* Save and reset exception state */
@@ -3275,8 +4421,11 @@ SubVal eval(ASTNode *node, Env *env) {
         SubVal prev_exception = g_exception;
         g_exception = NULL_VAL;
 
-        /* Execute try body */
-        eval(node->body, env);
+        /* Execute try body (guard/freeze violations inside try become catchable) */
+        g_try_depth++;
+        SubVal try_res = eval(node->body, env);
+        g_try_depth--;
+        val_free(try_res);
 
         if (g_exception_thrown) {
             /* Exception was thrown - handle catch */
@@ -3290,9 +4439,23 @@ SubVal eval(ASTNode *node, Env *env) {
                 /* Bind exception to the variable named in catch clause */
                 const char *ex_var = catch_clause->value ? catch_clause->value : "e";
                 env_define(catch_env, ex_var, thrown_val);
+                val_free(thrown_val);
                 /* Execute catch handler body */
-                eval(catch_clause->body, catch_env);
+                Env *prev_active = g_active_env;
+                g_active_env = catch_env;
+                SubVal catch_res = eval(catch_clause->body, catch_env);
+                g_active_env = prev_active;
+                val_free(catch_res);
+                if (catch_env->returning) {
+                    env->returning = 1;
+                    env->ret_val = catch_env->ret_val;
+                    catch_env->ret_val = NULL_VAL;
+                }
+                if (catch_env->breaking)   env->breaking = 1;
+                if (catch_env->continuing) env->continuing = 1;
                 env_free(catch_env);
+            } else {
+                val_free(thrown_val);
             }
         } else {
             g_exception = prev_exception;
@@ -3301,13 +4464,103 @@ SubVal eval(ASTNode *node, Env *env) {
         /* Execute finally clause (stored in next chain) */
         for (ASTNode *n = node->next; n; n = n->next) {
             if (n->type == AST_FINALLY_CLAUSE && n->body) {
-                eval(n->body, env);
+                SubVal fin_res = eval(n->body, env);
+                val_free(fin_res);
                 break;
             }
         }
 
-        /* Restore exception state */
-        g_exception_thrown = prev_thrown;
+        /* Restore exception state only if catch/finally did not throw a new exception */
+        if (!g_exception_thrown) {
+            g_exception_thrown = prev_thrown;
+        }
+        return NULL_VAL;
+    }
+
+    case AST_TX_STMT: {
+        int n = node->child_count;
+        SubVal       *targets   = n > 0 ? calloc((size_t)n, sizeof(SubVal))       : NULL;
+        SubVal       *snaps     = n > 0 ? calloc((size_t)n, sizeof(SubVal))       : NULL;
+        SubTimeline **saved_tls = n > 0 ? calloc((size_t)n, sizeof(SubTimeline*)) : NULL;
+
+        for (int i = 0; i < n; i++) {
+            targets[i] = eval(node->children[i], env);
+            if (g_exception_thrown || g_runtime_aborted) {
+                for (int j = 0; j <= i; j++) {
+                    val_free(targets[j]);
+                    val_free(snaps[j]);
+                    timeline_free_internal(saved_tls[j], 0);
+                }
+                free(targets); free(snaps); free(saved_tls);
+                return NULL_VAL;
+            }
+            if ((targets[i].type != VAL_OBJECT || !targets[i].obj) &&
+                (targets[i].type != VAL_ARRAY  || !targets[i].arr)) {
+                for (int j = 0; j <= i; j++) {
+                    val_free(targets[j]);
+                    val_free(snaps[j]);
+                    timeline_free_internal(saved_tls[j], 0);
+                }
+                free(targets); free(snaps); free(saved_tls);
+                raise_state_error("tx target must be an object or array");
+                return NULL_VAL;
+            }
+            snaps[i] = snapshot_val(targets[i]);
+            if (targets[i].type == VAL_OBJECT && targets[i].obj && targets[i].obj->timeline) {
+                saved_tls[i] = timeline_clone(targets[i].obj->timeline);
+            }
+        }
+
+        int    prev_thrown    = g_exception_thrown;
+        SubVal prev_exception = g_exception;
+        g_exception_thrown = 0;
+        g_exception        = NULL_VAL;
+
+        Env *tx_env = env_new(env);
+        Env *prev_active = g_active_env;
+        g_active_env = tx_env;
+        g_try_depth++;
+        SubVal body_res = eval(node->body, tx_env);
+        g_try_depth--;
+        g_active_env = prev_active;
+        val_free(body_res);
+
+        if (g_exception_thrown || g_runtime_aborted) {
+            /* Atomic rollback in reverse order */
+            for (int i = n - 1; i >= 0; i--) {
+                restore_in_place(targets[i], snaps[i], 1);
+                if (targets[i].type == VAL_OBJECT && targets[i].obj) {
+                    if (saved_tls[i] || targets[i].obj->timeline) {
+                        timeline_free_internal(targets[i].obj->timeline, 0);
+                        targets[i].obj->timeline = saved_tls[i];
+                        saved_tls[i] = NULL;
+                    }
+                }
+            }
+            val_free(prev_exception);
+            env_free(tx_env);
+        } else {
+            /* Commit: propagate return/break/continue and discard snapshots */
+            if (tx_env->returning) {
+                env->returning = 1;
+                env->ret_val = tx_env->ret_val;
+                tx_env->ret_val = NULL_VAL;
+            }
+            if (tx_env->breaking)   env->breaking = 1;
+            if (tx_env->continuing) env->continuing = 1;
+            env_free(tx_env);
+            g_exception_thrown = prev_thrown;
+            g_exception        = prev_exception;
+        }
+
+        for (int i = 0; i < n; i++) {
+            val_free(targets[i]);
+            val_free(snaps[i]);
+            timeline_free_internal(saved_tls[i], 0);
+        }
+        free(targets);
+        free(snaps);
+        free(saved_tls);
         return NULL_VAL;
     }
 
@@ -3904,10 +5157,22 @@ int interpret_source(const char *source, Env *env) {
     }
 
     g_provenance_enabled = ast_contains_why(ast);
+    Env *prev_active = g_active_env;
+    g_active_env = env;
     SubVal top = eval(ast, env);
+    g_active_env = prev_active;
     g_provenance_enabled = 0;
     val_free(top);
     int aborted = g_runtime_aborted;
+    if (g_exception_thrown) {
+        SubVal msg = val_to_str(g_exception);
+        fprintf(stderr, "Uncaught exception: %s\n", msg.sv ? msg.sv : "");
+        val_free(msg);
+        val_free(g_exception);
+        g_exception = NULL_VAL;
+        g_exception_thrown = 0;
+        aborted = 1;
+    }
 
     parser_free_ast(ast);
     lexer_free_tokens(toks, ntok);
@@ -3993,10 +5258,23 @@ int interpret_file(const char *path) {
     int vm_rc = 0;
     if (!vm_try_execute(ast, &vm_rc)) {
         Env *global = env_new(NULL);
+        Env *prev_active = g_active_env;
+        g_active_env = global;
         SubVal top = eval(ast, global);
+        g_active_env = prev_active;
         val_free(top);
         env_free(global);
-        vm_rc = g_runtime_aborted ? 1 : 0;
+        if (g_exception_thrown) {
+            SubVal msg = val_to_str(g_exception);
+            fprintf(stderr, "Uncaught exception: %s\n", msg.sv ? msg.sv : "");
+            val_free(msg);
+            val_free(g_exception);
+            g_exception = NULL_VAL;
+            g_exception_thrown = 0;
+            vm_rc = 1;
+        } else {
+            vm_rc = g_runtime_aborted ? 1 : 0;
+        }
     }
 
     /* Reclaim any remaining cyclic container graphs cleanly before exit. */
