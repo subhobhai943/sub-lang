@@ -50,8 +50,13 @@ curl -sL https://api.github.com/repos/subhobhai943/sub-lang/releases/latest \
 sudo dpkg -i sub-lang.deb
 ```
 
-That puts all three tools in `/usr/local/bin`, so they are on your `PATH`
-already. Remove it with `sudo dpkg -r sub-lang`.
+That puts all three tools in `/usr/bin` and the standard library in
+`/usr/lib/sub/stdlib`. Remove it with `sudo dpkg -r sub-lang`.
+
+To replace a release-package install with a source build, run `sudo make
+install PREFIX=/usr` from the source tree. On Linux, plain `make install`
+also detects an existing installation under `/usr/local` or `/usr` and uses
+that prefix; it defaults to `/usr/local` when neither is present.
 
 ### Any other distribution
 

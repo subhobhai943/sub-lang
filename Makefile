@@ -258,11 +258,20 @@ clean:
 #
 # This is also what the .deb and the .rpm are built from
 # (installer/linux/build-deb.sh, installer/linux/sub-lang.spec, both with
-# PREFIX=/usr). They used to lay out their own file trees by hand, which is
-# how the .deb came to install into /usr/local -- a place Debian policy
-# reserves for the administrator and forbids to packages. One recipe means
-# a path can no longer be right in one package and wrong in another.
-PREFIX ?= /usr/local
+# PREFIX=/usr). Reuse an existing Linux installation prefix so a source
+# install updates release binaries instead of creating a second copy.
+ifeq ($(UNAME_S),Linux)
+    ifneq ($(wildcard /usr/local/bin/sub /usr/local/bin/subc /usr/local/bin/subi),)
+        INSTALL_PREFIX_DEFAULT = /usr/local
+    else ifneq ($(wildcard /usr/bin/sub /usr/bin/subc /usr/bin/subi),)
+        INSTALL_PREFIX_DEFAULT = /usr
+    else
+        INSTALL_PREFIX_DEFAULT = /usr/local
+    endif
+else
+    INSTALL_PREFIX_DEFAULT = /usr/local
+endif
+PREFIX ?= $(INSTALL_PREFIX_DEFAULT)
 BINDIR ?= $(PREFIX)/bin
 LIBDIR ?= $(PREFIX)/lib/sub
 DATADIR ?= $(PREFIX)/share
@@ -344,7 +353,7 @@ help:
 	@echo "  compiler         - Build the main compiler/transpiler (sub)"
 	@echo "  native_compiler  - Build the native compiler (subc)"
 	@echo "  interpreter      - Build the interpreter (subi)"
-	@echo "  install          - Install to PREFIX (default /usr/local)"
+	@echo "  install          - Install to existing Linux prefix, else /usr/local"
 	@echo "  install-tools    - Install only the three programs and the stdlib"
 	@echo "  install-doc      - Install only the manual pages and the licence"
 	@echo "  install-desktop  - Install only the icons, .desktop and MIME files"

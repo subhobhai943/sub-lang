@@ -115,7 +115,7 @@ sudo make install</code></pre>
     <h3>Debian / Ubuntu (.deb)</h3>
     <pre><code>wget https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang_1.0.12_amd64.deb
 sudo dpkg -i sub-lang_1.0.12_amd64.deb</code></pre>
-    <p>Also available for arm64.</p>
+    <p>The package installs binaries to <code>/usr/bin</code> and the standard library to <code>/usr/lib/sub/stdlib</code>. To replace it with a source build, use <code>sudo make install PREFIX=/usr</code>. On Linux, plain <code>make install</code> detects an existing installation under <code>/usr/local</code> or <code>/usr</code> and updates that prefix. Also available for arm64.</p>
 
     <h3>Fedora / RHEL (.rpm)</h3>
     <pre><code>wget https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-1.x86_64.rpm
@@ -186,7 +186,7 @@ make install PREFIX=$HOME/.local</code></pre>
     <table>
       <tr><th>Variable</th><th>Default</th><th>Description</th></tr>
       <tr><td><code>CC</code></td><td><code>cc</code></td><td>C compiler</td></tr>
-      <tr><td><code>PREFIX</code></td><td><code>/usr/local</code></td><td>Installation prefix</td></tr>
+      <tr><td><code>PREFIX</code></td><td><code>/usr/local</code>, or existing Linux prefix</td><td>Installation prefix</td></tr>
       <tr><td><code>CFLAGS</code></td><td><code>-O2 -Wall</code></td><td>Compiler flags</td></tr>
     </table>
 
