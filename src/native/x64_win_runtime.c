@@ -764,3 +764,19 @@ void emit_win_net_http(NCtx *c) {
     nc_call_rt(c, RT_DIE);
     e_ret(T);
 }
+
+void emit_win_tcp_stub(NCtx *c) {
+    nc_load_cstr(c, RDI, "TCP/HTTP server sockets are not supported in native Windows PE mode");
+    nc_call_rt(c, RT_DIE);
+    e_ret(T);
+}
+
+void emit_win_time_ms(NCtx *c) {
+    e_xor_r_r(T, RAX, RAX);
+    e_ret(T);
+}
+
+void emit_win_sleep_ms(NCtx *c) {
+    e_xor_r_r(T, RAX, RAX);
+    e_ret(T);
+}

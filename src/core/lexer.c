@@ -143,8 +143,9 @@ static const KWEntry kw_table[] = {
     {"javascript",  TOKEN_JAVASCRIPT},
     {"rust",        TOKEN_RUST},
 
-    /* Module system */
+    /* Module system & FFI */
     {"import",      TOKEN_IMPORT},
+    {"ffi",         TOKEN_FFI},
 
     /* UI */
     {"ui",          TOKEN_UI},
@@ -237,7 +238,10 @@ static TokenType lookup_keyword(const char *start, int len) {
             switch (start[0]) {
                 case 'l': if (memcmp(start, "let", 3) == 0) return TOKEN_LET; break;
                 case 'v': if (memcmp(start, "var", 3) == 0) return TOKEN_VAR; break;
-                case 'f': if (memcmp(start, "for", 3) == 0) return TOKEN_FOR; break;
+                case 'f':
+                    if (memcmp(start, "for", 3) == 0) return TOKEN_FOR;
+                    if (memcmp(start, "ffi", 3) == 0) return TOKEN_FFI;
+                    break;
                 case 'e': if (memcmp(start, "end", 3) == 0) return TOKEN_END; break;
                 case 'i': if (memcmp(start, "int", 3) == 0) return TOKEN_INT; break;
                 case 'd': if (memcmp(start, "def", 3) == 0) return TOKEN_FUNCTION; break;
@@ -820,6 +824,7 @@ const char* token_type_to_string(TokenType type) {
         case TOKEN_RUST:           return "RUST";
         case TOKEN_IMPORT:         return "IMPORT";
         case TOKEN_UI:             return "UI";
+        case TOKEN_FFI:            return "FFI";
         case TOKEN_CLASS:          return "CLASS";
         case TOKEN_EXTENDS:        return "EXTENDS";
         case TOKEN_IMPLEMENTS:     return "IMPLEMENTS";

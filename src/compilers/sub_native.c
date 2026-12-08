@@ -157,7 +157,11 @@ static void with_exe_suffix(const char *name, char *out, size_t n) {
    there is no shell to inject into. */
 static int run_cc(const char *cc, const char *opt,
                   const char *out, const char *src) {
+#ifdef __linux__
+    const char *argv[] = { cc, opt, "-o", out, src, "-lm", "-ldl", NULL };
+#else
     const char *argv[] = { cc, opt, "-o", out, src, "-lm", NULL };
+#endif
 #ifdef _WIN32
     /* MinGW's _spawnvp takes const char *const *; POSIX execvp below takes
        char *const *. The array is never written either way. */

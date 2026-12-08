@@ -373,6 +373,18 @@ static int builtin_fixed_type(const char *name, DataType *out) {
         {"exec", TYPE_OBJECT}, {"keys", TYPE_ARRAY}, {"object_keys", TYPE_ARRAY},
         {"has_key", TYPE_BOOL}, {"exit", TYPE_VOID},
         {"net_fetch", TYPE_STRING}, {"net_post", TYPE_STRING}, {"net_download", TYPE_INT},
+        {"tcp_listen", TYPE_INT}, {"tcp_accept", TYPE_INT}, {"tcp_connect", TYPE_INT},
+        {"tcp_read", TYPE_STRING}, {"tcp_write", TYPE_INT}, {"tcp_close", TYPE_BOOL},
+        {"tcp_peer", TYPE_STRING}, {"tcp_port", TYPE_INT},
+        {"http_read_request", TYPE_OBJECT}, {"http_send_response", TYPE_INT},
+        {"http_respond", TYPE_INT},
+        {"time_ms", TYPE_INT}, {"sleep_ms", TYPE_VOID},
+        {"ffi_open", TYPE_INT}, {"ffi_sym", TYPE_INT}, {"ffi_close", TYPE_BOOL},
+        {"ffi_error", TYPE_STRING}, {"ffi_call_int", TYPE_INT},
+        {"ffi_call_float", TYPE_FLOAT}, {"ffi_call_str", TYPE_STRING},
+        {"ffi_call_void", TYPE_VOID}, {"ffi_alloc", TYPE_INT},
+        {"ffi_free", TYPE_VOID}, {"ffi_read_str", TYPE_STRING},
+        {"ffi_write_bytes", TYPE_INT},
         {NULL, TYPE_UNKNOWN}
     };
     for (int i = 0; tab[i].n; i++)
@@ -567,6 +579,7 @@ static const char *ast_kind_name(ASTNodeType t) {
     case AST_EMBED_C:
     case AST_EMBED_CPP:       return "an embedded code block";
     case AST_RANGE_EXPR:      return "a bare range()";
+    case AST_FFI_DECL:        return "FFI declarations";
     default:                  return NULL;
     }
 }
@@ -1880,6 +1893,132 @@ static void gen_call(ASTNode *n) {
         return;
     }
 
+    /* ---- TCP Socket, HTTP Server & Time Builtins ---- */
+    if (!strcmp(fn, "tcp_listen") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_INT);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_TCP_LISTEN);
+        return;
+    }
+    if (!strcmp(fn, "tcp_accept") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_TCP_ACCEPT);
+        return;
+    }
+    if (!strcmp(fn, "tcp_connect") && n->child_count >= 2) {
+        gen_as(a0, TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_INT);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_TCP_CONNECT);
+        return;
+    }
+    if (!strcmp(fn, "tcp_read") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_push(T, RAX);
+        if (n->child_count >= 2) {
+            gen_as(n->children[1], TYPE_INT);
+            e_mov_r_r(T, RSI, RAX);
+        } else {
+            e_mov_r_imm64(T, RSI, 65536);
+        }
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_TCP_READ);
+        return;
+    }
+    if (!strcmp(fn, "tcp_write") && n->child_count >= 2) {
+        gen_as(a0, TYPE_INT);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_STRING);
+        e_mov_r_r(T, RSI, RAX);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_TCP_WRITE);
+        return;
+    }
+    if (!strcmp(fn, "tcp_close") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_TCP_CLOSE);
+        return;
+    }
+    if (!strcmp(fn, "tcp_peer") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_TCP_PEER);
+        return;
+    }
+    if (!strcmp(fn, "tcp_port") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_TCP_PORT);
+        return;
+    }
+    if (!strcmp(fn, "http_read_request") && a0) {
+        gen_as(a0, TYPE_INT);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_HTTP_READ_REQ);
+        return;
+    }
+    if (!strcmp(fn, "http_send_response") && n->child_count >= 4) {
+        gen_as(a0, TYPE_INT);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_INT);
+        e_push(T, RAX);
+        gen_as(n->children[2], TYPE_STRING);
+        e_push(T, RAX);
+        gen_as(n->children[3], TYPE_STRING);
+        e_mov_r_r(T, RCX, RAX);
+        e_pop(T, RDX);
+        e_pop(T, RSI);
+        e_pop(T, RDI);
+        nc_call_rt(C, RT_HTTP_SEND_RESP);
+        return;
+    }
+    if (!strcmp(fn, "http_respond") && n->child_count >= 4) {
+        int is_str = (ty(n->children[2]) == TYPE_STRING);
+        gen_as(a0, TYPE_INT);
+        e_push(T, RAX);
+        gen_as(n->children[1], TYPE_INT);
+        e_push(T, RAX);
+        if (is_str) gen_as(n->children[2], TYPE_STRING);
+        else        gen_expr(n->children[2]);
+        e_push(T, RAX);
+        gen_as(n->children[3], TYPE_STRING);
+        e_mov_r_r(T, RCX, RAX);
+        e_pop(T, RDX);
+        e_pop(T, RSI);
+        e_pop(T, RDI);
+        nc_call_rt(C, is_str ? RT_HTTP_SEND_RESP : RT_HTTP_RESPOND);
+        return;
+    }
+    if (!strcmp(fn, "time_ms")) {
+        nc_call_rt(C, RT_TIME_MS);
+        return;
+    }
+    if (!strcmp(fn, "sleep_ms")) {
+        if (a0) gen_as(a0, TYPE_INT);
+        else e_xor_r_r(T, RAX, RAX);
+        e_mov_r_r(T, RDI, RAX);
+        nc_call_rt(C, RT_SLEEP_MS);
+        e_xor_r_r(T, RAX, RAX);
+        return;
+    }
+    if (!strcmp(fn, "ffi_open") || !strcmp(fn, "ffi_sym") ||
+        !strcmp(fn, "ffi_close") || !strcmp(fn, "ffi_error") ||
+        !strcmp(fn, "ffi_call") || !strcmp(fn, "ffi_call_int") ||
+        !strcmp(fn, "ffi_call_float") || !strcmp(fn, "ffi_call_str") ||
+        !strcmp(fn, "ffi_call_void") || !strcmp(fn, "ffi_alloc") ||
+        !strcmp(fn, "ffi_free") || !strcmp(fn, "ffi_read_str") ||
+        !strcmp(fn, "ffi_write_bytes")) {
+        nc_fail(C, "%s requires dynamic linking (C backend)", fn);
+        return;
+    }
+
     if (!strcmp(fn, "len")) {
         DataType at = ty(a0);
         if (at == TYPE_OBJECT || infer_expr_type(a0) == TYPE_OBJECT) {
@@ -2980,6 +3119,10 @@ static void gen_stmt(ASTNode *n) {
     case AST_ARRAY_ACCESS:
     case AST_MEMBER_ACCESS:
         gen_expr(n);
+        break;
+
+    case AST_FFI_DECL:
+        nc_fail(C, "FFI requires dynamic linking (C backend) (line %d)", n->line);
         break;
 
     default:

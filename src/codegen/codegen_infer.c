@@ -195,14 +195,25 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"chr",       TYPE_STRING}, {"read_file", TYPE_STRING},
         {"env",       TYPE_STRING}, {"sha256",    TYPE_STRING},
         {"net_fetch", TYPE_STRING}, {"net_post",  TYPE_STRING},
+        {"tcp_read",  TYPE_STRING}, {"tcp_peer",  TYPE_STRING},
+        {"ffi_error", TYPE_STRING}, {"ffi_call_str", TYPE_STRING},
+        {"ffi_read_str", TYPE_STRING},
 
         {"int",       TYPE_INT},    {"len",       TYPE_INT},
         {"length",    TYPE_INT},    {"sizeof",    TYPE_INT},
         {"ord",       TYPE_INT},    {"write_file", TYPE_INT},
         {"append_file", TYPE_INT},  {"write_bytes", TYPE_INT},
         {"net_download", TYPE_INT},
+        {"tcp_listen", TYPE_INT},   {"tcp_accept", TYPE_INT},
+        {"tcp_connect", TYPE_INT},  {"tcp_write", TYPE_INT},
+        {"tcp_port", TYPE_INT},     {"http_send_response", TYPE_INT},
+        {"http_respond", TYPE_INT}, {"time_ms", TYPE_INT},
+        {"ffi_open", TYPE_INT},     {"ffi_sym", TYPE_INT},
+        {"ffi_call_int", TYPE_INT}, {"ffi_alloc", TYPE_INT},
+        {"ffi_write_bytes", TYPE_INT},
 
         {"float",     TYPE_FLOAT},  {"sqrt",      TYPE_FLOAT},
+        {"ffi_call_float", TYPE_FLOAT},
 
         /* floor/ceil/round hand back a whole number, not a double - the
            interpreter returns an int and so must every backend, or a
@@ -216,19 +227,22 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"file_exists", TYPE_BOOL}, {"is_dir",    TYPE_BOOL},
         {"mkdir",     TYPE_BOOL},   {"remove",    TYPE_BOOL},
         {"rename",    TYPE_BOOL},   {"chmod",     TYPE_BOOL},
-        {"has_key",   TYPE_BOOL},
+        {"has_key",   TYPE_BOOL},   {"tcp_close", TYPE_BOOL},
+        {"ffi_close", TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
         {"range",     TYPE_ARRAY},  {"keys",      TYPE_ARRAY},
         {"object_keys", TYPE_ARRAY}, {"args",     TYPE_ARRAY},
         {"list_dir",  TYPE_ARRAY},  {"read_bytes", TYPE_ARRAY},
 
-        {"exec",      TYPE_OBJECT},
+        {"exec",      TYPE_OBJECT}, {"http_read_request", TYPE_OBJECT},
 
         {"print",     TYPE_VOID},   {"println",   TYPE_VOID},
         {"show",      TYPE_VOID},   {"eprint",    TYPE_VOID},
         {"eprintln",  TYPE_VOID},   {"exit",      TYPE_VOID},
         {"push",      TYPE_VOID},   {"append",    TYPE_VOID},
+        {"sleep_ms",  TYPE_VOID},   {"ffi_call_void", TYPE_VOID},
+        {"ffi_free",  TYPE_VOID},
     };
 
     if (!name) return 0;
@@ -783,6 +797,18 @@ DataType infer_expr_type(ASTNode *expr) {
             if (expr->value && strcmp(expr->value, "pop") == 0 &&
                 expr->child_count > 0 && expr->children && expr->children[0]) {
                 result = infer_elem_type(expr->children[0]);
+                break;
+            }
+            if (expr->value && strcmp(expr->value, "ffi_call") == 0 &&
+                expr->child_count >= 2 && expr->children && expr->children[1] &&
+                expr->children[1]->type == AST_LITERAL && expr->children[1]->value) {
+                const char *rt = expr->children[1]->value;
+                if (strcmp(rt, "int") == 0 || strcmp(rt, "ptr") == 0) result = TYPE_INT;
+                else if (strcmp(rt, "float") == 0) result = TYPE_FLOAT;
+                else if (strcmp(rt, "string") == 0 || strcmp(rt, "str") == 0) result = TYPE_STRING;
+                else if (strcmp(rt, "bool") == 0) result = TYPE_BOOL;
+                else if (strcmp(rt, "void") == 0) result = TYPE_VOID;
+                else result = TYPE_GENERIC;
                 break;
             }
             if (expr->value && builtin_return_type(expr->value, &bt)) {
@@ -1446,9 +1472,38 @@ static void record_props_at(ASTNode *node) {
             }
         }
     }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "http_read_request") == 0) {
+        prop_record("headers", "*", TYPE_STRING);
+        prop_record(NULL, "method", TYPE_STRING);
+        prop_record(NULL, "path", TYPE_STRING);
+        prop_record(NULL, "raw_path", TYPE_STRING);
+        prop_record(NULL, "query", TYPE_STRING);
+        prop_record(NULL, "version", TYPE_STRING);
+        prop_record(NULL, "body", TYPE_STRING);
+        prop_record(NULL, "headers", TYPE_OBJECT);
+    }
     if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
         node->value && node->right) {
         record_instance_props(node->value, node->right);
+        if (node->right->type == AST_CALL_EXPR && node->right->value &&
+            strcmp(node->right->value, "http_read_request") == 0) {
+            prop_record(node->value, "method", TYPE_STRING);
+            prop_record(node->value, "path", TYPE_STRING);
+            prop_record(node->value, "raw_path", TYPE_STRING);
+            prop_record(node->value, "query", TYPE_STRING);
+            prop_record(node->value, "version", TYPE_STRING);
+            prop_record(node->value, "body", TYPE_STRING);
+            prop_record(node->value, "headers", TYPE_OBJECT);
+            prop_record("headers", "*", TYPE_STRING);
+            prop_record(NULL, "method", TYPE_STRING);
+            prop_record(NULL, "path", TYPE_STRING);
+            prop_record(NULL, "raw_path", TYPE_STRING);
+            prop_record(NULL, "query", TYPE_STRING);
+            prop_record(NULL, "version", TYPE_STRING);
+            prop_record(NULL, "body", TYPE_STRING);
+            prop_record(NULL, "headers", TYPE_OBJECT);
+        }
     }
     if (node->type == AST_ASSIGN_STMT && node->left && node->right) {
         if (node->left->type == AST_MEMBER_ACCESS && node->left->value) {

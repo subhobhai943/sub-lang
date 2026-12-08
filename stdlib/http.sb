@@ -1,0 +1,63 @@
+# ============================================================
+# SUB Standard Library - http
+#
+#   import "http"
+#
+# HTTP/1.1 server helpers built on the tcp_* and http_* primitives.
+# Compatible with both the interpreter (subi) and native compiler (subc).
+# ============================================================
+
+import "strings"
+import "url"
+
+fn http_status_text(code: int): string {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 202 { return "Accepted" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 422 { return "Unprocessable Entity" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 503 { return "Service Unavailable" }
+    if code >= 200 && code < 300 { return "OK" }
+    return "Error"
+}
+
+fn http_ok(fd: int, body: string): int {
+    return http_send_response(fd, 200, "text/plain; charset=utf-8", body)
+}
+
+fn http_text_response(fd: int, status: int, body: string): int {
+    return http_send_response(fd, status, "text/plain; charset=utf-8", body)
+}
+
+fn http_html_response(fd: int, status: int, html: string): int {
+    return http_send_response(fd, status, "text/html; charset=utf-8", html)
+}
+
+fn http_json_response(fd: int, status: int, json_body: string): int {
+    return http_send_response(fd, status, "application/json", json_body)
+}
+
+fn http_not_found(fd: int, message: string): int {
+    return http_send_response(fd, 404, "text/plain; charset=utf-8", message)
+}
+
+fn http_query_get(query: string, key: string, default_val: string): string {
+    if !query_has(query, key) {
+        return default_val
+    }
+    return query_get(query, key)
+}
+
+fn http_route_match(path: string, prefix: string): bool {
+    return starts_with(path, prefix)
+}

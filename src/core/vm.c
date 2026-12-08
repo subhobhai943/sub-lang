@@ -528,6 +528,7 @@ static int vm_ast_supported(ASTNode *node, int depth) {
     case AST_TX_STMT:
     case AST_EMBED_CODE:
     case AST_ARROW_FUNCTION:
+    case AST_FFI_DECL:
         return 0;
     case AST_CALL_EXPR:
         /* guard() can attach SUB predicate closures that run inside the tree-walker env */
@@ -739,6 +740,13 @@ static int is_known_builtin(const char *name) {
         "env", "args", "ord", "chr", "object_keys", "keys", "has_key",
         "read_bytes", "write_bytes", "chmod", "exit", "exec",
         "net_fetch", "net_post", "net_download",
+        "tcp_listen", "tcp_accept", "tcp_connect", "tcp_read", "tcp_write",
+        "tcp_close", "tcp_peer", "tcp_port",
+        "http_read_request", "http_send_response", "http_respond",
+        "time_ms", "sleep_ms",
+        "ffi_open", "ffi_sym", "ffi_close", "ffi_error",
+        "ffi_call", "ffi_call_int", "ffi_call_float", "ffi_call_str", "ffi_call_void",
+        "ffi_alloc", "ffi_free", "ffi_read_str", "ffi_write_bytes",
         "gc_collect", "gc_stats", "gc_threshold",
         "fast_sort", "fast_backend",
         "snapshot", "restore", "diff", "fingerprint",

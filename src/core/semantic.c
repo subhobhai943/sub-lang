@@ -577,7 +577,20 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "append_file") == 0 ||
                                 strcmp(fn_name, "write_bytes") == 0 ||
                                 strcmp(fn_name, "gc_collect") == 0 ||
-                                strcmp(fn_name, "gc_threshold") == 0)) {
+                                strcmp(fn_name, "gc_threshold") == 0 ||
+                                strcmp(fn_name, "tcp_listen") == 0 ||
+                                strcmp(fn_name, "tcp_accept") == 0 ||
+                                strcmp(fn_name, "tcp_connect") == 0 ||
+                                strcmp(fn_name, "tcp_write") == 0 ||
+                                strcmp(fn_name, "tcp_port") == 0 ||
+                                strcmp(fn_name, "http_send_response") == 0 ||
+                                strcmp(fn_name, "http_respond") == 0 ||
+                                strcmp(fn_name, "time_ms") == 0 ||
+                                strcmp(fn_name, "ffi_open") == 0 ||
+                                strcmp(fn_name, "ffi_sym") == 0 ||
+                                strcmp(fn_name, "ffi_call_int") == 0 ||
+                                strcmp(fn_name, "ffi_alloc") == 0 ||
+                                strcmp(fn_name, "ffi_write_bytes") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_INT;
@@ -612,7 +625,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "has_key") == 0 ||
                                 strcmp(fn_name, "is_frozen") == 0 ||
                                 strcmp(fn_name, "undo") == 0 ||
-                                strcmp(fn_name, "redo") == 0)) {
+                                strcmp(fn_name, "redo") == 0 ||
+                                strcmp(fn_name, "tcp_close") == 0 ||
+                                strcmp(fn_name, "ffi_close") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_BOOL;
@@ -633,7 +648,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "restore") == 0 ||
                                 strcmp(fn_name, "guard") == 0 ||
                                 strcmp(fn_name, "freeze") == 0 ||
-                                strcmp(fn_name, "timeline") == 0)) {
+                                strcmp(fn_name, "timeline") == 0 ||
+                                strcmp(fn_name, "ffi_call") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_AUTO;
@@ -657,19 +673,24 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_ARRAY;
                 }
                 if (fn_name && (strcmp(fn_name, "exec") == 0 ||
-                                strcmp(fn_name, "gc_stats") == 0)) {
+                                strcmp(fn_name, "gc_stats") == 0 ||
+                                strcmp(fn_name, "http_read_request") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_OBJECT;
                     return TYPE_OBJECT;
                 }
-                if (fn_name && strcmp(fn_name, "exit") == 0) {
+                if (fn_name && (strcmp(fn_name, "exit") == 0 ||
+                                strcmp(fn_name, "sleep_ms") == 0 ||
+                                strcmp(fn_name, "ffi_call_void") == 0 ||
+                                strcmp(fn_name, "ffi_free") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_VOID;
                     return TYPE_VOID;
                 }
-                if (fn_name && strcmp(fn_name, "float") == 0) {
+                if (fn_name && (strcmp(fn_name, "float") == 0 ||
+                                strcmp(fn_name, "ffi_call_float") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_FLOAT;
@@ -721,7 +742,12 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "replace") == 0 || strcmp(fn_name, "substring") == 0 ||
                                 /* Networking builtins return the response body. */
                                 strcmp(fn_name, "net_fetch") == 0 ||
-                                strcmp(fn_name, "net_post") == 0)) {
+                                strcmp(fn_name, "net_post") == 0 ||
+                                strcmp(fn_name, "tcp_read") == 0 ||
+                                strcmp(fn_name, "tcp_peer") == 0 ||
+                                strcmp(fn_name, "ffi_error") == 0 ||
+                                strcmp(fn_name, "ffi_call_str") == 0 ||
+                                strcmp(fn_name, "ffi_read_str") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_STRING;
@@ -998,6 +1024,12 @@ static void predeclare_program_symbols(ASTNode *program, LocalSymbolTable *table
     while (stmt) {
         if (stmt->type == AST_FUNCTION_DECL) {
             register_function_symbol(table, stmt);
+        } else if (stmt->type == AST_FFI_DECL) {
+            for (int i = 0; i < stmt->child_count; i++) {
+                if (stmt->children[i] && stmt->children[i]->type == AST_FUNCTION_DECL) {
+                    register_function_symbol(table, stmt->children[i]);
+                }
+            }
         } else if (stmt->type == AST_CLASS_DECL && stmt->value) {
             LocalSymbolEntry *cls = lookup_symbol_entry(table, stmt->value);
             if (!cls || cls->scope_level != table->current_scope) {
@@ -1376,6 +1408,14 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
         case AST_EMBED_CODE:
         case AST_EMBED_C:
         case AST_EMBED_CPP:
+            break;
+
+        case AST_FFI_DECL:
+            for (int i = 0; i < node->child_count; i++) {
+                if (node->children[i] && node->children[i]->type == AST_FUNCTION_DECL) {
+                    register_function_symbol(table, node->children[i]);
+                }
+            }
             break;
 
         case AST_CALL_EXPR:

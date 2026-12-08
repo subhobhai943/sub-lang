@@ -108,6 +108,19 @@ typedef enum {
     RT_EXEC,       /* rdi=cmd                     -> rax=obj{code,out} */
     RT_SHA256,     /* rdi=str                     -> rax=hex64 str   */
     RT_NET_HTTP,   /* rdi=url, rsi=post_body(or 0)-> rax=body, rdx=len */
+    RT_TCP_LISTEN, /* rdi=host, rsi=port          -> rax=fd or -1    */
+    RT_TCP_ACCEPT, /* rdi=server_fd               -> rax=fd or -1    */
+    RT_TCP_CONNECT,/* rdi=host, rsi=port          -> rax=fd or -1    */
+    RT_TCP_READ,   /* rdi=fd, rsi=max_bytes       -> rax=str         */
+    RT_TCP_WRITE,  /* rdi=fd, rsi=str             -> rax=bytes or -1 */
+    RT_TCP_CLOSE,  /* rdi=fd                      -> rax=0/1         */
+    RT_TCP_PEER,   /* rdi=fd                      -> rax="ip:port"   */
+    RT_TCP_PORT,   /* rdi=fd                      -> rax=port or -1  */
+    RT_HTTP_READ_REQ,  /* rdi=fd                  -> rax=obj or 0    */
+    RT_HTTP_SEND_RESP, /* rdi=fd, rsi=st, rdx=ct, rcx=body -> rax=n  */
+    RT_HTTP_RESPOND,   /* rdi=fd, rsi=st, rdx=hdrs, rcx=body -> rax=n*/
+    RT_TIME_MS,    /*                             -> rax=epoch_ms    */
+    RT_SLEEP_MS,   /* rdi=ms                      -> rax=0           */
     RT_COUNT
 } RtId;
 
@@ -237,5 +250,8 @@ void emit_win_chmod(NCtx *c);
 void emit_win_list_dir(NCtx *c);
 void emit_win_exec(NCtx *c);
 void emit_win_net_http(NCtx *c);
+void emit_win_tcp_stub(NCtx *c);
+void emit_win_time_ms(NCtx *c);
+void emit_win_sleep_ms(NCtx *c);
 
 #endif /* SUB_X64_INTERNAL_H */

@@ -63,6 +63,9 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <signal.h>
+#include <time.h>
 #define SUB_NET_POSIX 1
 #else
 #define SUB_NET_POSIX 0
@@ -72,6 +75,10 @@
    The net builtins are a runtime-error stub on Windows anyway, so the
    socket headers buy nothing and break every MinGW build that includes
    this file. */
+void* __stdcall LoadLibraryA(const char *lpLibFileName);
+void* __stdcall GetProcAddress(void *hModule, const char *lpProcName);
+int   __stdcall FreeLibrary(void *hLibModule);
+void  __stdcall Sleep(unsigned int dwMilliseconds);
 #pragma comment(lib, "ws2_32")
 #endif
 #ifndef _WIN32
@@ -2643,6 +2650,28 @@ static SubVal eval_array_method(SubArray *arr, const char *method,
 }
 
 
+static long long sub_tcp_listen(const char *host, int port);
+static long long sub_tcp_accept(int server_fd);
+static long long sub_tcp_connect(const char *host, int port);
+static char     *sub_tcp_read(int fd, long long max_bytes, size_t *out_len);
+static long long sub_tcp_write(int fd, const char *data, size_t len);
+static int       sub_tcp_close(int fd);
+static char     *sub_tcp_peer(int fd);
+static long long sub_tcp_port(int fd);
+static SubVal    sub_http_read_request(int fd);
+static long long sub_http_send_response(int fd, int status, const char *ctype, const char *body);
+static long long sub_http_respond(int fd, int status, SubObject *headers, const char *body);
+static long long sub_time_ms(void);
+static void      sub_sleep_ms(long long ms);
+static long long sub_ffi_open(const char *path);
+static long long sub_ffi_sym(long long lib_id, const char *name);
+static int       sub_ffi_close(long long lib_id);
+static const char *sub_ffi_last_error(void);
+static SubVal    sub_ffi_call_id(long long sym_id, DataType ret_type, SubVal *args, int argc);
+static void     *sub_ffi_lookup_decl(ASTNode *fn_decl);
+static void      sub_ffi_bind_decl(ASTNode *ffi_node, Env *env);
+static SubVal    sub_ffi_invoke(void *fn, DataType ret_type, SubVal *args, int argc);
+
 static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
 
@@ -3600,6 +3629,347 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return make_int((long long)wrote);
         }
 
+        /* ---- TCP Socket & HTTP Server Builtins ---- */
+
+        if (fn && strcmp(fn, "tcp_listen") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("tcp_listen needs (host, port)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal pv = eval(node->children[1], env);
+            const char *host = (hv.type == VAL_STRING && hv.sv) ? hv.sv : "0.0.0.0";
+            int port = (int)val_as_int(pv);
+            long long fd = sub_tcp_listen(host, port);
+            val_free(hv);
+            val_free(pv);
+            return make_int(fd);
+        }
+
+        if (fn && strcmp(fn, "tcp_accept") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tcp_accept needs (server_fd)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int sfd = (int)val_as_int(fv);
+            val_free(fv);
+            return make_int(sub_tcp_accept(sfd));
+        }
+
+        if (fn && strcmp(fn, "tcp_connect") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("tcp_connect needs (host, port)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal pv = eval(node->children[1], env);
+            const char *host = (hv.type == VAL_STRING && hv.sv) ? hv.sv : "127.0.0.1";
+            int port = (int)val_as_int(pv);
+            long long fd = sub_tcp_connect(host, port);
+            val_free(hv);
+            val_free(pv);
+            return make_int(fd);
+        }
+
+        if (fn && strcmp(fn, "tcp_read") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tcp_read needs (fd [, max_bytes])");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int fd = (int)val_as_int(fv);
+            val_free(fv);
+            long long max_bytes = 65536;
+            if (node->child_count >= 2) {
+                SubVal mv = eval(node->children[1], env);
+                max_bytes = val_as_int(mv);
+                val_free(mv);
+            }
+            size_t rlen = 0;
+            char *buf = sub_tcp_read(fd, max_bytes, &rlen);
+            if (!buf) return make_str("");
+            SubVal r = {VAL_STRING, {.sv = buf}, NULL};
+            return r;
+        }
+
+        if (fn && strcmp(fn, "tcp_write") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("tcp_write needs (fd, data)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            SubVal dv = eval(node->children[1], env);
+            int fd = (int)val_as_int(fv);
+            SubVal ds = (dv.type == VAL_STRING) ? dv : val_to_str(dv);
+            if (dv.type != VAL_STRING) val_free(dv);
+            const char *data = (ds.type == VAL_STRING && ds.sv) ? ds.sv : "";
+            long long wrote = sub_tcp_write(fd, data, strlen(data));
+            val_free(fv);
+            val_free(ds);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "tcp_close") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tcp_close needs (fd)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int fd = (int)val_as_int(fv);
+            val_free(fv);
+            return make_bool(sub_tcp_close(fd));
+        }
+
+        if (fn && strcmp(fn, "tcp_peer") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tcp_peer needs (fd)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int fd = (int)val_as_int(fv);
+            val_free(fv);
+            char *p = sub_tcp_peer(fd);
+            SubVal r = {VAL_STRING, {.sv = p ? p : strdup("")}, NULL};
+            return r;
+        }
+
+        if (fn && strcmp(fn, "tcp_port") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tcp_port needs (fd)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int fd = (int)val_as_int(fv);
+            val_free(fv);
+            return make_int(sub_tcp_port(fd));
+        }
+
+        if (fn && strcmp(fn, "http_read_request") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("http_read_request needs (fd)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            int fd = (int)val_as_int(fv);
+            val_free(fv);
+            return sub_http_read_request(fd);
+        }
+
+        if (fn && strcmp(fn, "http_send_response") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("http_send_response needs (fd, status, content_type, body)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal cv = eval(node->children[2], env);
+            SubVal bv = eval(node->children[3], env);
+            int fd = (int)val_as_int(fv);
+            int status = (int)val_as_int(sv);
+            const char *ctype = (cv.type == VAL_STRING && cv.sv) ? cv.sv : "text/plain";
+            const char *body = (bv.type == VAL_STRING && bv.sv) ? bv.sv : "";
+            long long wrote = sub_http_send_response(fd, status, ctype, body);
+            val_free(fv); val_free(sv); val_free(cv); val_free(bv);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "http_respond") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("http_respond needs (fd, status, headers, body)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal hv = eval(node->children[2], env);
+            SubVal bv = eval(node->children[3], env);
+            int fd = (int)val_as_int(fv);
+            int status = (int)val_as_int(sv);
+            const char *body = (bv.type == VAL_STRING && bv.sv) ? bv.sv : "";
+            long long wrote = -1;
+            if (hv.type == VAL_STRING) {
+                wrote = sub_http_send_response(fd, status, hv.sv ? hv.sv : "text/plain", body);
+            } else {
+                wrote = sub_http_respond(fd, status, hv.type == VAL_OBJECT ? hv.obj : NULL, body);
+            }
+            val_free(fv); val_free(sv); val_free(hv); val_free(bv);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "time_ms") == 0) {
+            return make_int(sub_time_ms());
+        }
+
+        if (fn && strcmp(fn, "sleep_ms") == 0) {
+            long long ms = 0;
+            if (node->child_count > 0) {
+                SubVal mv = eval(node->children[0], env);
+                ms = val_as_int(mv);
+                val_free(mv);
+            }
+            sub_sleep_ms(ms);
+            return NULL_VAL;
+        }
+
+        /* ---- FFI Builtins ---- */
+
+        if (fn && strcmp(fn, "ffi_open") == 0) {
+            const char *path = NULL;
+            SubVal pv = NULL_VAL;
+            if (node->child_count > 0) {
+                pv = eval(node->children[0], env);
+                if (pv.type == VAL_STRING && pv.sv && pv.sv[0] != '\0')
+                    path = pv.sv;
+            }
+            long long h = sub_ffi_open(path);
+            val_free(pv);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "ffi_sym") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("ffi_sym needs (lib, name)");
+                return NULL_VAL;
+            }
+            SubVal lv = eval(node->children[0], env);
+            SubVal nv = eval(node->children[1], env);
+            long long lib_id = val_as_int(lv);
+            const char *name = (nv.type == VAL_STRING && nv.sv) ? nv.sv : "";
+            long long sym = sub_ffi_sym(lib_id, name);
+            val_free(lv);
+            val_free(nv);
+            return make_int(sym);
+        }
+
+        if (fn && strcmp(fn, "ffi_close") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("ffi_close needs (lib)");
+                return NULL_VAL;
+            }
+            SubVal lv = eval(node->children[0], env);
+            long long lib_id = val_as_int(lv);
+            val_free(lv);
+            return make_bool(sub_ffi_close(lib_id));
+        }
+
+        if (fn && strcmp(fn, "ffi_error") == 0) {
+            return make_str(sub_ffi_last_error());
+        }
+
+        if (fn && (strcmp(fn, "ffi_call_int") == 0 ||
+                   strcmp(fn, "ffi_call_float") == 0 ||
+                   strcmp(fn, "ffi_call_str") == 0 ||
+                   strcmp(fn, "ffi_call_void") == 0 ||
+                   strcmp(fn, "ffi_call") == 0)) {
+            int is_generic = (strcmp(fn, "ffi_call") == 0);
+            int min_args = is_generic ? 2 : 1;
+            if (node->child_count < min_args) {
+                runtime_error("%s: missing arguments", fn);
+                return NULL_VAL;
+            }
+            SubVal sv = eval(node->children[0], env);
+            long long sym_id = val_as_int(sv);
+            val_free(sv);
+
+            DataType rtype = TYPE_INT;
+            int args_idx = 1;
+            if (is_generic) {
+                SubVal rtv = eval(node->children[1], env);
+                const char *rts = (rtv.type == VAL_STRING && rtv.sv) ? rtv.sv : "int";
+                if (strcmp(rts, "float") == 0 || strcmp(rts, "double") == 0) rtype = TYPE_FLOAT;
+                else if (strcmp(rts, "string") == 0 || strcmp(rts, "str") == 0) rtype = TYPE_STRING;
+                else if (strcmp(rts, "bool") == 0) rtype = TYPE_BOOL;
+                else if (strcmp(rts, "void") == 0) rtype = TYPE_VOID;
+                else rtype = TYPE_INT;
+                val_free(rtv);
+                args_idx = 2;
+            } else if (strcmp(fn, "ffi_call_float") == 0) rtype = TYPE_FLOAT;
+            else if (strcmp(fn, "ffi_call_str") == 0) rtype = TYPE_STRING;
+            else if (strcmp(fn, "ffi_call_void") == 0) rtype = TYPE_VOID;
+
+            SubVal av = NULL_VAL;
+            SubVal *call_args = NULL;
+            int call_argc = 0;
+            if (node->child_count > args_idx) {
+                av = eval(node->children[args_idx], env);
+                if (av.type == VAL_ARRAY && av.arr) {
+                    call_args = av.arr->items;
+                    call_argc = av.arr->count;
+                } else {
+                    runtime_error("%s: arguments must be passed as an array", fn);
+                    val_free(av);
+                    return NULL_VAL;
+                }
+            }
+            SubVal res = sub_ffi_call_id(sym_id, rtype, call_args, call_argc);
+            val_free(av);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "ffi_alloc") == 0) {
+            long long sz = 0;
+            if (node->child_count > 0) {
+                SubVal sv = eval(node->children[0], env);
+                sz = val_as_int(sv);
+                val_free(sv);
+            }
+            if (sz <= 0) return make_int(0);
+            void *p = calloc(1, (size_t)sz);
+            return make_int((long long)(intptr_t)p);
+        }
+
+        if (fn && strcmp(fn, "ffi_free") == 0) {
+            if (node->child_count > 0) {
+                SubVal pv = eval(node->children[0], env);
+                long long ptr = val_as_int(pv);
+                val_free(pv);
+                if (ptr != 0) free((void *)(intptr_t)ptr);
+            }
+            return NULL_VAL;
+        }
+
+        if (fn && strcmp(fn, "ffi_read_str") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("ffi_read_str needs (ptr)");
+                return NULL_VAL;
+            }
+            SubVal pv = eval(node->children[0], env);
+            long long ptr = val_as_int(pv);
+            val_free(pv);
+            if (ptr == 0) return make_str("");
+            return make_str((const char *)(intptr_t)ptr);
+        }
+
+        if (fn && strcmp(fn, "ffi_write_bytes") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("ffi_write_bytes needs (ptr, data)");
+                return NULL_VAL;
+            }
+            SubVal pv = eval(node->children[0], env);
+            SubVal dv = eval(node->children[1], env);
+            long long ptr = val_as_int(pv);
+            val_free(pv);
+            if (ptr == 0) {
+                val_free(dv);
+                return make_int(0);
+            }
+            unsigned char *dst = (unsigned char *)(intptr_t)ptr;
+            long long wrote = 0;
+            if (dv.type == VAL_STRING) {
+                const char *s = dv.sv ? dv.sv : "";
+                size_t len = strlen(s);
+                memcpy(dst, s, len + 1);
+                wrote = (long long)len;
+            } else if (dv.type == VAL_ARRAY && dv.arr) {
+                for (int i = 0; i < dv.arr->count; i++) {
+                    dst[i] = (unsigned char)(val_as_int(dv.arr->items[i]) & 0xFF);
+                }
+                wrote = dv.arr->count;
+            }
+            val_free(dv);
+            return make_int(wrote);
+        }
+
         /* ---- Reversible & Self-Explaining State Builtins ---- */
 
         if (fn && strcmp(fn, "snapshot") == 0) {
@@ -3790,6 +4160,55 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             SubVal fv = env_get_node(node, env, fn);
             if (fv.type == VAL_FUNC && fv.fn) {
                 ASTNode *fn_decl = fv.fn;
+                if (fn_decl->body == NULL) {
+                    void *ffi_ptr = sub_ffi_lookup_decl(fn_decl);
+                    if (ffi_ptr) {
+                        int n = node->child_count;
+                        if (n != fn_decl->child_count) {
+                            runtime_error("ffi: '%s' expects %d argument(s), got %d",
+                                          fn_decl->value ? fn_decl->value : "fn",
+                                          fn_decl->child_count, n);
+                            return NULL_VAL;
+                        }
+                        SubVal stack_args[16];
+                        SubVal *fargs = n > 16 ? calloc((size_t)n, sizeof(SubVal)) : stack_args;
+                        for (int i = 0; i < n; i++) {
+                            SubVal av = eval(node->children[i], env);
+                            DataType pt = (fn_decl->children && fn_decl->children[i])
+                                          ? fn_decl->children[i]->data_type : TYPE_UNKNOWN;
+                            if (pt == TYPE_FLOAT) {
+                                if (av.type == VAL_INT) {
+                                    av = make_float((double)av.iv);
+                                } else if (av.type == VAL_BOOL) {
+                                    av = make_float(av.bv ? 1.0 : 0.0);
+                                }
+                            } else if (pt == TYPE_INT) {
+                                if (av.type == VAL_FLOAT) {
+                                    av = make_int((long long)av.fv);
+                                } else if (av.type == VAL_BOOL) {
+                                    av = make_int(av.bv ? 1 : 0);
+                                } else if (av.type == VAL_NULL) {
+                                    av = make_int(0);
+                                }
+                            } else if (pt == TYPE_BOOL) {
+                                bool b = is_truthy(av);
+                                val_free(av);
+                                av = make_bool(b);
+                            } else if (pt == TYPE_STRING) {
+                                if (av.type != VAL_STRING && av.type != VAL_NULL) {
+                                    SubVal sv = val_to_str(av);
+                                    val_free(av);
+                                    av = sv;
+                                }
+                            }
+                            fargs[i] = av;
+                        }
+                        SubVal res = sub_ffi_invoke(ffi_ptr, fn_decl->data_type, fargs, n);
+                        for (int i = 0; i < n; i++) val_free(fargs[i]);
+                        if (n > 16) free(fargs);
+                        return res;
+                    }
+                }
 
                 interp_check_stack();
 
@@ -4608,6 +5027,10 @@ SubVal eval(ASTNode *node, Env *env) {
         return NULL_VAL;
     }
 
+    case AST_FFI_DECL:
+        sub_ffi_bind_decl(node, env);
+        return NULL_VAL;
+
     /* ============================================================
        Object Literal { key: value, ... }
        ============================================================ */
@@ -5130,6 +5553,791 @@ static char *net_http_request(const char *method, const char *url,
 }
 
 #endif
+
+/* ================================================================
+   TCP Socket Listener / Client, HTTP Server & Time Helpers
+   ================================================================ */
+
+#if SUB_NET_POSIX
+
+static void net_ignore_sigpipe_once(void) {
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+static int net_resolve_ipv4_or_any(const char *host, int port,
+                                   struct sockaddr_in *out, int for_bind) {
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons((uint16_t)port);
+    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
+        out->sin_addr.s_addr = for_bind ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
+        return 0;
+    }
+    if (strcmp(host, "localhost") == 0) {
+        out->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return 0;
+    }
+    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) {
+        return 0;
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        return -1;
+    }
+    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+    out->sin_addr = sa->sin_addr;
+    freeaddrinfo(res);
+    return 0;
+}
+
+static long long sub_tcp_listen(const char *host, int port) {
+    if (port < 0 || port > 65535) return -1;
+    net_ignore_sigpipe_once();
+    struct sockaddr_in addr;
+    if (net_resolve_ipv4_or_any(host, port, &addr, 1) != 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 128) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (long long)fd;
+}
+
+static long long sub_tcp_accept(int server_fd) {
+    if (server_fd < 0) return -1;
+    for (;;) {
+        int cfd = accept(server_fd, NULL, NULL);
+        if (cfd >= 0) return (long long)cfd;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
+
+static long long sub_tcp_connect(const char *host, int port) {
+    if (port <= 0 || port > 65535) return -1;
+    net_ignore_sigpipe_once();
+    struct sockaddr_in addr;
+    if (net_resolve_ipv4_or_any(host, port, &addr, 0) != 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    for (;;) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+            return (long long)fd;
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+}
+
+static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (fd < 0 || max_bytes <= 0) return strdup("");
+    if (max_bytes > 16 * 1024 * 1024) max_bytes = 16 * 1024 * 1024;
+    char *buf = malloc((size_t)max_bytes + 1);
+    if (!buf) return strdup("");
+    ssize_t n;
+    for (;;) {
+        n = recv(fd, buf, (size_t)max_bytes, 0);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (n <= 0) {
+        free(buf);
+        return strdup("");
+    }
+    buf[n] = '\0';
+    if (out_len) *out_len = (size_t)n;
+    return buf;
+}
+
+static long long sub_tcp_write(int fd, const char *data, size_t len) {
+    if (fd < 0) return -1;
+    if (!data || len == 0) return 0;
+    net_ignore_sigpipe_once();
+    size_t sent = 0;
+    while (sent < len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return (long long)sent;
+}
+
+static int sub_tcp_close(int fd) {
+    if (fd < 0) return 0;
+    return close(fd) == 0 ? 1 : 0;
+}
+
+static char *sub_tcp_peer(int fd) {
+    if (fd < 0) return strdup("");
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    if (getpeername(fd, (struct sockaddr *)&addr, &alen) != 0) return strdup("");
+    char ip[64] = "";
+    if (!inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) return strdup("");
+    char out[96];
+    snprintf(out, sizeof(out), "%s:%d", ip, (int)ntohs(addr.sin_port));
+    return strdup(out);
+}
+
+static long long sub_tcp_port(int fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) return -1;
+    return (long long)ntohs(addr.sin_port);
+}
+
+static const char *http_status_reason(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        default:  return (status >= 200 && status < 300) ? "OK" : "Error";
+    }
+}
+
+static SubVal sub_http_read_request(int fd) {
+    if (fd < 0) return NULL_VAL;
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) return NULL_VAL;
+
+    size_t hdr_end_off = 0;
+    size_t sep_len = 0;
+    int found_hdr = 0;
+
+    while (!found_hdr) {
+        if (len + 2048 > cap) {
+            if (cap >= 65536) { free(buf); return NULL_VAL; }
+            cap *= 2;
+            char *nb = realloc(buf, cap + 1);
+            if (!nb) { free(buf); return NULL_VAL; }
+            buf = nb;
+        }
+        ssize_t n;
+        for (;;) {
+            n = recv(fd, buf + len, cap - len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        char *p = strstr(buf, "\r\n\r\n");
+        if (p) {
+            hdr_end_off = (size_t)(p - buf);
+            sep_len = 4;
+            found_hdr = 1;
+        } else {
+            char *p2 = strstr(buf, "\n\n");
+            if (p2) {
+                hdr_end_off = (size_t)(p2 - buf);
+                sep_len = 2;
+                found_hdr = 1;
+            }
+        }
+    }
+
+    if (!found_hdr || len == 0) {
+        free(buf);
+        return NULL_VAL;
+    }
+
+    size_t body_off = hdr_end_off + sep_len;
+    buf[hdr_end_off] = '\0';
+
+    /* Parse request line (handles both \r\n and \n, even when mixed) */
+    char *line_end = strchr(buf, '\n');
+    char *hdrs_start = line_end ? (line_end + 1) : (buf + hdr_end_off);
+    if (line_end) {
+        if (line_end > buf && line_end[-1] == '\r') line_end[-1] = '\0';
+        *line_end = '\0';
+    }
+
+    char *sp1 = strchr(buf, ' ');
+    if (!sp1) {
+        free(buf);
+        return NULL_VAL;
+    }
+    *sp1 = '\0';
+    const char *method = buf;
+    char *target = sp1 + 1;
+    while (*target == ' ') target++;
+    char *sp2 = strchr(target, ' ');
+    const char *version = "HTTP/1.1";
+    if (sp2) {
+        *sp2 = '\0';
+        version = sp2 + 1;
+        while (*version == ' ') version++;
+    }
+
+    /* Split raw_path into path and query */
+    char *raw_path = strdup(target);
+    char *qmark = strchr(target, '?');
+    const char *query = "";
+    if (qmark) {
+        *qmark = '\0';
+        query = qmark + 1;
+    }
+
+    /* Parse headers */
+    SubVal headers_val = make_object_val();
+    long long content_len = 0;
+    char *cur = hdrs_start;
+    while (cur < buf + hdr_end_off && *cur) {
+        char *nl = strchr(cur, '\n');
+        char *next_cur = nl ? (nl + 1) : (buf + hdr_end_off);
+        if (nl) {
+            if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
+            *nl = '\0';
+        }
+        char *colon = strchr(cur, ':');
+        if (colon) {
+            *colon = '\0';
+            char *k = cur;
+            while (*k == ' ' || *k == '\t') k++;
+            size_t kl = strlen(k);
+            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+            for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
+
+            char *v = colon + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r'))
+                v[--vl] = '\0';
+
+            object_set(headers_val.obj, k, make_str(v));
+            if (strcmp(k, "content-length") == 0) {
+                content_len = strtoll(v, NULL, 10);
+                if (content_len < 0) content_len = 0;
+                if (content_len > 16 * 1024 * 1024) content_len = 16 * 1024 * 1024;
+            }
+        }
+        if (!nl) break;
+        cur = next_cur;
+    }
+
+    /* Read remaining body bytes if Content-Length > what we already buffered */
+    size_t need_total = body_off + (size_t)content_len;
+    if (need_total > cap) {
+        char *nb = realloc(buf, need_total + 1);
+        if (!nb) {
+            free(raw_path);
+            free(buf);
+            val_free(headers_val);
+            return NULL_VAL;
+        }
+        buf = nb;
+        cap = need_total;
+    }
+    while (len < need_total) {
+        ssize_t n;
+        for (;;) {
+            n = recv(fd, buf + len, need_total - len, 0);
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    size_t have_body = (len > body_off) ? (len - body_off) : 0;
+    if (have_body > (size_t)content_len) have_body = (size_t)content_len;
+    char *body = malloc(have_body + 1);
+    if (!body) {
+        free(raw_path);
+        free(buf);
+        val_free(headers_val);
+        return NULL_VAL;
+    }
+    if (have_body > 0) memcpy(body, buf + body_off, have_body);
+    body[have_body] = '\0';
+
+    SubVal req = make_object_val();
+    object_set(req.obj, "method", make_str(method));
+    object_set(req.obj, "path", make_str(target));
+    object_set(req.obj, "raw_path", make_str(raw_path));
+    object_set(req.obj, "query", make_str(query));
+    object_set(req.obj, "version", make_str(version));
+    object_set(req.obj, "headers", headers_val);
+    object_set(req.obj, "body", (SubVal){VAL_STRING, {.sv = body}, NULL});
+
+    free(raw_path);
+    free(buf);
+    return req;
+}
+
+static long long sub_http_send_response(int fd, int status, const char *ctype, const char *body) {
+    if (fd < 0) return -1;
+    if (!ctype || !*ctype) ctype = "text/plain; charset=utf-8";
+    if (!body) body = "";
+    size_t blen = strlen(body);
+    const char *reason = http_status_reason(status);
+    char stack_hdr[1024];
+    char *hdr = stack_hdr;
+    int hlen = snprintf(hdr, sizeof(stack_hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        status, reason, ctype, blen);
+    if (hlen < 0) return -1;
+    if ((size_t)hlen >= sizeof(stack_hdr)) {
+        hdr = malloc((size_t)hlen + 1);
+        if (!hdr) return -1;
+        snprintf(hdr, (size_t)hlen + 1,
+                 "HTTP/1.1 %d %s\r\n"
+                 "Content-Type: %s\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n"
+                 "\r\n",
+                 status, reason, ctype, blen);
+    }
+    long long w1 = sub_tcp_write(fd, hdr, (size_t)hlen);
+    if (hdr != stack_hdr) free(hdr);
+    if (w1 < 0) return -1;
+    long long w2 = blen > 0 ? sub_tcp_write(fd, body, blen) : 0;
+    if (w2 < 0) return -1;
+    return w1 + w2;
+}
+
+static long long sub_http_respond(int fd, int status, SubObject *headers, const char *body) {
+    if (fd < 0) return -1;
+    if (!body) body = "";
+    size_t blen = strlen(body);
+    const char *reason = http_status_reason(status);
+
+    size_t cap = 1024, len = 0;
+    char *hdr = malloc(cap);
+    if (!hdr) return -1;
+    int n = snprintf(hdr, cap, "HTTP/1.1 %d %s\r\n", status, reason);
+    if (n < 0) { free(hdr); return -1; }
+    len = (size_t)n;
+
+    int has_cl = 0, has_conn = 0;
+    if (headers) {
+        for (int i = 0; i < headers->count; i++) {
+            const char *k = headers->keys[i];
+            if (!k) continue;
+            if (strcasecmp(k, "Content-Length") == 0) has_cl = 1;
+            if (strcasecmp(k, "Connection") == 0) has_conn = 1;
+            SubVal vs = val_to_str(headers->values[i]);
+            const char *v = vs.sv ? vs.sv : "";
+            size_t need = strlen(k) + strlen(v) + 8;
+            while (len + need + 128 > cap) {
+                cap *= 2;
+                char *nb = realloc(hdr, cap);
+                if (!nb) { val_free(vs); free(hdr); return -1; }
+                hdr = nb;
+            }
+            len += (size_t)snprintf(hdr + len, cap - len, "%s: %s\r\n", k, v);
+            val_free(vs);
+        }
+    }
+    if (len + 128 > cap) {
+        cap += 256;
+        char *nb = realloc(hdr, cap);
+        if (!nb) { free(hdr); return -1; }
+        hdr = nb;
+    }
+    if (!has_cl) {
+        len += (size_t)snprintf(hdr + len, cap - len, "Content-Length: %zu\r\n", blen);
+    }
+    if (!has_conn) {
+        len += (size_t)snprintf(hdr + len, cap - len, "Connection: close\r\n");
+    }
+    len += (size_t)snprintf(hdr + len, cap - len, "\r\n");
+
+    long long w1 = sub_tcp_write(fd, hdr, len);
+    free(hdr);
+    if (w1 < 0) return -1;
+    long long w2 = blen > 0 ? sub_tcp_write(fd, body, blen) : 0;
+    if (w2 < 0) return -1;
+    return w1 + w2;
+}
+
+static long long sub_time_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+
+static void sub_sleep_ms(long long ms) {
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000LL);
+    ts.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+#else /* _WIN32 stubs for sockets; time_ms/sleep_ms work */
+
+static long long sub_tcp_listen(const char *host, int port) {
+    (void)host; (void)port;
+    runtime_error("tcp_listen is not supported on this platform");
+    return -1;
+}
+static long long sub_tcp_accept(int server_fd) {
+    (void)server_fd;
+    runtime_error("tcp_accept is not supported on this platform");
+    return -1;
+}
+static long long sub_tcp_connect(const char *host, int port) {
+    (void)host; (void)port;
+    runtime_error("tcp_connect is not supported on this platform");
+    return -1;
+}
+static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
+    (void)fd; (void)max_bytes;
+    if (out_len) *out_len = 0;
+    runtime_error("tcp_read is not supported on this platform");
+    return strdup("");
+}
+static long long sub_tcp_write(int fd, const char *data, size_t len) {
+    (void)fd; (void)data; (void)len;
+    runtime_error("tcp_write is not supported on this platform");
+    return -1;
+}
+static int sub_tcp_close(int fd) {
+    (void)fd;
+    return 0;
+}
+static char *sub_tcp_peer(int fd) {
+    (void)fd;
+    return strdup("");
+}
+static long long sub_tcp_port(int fd) {
+    (void)fd;
+    return -1;
+}
+static SubVal sub_http_read_request(int fd) {
+    (void)fd;
+    runtime_error("http_read_request is not supported on this platform");
+    return NULL_VAL;
+}
+static long long sub_http_send_response(int fd, int status, const char *ctype, const char *body) {
+    (void)fd; (void)status; (void)ctype; (void)body;
+    runtime_error("http_send_response is not supported on this platform");
+    return -1;
+}
+static long long sub_http_respond(int fd, int status, SubObject *headers, const char *body) {
+    (void)fd; (void)status; (void)headers; (void)body;
+    runtime_error("http_respond is not supported on this platform");
+    return -1;
+}
+static long long sub_time_ms(void) {
+    return (long long)time(NULL) * 1000LL;
+}
+static void sub_sleep_ms(long long ms) {
+    if (ms > 0) Sleep((unsigned int)ms);
+}
+
+#endif
+
+/* ================================================================
+   Foreign Function Interface (FFI) via dlopen / dlsym (or LoadLibraryA)
+   ================================================================ */
+
+typedef struct {
+    void *handle;
+    int   open;
+    int   is_self;
+} SubFfiLib;
+
+typedef struct {
+    void *ptr;
+} SubFfiSym;
+
+typedef struct {
+    ASTNode *decl;
+    void    *ptr;
+} SubFfiBinding;
+
+static SubFfiLib *g_ffi_libs = NULL;
+static int        g_ffi_lib_count = 0, g_ffi_lib_cap = 0;
+static SubFfiSym *g_ffi_syms = NULL;
+static int        g_ffi_sym_count = 0, g_ffi_sym_cap = 0;
+static SubFfiBinding *g_ffi_bindings = NULL;
+static int        g_ffi_bind_count = 0, g_ffi_bind_cap = 0;
+static char       g_ffi_err[512] = "";
+
+static void ffi_set_err(const char *msg) {
+    snprintf(g_ffi_err, sizeof(g_ffi_err), "%s", msg ? msg : "");
+}
+
+static const char *sub_ffi_last_error(void) {
+    return g_ffi_err;
+}
+
+static long long sub_ffi_open(const char *path) {
+    void *h = NULL;
+#ifndef _WIN32
+    dlerror();
+    h = dlopen(path, RTLD_LAZY);
+    if (!h) {
+        const char *e = dlerror();
+        ffi_set_err(e ? e : "dlopen failed");
+        return -1;
+    }
+#else
+    if (!path || !*path) {
+        ffi_set_err("ffi_open(null) not supported on Windows");
+        return -1;
+    }
+    h = LoadLibraryA(path);
+    if (!h) {
+        ffi_set_err("LoadLibraryA failed");
+        return -1;
+    }
+#endif
+    ffi_set_err("");
+    if (g_ffi_lib_count >= g_ffi_lib_cap) {
+        int ncap = g_ffi_lib_cap ? g_ffi_lib_cap * 2 : 16;
+        g_ffi_libs = realloc(g_ffi_libs, (size_t)ncap * sizeof(SubFfiLib));
+        g_ffi_lib_cap = ncap;
+    }
+    int idx = g_ffi_lib_count++;
+    g_ffi_libs[idx].handle = h;
+    g_ffi_libs[idx].open = 1;
+    g_ffi_libs[idx].is_self = (path == NULL || path[0] == '\0') ? 1 : 0;
+    return (long long)idx;
+}
+
+static long long sub_ffi_sym(long long lib_id, const char *name) {
+    if (lib_id < 0 || lib_id >= g_ffi_lib_count || !g_ffi_libs[lib_id].open) {
+        ffi_set_err("invalid library handle");
+        return -1;
+    }
+    if (!name || !*name) {
+        ffi_set_err("empty symbol name");
+        return -1;
+    }
+    void *p = NULL;
+#ifndef _WIN32
+    dlerror();
+    p = dlsym(g_ffi_libs[lib_id].handle, name);
+    const char *e = dlerror();
+    if (e != NULL) {
+        ffi_set_err(e);
+        return -1;
+    }
+#else
+    p = GetProcAddress(g_ffi_libs[lib_id].handle, name);
+    if (!p) {
+        ffi_set_err("GetProcAddress failed");
+        return -1;
+    }
+#endif
+    ffi_set_err("");
+    if (g_ffi_sym_count >= g_ffi_sym_cap) {
+        int ncap = g_ffi_sym_cap ? g_ffi_sym_cap * 2 : 32;
+        g_ffi_syms = realloc(g_ffi_syms, (size_t)ncap * sizeof(SubFfiSym));
+        g_ffi_sym_cap = ncap;
+    }
+    int idx = g_ffi_sym_count++;
+    g_ffi_syms[idx].ptr = p;
+    return (long long)idx;
+}
+
+static int sub_ffi_close(long long lib_id) {
+    if (lib_id < 0 || lib_id >= g_ffi_lib_count || !g_ffi_libs[lib_id].open)
+        return 0;
+    if (!g_ffi_libs[lib_id].is_self && g_ffi_libs[lib_id].handle) {
+#ifndef _WIN32
+        dlclose(g_ffi_libs[lib_id].handle);
+#else
+        FreeLibrary(g_ffi_libs[lib_id].handle);
+#endif
+    }
+    g_ffi_libs[lib_id].open = 0;
+    g_ffi_libs[lib_id].handle = NULL;
+    return 1;
+}
+
+static intptr_t ffi_arg_as_intptr(SubVal v) {
+    switch (v.type) {
+        case VAL_INT:    return (intptr_t)v.iv;
+        case VAL_BOOL:   return (intptr_t)(v.bv ? 1 : 0);
+        case VAL_STRING: return (intptr_t)(v.sv ? v.sv : "");
+        case VAL_FLOAT:  return (intptr_t)(long long)v.fv;
+        default:         return 0;
+    }
+}
+
+static double ffi_arg_as_double(SubVal v) {
+    switch (v.type) {
+        case VAL_FLOAT: return v.fv;
+        case VAL_INT:   return (double)v.iv;
+        case VAL_BOOL:  return v.bv ? 1.0 : 0.0;
+        default:        return 0.0;
+    }
+}
+
+/* Dispatch a C function pointer with mixed int/ptr and double arguments.
+   Supports up to 4 arguments with arbitrary int/float combinations, and up to
+   8 integer/pointer/string arguments cleanly across System V, ARM64, and Win64 ABIs. */
+static SubVal sub_ffi_invoke(void *fn, DataType ret_type, SubVal *args, int argc) {
+    if (!fn) {
+        runtime_error("ffi: null symbol");
+        return NULL_VAL;
+    }
+    if (argc < 0) argc = 0;
+    if (argc > 8) {
+        runtime_error("ffi: at most 8 arguments supported (got %d)", argc);
+        return NULL_VAL;
+    }
+
+    int has_float = 0;
+    int fmask = 0;
+    intptr_t ia[8] = {0};
+    double da[8] = {0.0};
+    for (int i = 0; i < argc; i++) {
+        if (args[i].type == VAL_FLOAT) {
+            has_float = 1;
+            fmask |= (1 << i);
+        }
+        ia[i] = ffi_arg_as_intptr(args[i]);
+        da[i] = ffi_arg_as_double(args[i]);
+    }
+
+    if (has_float && argc > 4) {
+        runtime_error("ffi: float arguments are supported up to 4 parameters");
+        return NULL_VAL;
+    }
+
+    intptr_t r_int = 0;
+    double r_flt = 0.0;
+
+#define FFI_DISPATCH_RET(PROTO_INT, PROTO_FLT, CALL_EXPR) do { \
+    if (ret_type == TYPE_FLOAT) {                              \
+        PROTO_FLT _fp;                                         \
+        memcpy(&_fp, &fn, sizeof(_fp));                        \
+        r_flt = _fp CALL_EXPR;                                 \
+    } else {                                                   \
+        PROTO_INT _fp;                                         \
+        memcpy(&_fp, &fn, sizeof(_fp));                        \
+        r_int = _fp CALL_EXPR;                                 \
+    }                                                          \
+} while (0)
+
+    if (!has_float) {
+        typedef intptr_t (*fi8_t)(intptr_t, intptr_t, intptr_t, intptr_t,
+                                  intptr_t, intptr_t, intptr_t, intptr_t);
+        typedef double   (*ff8_t)(intptr_t, intptr_t, intptr_t, intptr_t,
+                                  intptr_t, intptr_t, intptr_t, intptr_t);
+        FFI_DISPATCH_RET(fi8_t, ff8_t, (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7]));
+    } else {
+        switch (fmask & 0xF) {
+            case 0x1: { typedef intptr_t (*i_t)(double, intptr_t, intptr_t, intptr_t); typedef double (*f_t)(double, intptr_t, intptr_t, intptr_t); FFI_DISPATCH_RET(i_t, f_t, (da[0], ia[1], ia[2], ia[3])); break; }
+            case 0x2: { typedef intptr_t (*i_t)(intptr_t, double, intptr_t, intptr_t); typedef double (*f_t)(intptr_t, double, intptr_t, intptr_t); FFI_DISPATCH_RET(i_t, f_t, (ia[0], da[1], ia[2], ia[3])); break; }
+            case 0x3: { typedef intptr_t (*i_t)(double, double, intptr_t, intptr_t);   typedef double (*f_t)(double, double, intptr_t, intptr_t);   FFI_DISPATCH_RET(i_t, f_t, (da[0], da[1], ia[2], ia[3])); break; }
+            case 0x4: { typedef intptr_t (*i_t)(intptr_t, intptr_t, double, intptr_t); typedef double (*f_t)(intptr_t, intptr_t, double, intptr_t); FFI_DISPATCH_RET(i_t, f_t, (ia[0], ia[1], da[2], ia[3])); break; }
+            case 0x5: { typedef intptr_t (*i_t)(double, intptr_t, double, intptr_t);   typedef double (*f_t)(double, intptr_t, double, intptr_t);   FFI_DISPATCH_RET(i_t, f_t, (da[0], ia[1], da[2], ia[3])); break; }
+            case 0x6: { typedef intptr_t (*i_t)(intptr_t, double, double, intptr_t);   typedef double (*f_t)(intptr_t, double, double, intptr_t);   FFI_DISPATCH_RET(i_t, f_t, (ia[0], da[1], da[2], ia[3])); break; }
+            case 0x7: { typedef intptr_t (*i_t)(double, double, double, intptr_t);     typedef double (*f_t)(double, double, double, intptr_t);     FFI_DISPATCH_RET(i_t, f_t, (da[0], da[1], da[2], ia[3])); break; }
+            case 0x8: { typedef intptr_t (*i_t)(intptr_t, intptr_t, intptr_t, double); typedef double (*f_t)(intptr_t, intptr_t, intptr_t, double); FFI_DISPATCH_RET(i_t, f_t, (ia[0], ia[1], ia[2], da[3])); break; }
+            case 0x9: { typedef intptr_t (*i_t)(double, intptr_t, intptr_t, double);   typedef double (*f_t)(double, intptr_t, intptr_t, double);   FFI_DISPATCH_RET(i_t, f_t, (da[0], ia[1], ia[2], da[3])); break; }
+            case 0xA: { typedef intptr_t (*i_t)(intptr_t, double, intptr_t, double);   typedef double (*f_t)(intptr_t, double, intptr_t, double);   FFI_DISPATCH_RET(i_t, f_t, (ia[0], da[1], ia[2], da[3])); break; }
+            case 0xB: { typedef intptr_t (*i_t)(double, double, intptr_t, double);     typedef double (*f_t)(double, double, intptr_t, double);     FFI_DISPATCH_RET(i_t, f_t, (da[0], da[1], ia[2], da[3])); break; }
+            case 0xC: { typedef intptr_t (*i_t)(intptr_t, intptr_t, double, double);   typedef double (*f_t)(intptr_t, intptr_t, double, double);   FFI_DISPATCH_RET(i_t, f_t, (ia[0], ia[1], da[2], da[3])); break; }
+            case 0xD: { typedef intptr_t (*i_t)(double, intptr_t, double, double);     typedef double (*f_t)(double, intptr_t, double, double);     FFI_DISPATCH_RET(i_t, f_t, (da[0], ia[1], da[2], da[3])); break; }
+            case 0xE: { typedef intptr_t (*i_t)(intptr_t, double, double, double);     typedef double (*f_t)(intptr_t, double, double, double);     FFI_DISPATCH_RET(i_t, f_t, (ia[0], da[1], da[2], da[3])); break; }
+            default:  { typedef intptr_t (*i_t)(double, double, double, double);       typedef double (*f_t)(double, double, double, double);       FFI_DISPATCH_RET(i_t, f_t, (da[0], da[1], da[2], da[3])); break; }
+        }
+    }
+#undef FFI_DISPATCH_RET
+
+    if (ret_type == TYPE_VOID)   return NULL_VAL;
+    if (ret_type == TYPE_FLOAT)  return make_float(r_flt);
+    if (ret_type == TYPE_BOOL)   return make_bool(r_int != 0);
+    if (ret_type == TYPE_STRING) return make_str(r_int ? (const char *)r_int : "");
+    return make_int((long long)r_int);
+}
+
+static SubVal sub_ffi_call_id(long long sym_id, DataType ret_type, SubVal *args, int argc) {
+    if (sym_id < 0 || sym_id >= g_ffi_sym_count || !g_ffi_syms[sym_id].ptr) {
+        runtime_error("ffi: invalid symbol handle %lld", sym_id);
+        return NULL_VAL;
+    }
+    return sub_ffi_invoke(g_ffi_syms[sym_id].ptr, ret_type, args, argc);
+}
+
+static void *sub_ffi_lookup_decl(ASTNode *fn_decl) {
+    for (int i = g_ffi_bind_count - 1; i >= 0; i--) {
+        if (g_ffi_bindings[i].decl == fn_decl) return g_ffi_bindings[i].ptr;
+    }
+    return NULL;
+}
+
+static void sub_ffi_bind_decl(ASTNode *ffi_node, Env *env) {
+    if (!ffi_node) return;
+    const char *lib_path = (ffi_node->value && ffi_node->value[0] != '\0') ? ffi_node->value : NULL;
+    long long lib_id = sub_ffi_open(lib_path);
+    if (lib_id < 0) {
+        runtime_error("ffi: cannot open library '%s': %s",
+                      lib_path ? lib_path : "(self)", sub_ffi_last_error());
+        return;
+    }
+    for (int i = 0; i < ffi_node->child_count; i++) {
+        ASTNode *fn = ffi_node->children[i];
+        if (!fn || fn->type != AST_FUNCTION_DECL || !fn->value) continue;
+        long long sym_id = sub_ffi_sym(lib_id, fn->value);
+        if (sym_id < 0) {
+            runtime_error("ffi: symbol '%s' not found in '%s': %s",
+                          fn->value, lib_path ? lib_path : "(self)", sub_ffi_last_error());
+            return;
+        }
+        if (g_ffi_bind_count >= g_ffi_bind_cap) {
+            int ncap = g_ffi_bind_cap ? g_ffi_bind_cap * 2 : 16;
+            g_ffi_bindings = realloc(g_ffi_bindings, (size_t)ncap * sizeof(SubFfiBinding));
+            g_ffi_bind_cap = ncap;
+        }
+        g_ffi_bindings[g_ffi_bind_count].decl = fn;
+        g_ffi_bindings[g_ffi_bind_count].ptr  = g_ffi_syms[sym_id].ptr;
+        g_ffi_bind_count++;
+        SubVal fv = {VAL_FUNC, {.fn = fn}, NULL};
+        env_define(env, fn->value, fv);
+    }
+}
 
 /* ================================================================
    Interpret a Source File

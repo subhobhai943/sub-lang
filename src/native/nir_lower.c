@@ -1327,6 +1327,10 @@ static void gen_stmt(LowerCtx *L, ASTNode *n) {
     case AST_CLASS_DECL:
         break;
 
+    case AST_FFI_DECL:
+        l_fail(L, "declarative FFI requires dynamic linking and is not supported on native NIR targets; use --via-c (line %d)", n->line);
+        break;
+
     case AST_BLOCK:
         gen_block(L, n);
         break;

@@ -196,6 +196,7 @@ static void synchronize(ParserState *state) {
             case TOKEN_BREAK:
             case TOKEN_CONTINUE:
             case TOKEN_IMPORT:
+            case TOKEN_FFI:
                 return;
             default:
                 advance(state);
@@ -1769,6 +1770,185 @@ static ASTNode* parse_class(ParserState *state) {
     return cls;
 }
 
+static ASTNode* parse_ffi(ParserState *state) {
+    Token *start = current_token(state);
+    advance(state); /* consume 'ffi' */
+
+    ASTNode *ffi_node = create_node(AST_FFI_DECL, start, "");
+    if (!ffi_node) return NULL;
+
+    /* Optional shorthand library path: ffi "libc.so.6" { ... } */
+    if (match(state, TOKEN_STRING_LITERAL)) {
+        Token *lib_tok = current_token(state);
+        free(ffi_node->value);
+        ffi_node->value = strdup(lib_tok->value ? lib_tok->value : "");
+        advance(state);
+    }
+
+    skip_separators(state);
+    bool is_braced = false;
+    if (match(state, TOKEN_LBRACE)) {
+        is_braced = true;
+        advance(state);
+    }
+
+    while (!match(state, TOKEN_EOF)) {
+        skip_separators(state);
+        if (is_braced && match(state, TOKEN_RBRACE)) {
+            advance(state);
+            break;
+        }
+        if (!is_braced && match(state, TOKEN_END)) {
+            advance(state);
+            break;
+        }
+        if (match(state, TOKEN_EOF)) {
+            parser_error(state, is_braced ? "Expected '}' to close ffi block"
+                                           : "Expected 'end' to close ffi block");
+            break;
+        }
+
+        Token *tok = current_token(state);
+        /* library: "path" or library = "path" */
+        if (match(state, TOKEN_IDENTIFIER) && tok->value &&
+            strcmp(tok->value, "library") == 0) {
+            advance(state);
+            if (match(state, TOKEN_COLON) || check_operator(state, "=")) {
+                advance(state);
+            } else {
+                parser_error(state, "Expected ':' or '=' after 'library' in ffi block");
+            }
+            Token *lib_str = expect(state, TOKEN_STRING_LITERAL,
+                                    "Expected library path string in ffi block");
+            if (lib_str) {
+                free(ffi_node->value);
+                ffi_node->value = strdup(lib_str->value ? lib_str->value : "");
+            }
+            continue;
+        }
+
+        if (match(state, TOKEN_FUNCTION)) {
+            Token *fn_tok = current_token(state);
+            advance(state); /* consume fn/function/def */
+            Token *name = expect(state, TOKEN_IDENTIFIER,
+                                 "Expected function name in ffi block");
+            ASTNode *fn = create_node(AST_FUNCTION_DECL, fn_tok,
+                                      name && name->value ? name->value : "ffi_fn");
+            if (!fn) {
+                parser_free_ast(ffi_node);
+                return NULL;
+            }
+            fn->data_type = TYPE_VOID;
+            fn->explicit_type = 1;
+
+            expect(state, TOKEN_LPAREN, "Expected '(' after ffi function name");
+            if (!match(state, TOKEN_RPAREN)) {
+                while (true) {
+                    Token *ptok = expect(state, TOKEN_IDENTIFIER,
+                                         "Expected parameter name in ffi signature");
+                    ASTNode *param = create_node(AST_PARAM_DECL, ptok,
+                                                 ptok && ptok->value ? ptok->value : "arg");
+                    if (!param) {
+                        parser_free_ast(fn);
+                        parser_free_ast(ffi_node);
+                        return NULL;
+                    }
+                    param->data_type = TYPE_INT;
+                    if (match(state, TOKEN_COLON)) {
+                        advance(state);
+                        Token *type_tok = current_token(state);
+                        DataType dt = data_type_from_token(type_tok);
+                        if (dt != TYPE_UNKNOWN) {
+                            param->data_type = dt;
+                            param->explicit_type = 1;
+                            advance(state);
+                        } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                                   (strcmp(type_tok->value, "ptr") == 0 ||
+                                    strcmp(type_tok->value, "pointer") == 0)) {
+                            param->data_type = TYPE_INT;
+                            param->explicit_type = 1;
+                            param->metadata = strdup(type_tok->value);
+                            advance(state);
+                        } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                                   strcmp(type_tok->value, "double") == 0) {
+                            param->data_type = TYPE_FLOAT;
+                            param->explicit_type = 1;
+                            advance(state);
+                        } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                                   strcmp(type_tok->value, "str") == 0) {
+                            param->data_type = TYPE_STRING;
+                            param->explicit_type = 1;
+                            advance(state);
+                        } else if (match(state, TOKEN_IDENTIFIER)) {
+                            param->metadata = strdup(type_tok->value);
+                            advance(state);
+                        } else {
+                            parser_error(state, "Expected parameter type after ':'");
+                        }
+                    }
+                    if (!add_child(fn, param)) {
+                        parser_free_ast(param);
+                        parser_free_ast(fn);
+                        parser_free_ast(ffi_node);
+                        return NULL;
+                    }
+                    if (match(state, TOKEN_COMMA)) {
+                        advance(state);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            expect(state, TOKEN_RPAREN, "Expected ')' after ffi parameters");
+
+            if (match(state, TOKEN_COLON) || match(state, TOKEN_ARROW)) {
+                advance(state);
+                Token *type_tok = current_token(state);
+                DataType dt = data_type_from_token(type_tok);
+                if (dt != TYPE_UNKNOWN) {
+                    fn->data_type = dt;
+                    fn->explicit_type = 1;
+                    advance(state);
+                } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                           (strcmp(type_tok->value, "ptr") == 0 ||
+                            strcmp(type_tok->value, "pointer") == 0)) {
+                    fn->data_type = TYPE_INT;
+                    fn->explicit_type = 1;
+                    fn->metadata = strdup(type_tok->value);
+                    advance(state);
+                } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                           strcmp(type_tok->value, "double") == 0) {
+                    fn->data_type = TYPE_FLOAT;
+                    fn->explicit_type = 1;
+                    advance(state);
+                } else if (match(state, TOKEN_IDENTIFIER) && type_tok->value &&
+                           strcmp(type_tok->value, "str") == 0) {
+                    fn->data_type = TYPE_STRING;
+                    fn->explicit_type = 1;
+                    advance(state);
+                } else if (match(state, TOKEN_IDENTIFIER)) {
+                    fn->metadata = strdup(type_tok->value);
+                    advance(state);
+                } else {
+                    parser_error(state, "Expected return type after ':'");
+                }
+            }
+
+            if (!add_child(ffi_node, fn)) {
+                parser_free_ast(fn);
+                parser_free_ast(ffi_node);
+                return NULL;
+            }
+            continue;
+        }
+
+        parser_error(state, "Unexpected token in ffi block (expected 'library:' or 'fn')");
+        advance(state);
+    }
+
+    return ffi_node;
+}
+
 static ASTNode* parse_statement(ParserState *state) {
     skip_separators(state);
 
@@ -1785,6 +1965,10 @@ static ASTNode* parse_statement(ParserState *state) {
 
     if (match(state, TOKEN_IMPORT)) {
         return parse_import(state);
+    }
+
+    if (match(state, TOKEN_FFI)) {
+        return parse_ffi(state);
     }
 
     if (match(state, TOKEN_VAR)) {

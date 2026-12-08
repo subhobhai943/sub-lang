@@ -4058,6 +4058,1126 @@ static void emit_net_http(NCtx *c) {
 }
 
 /* ----------------------------------------------------------------
+   TCP Sockets, HTTP Server & Time via Linux x86-64 syscalls
+   ---------------------------------------------------------------- */
+
+/* Helper: populate struct sockaddr_in at [base + disp] from host_reg (ptr) and port_reg (int).
+   Clobbers RAX, RCX, RDX, R8, R9, R10, R11, RDI, RSI. Save host/port in callee-saved regs first! */
+static void emit_fill_sockaddr_ipv4(NCtx *c, int host_reg, int port_reg,
+                                    int base, int32_t disp, int for_bind) {
+    /* Save host and port on stack briefly or assume host_reg/port_reg are R12/R13 (callee-saved) */
+    e_xor_r_r(T, RAX, RAX);
+    e_mov_mem_r(T, base, disp, RAX);
+    e_mov_mem_r(T, base, disp + 8, RAX);
+    e_mov_r_imm64(T, RAX, 2); /* AF_INET */
+    e_mov_mem16_r(T, base, disp, RAX);
+    /* htons(port) */
+    e_mov_r_r(T, RAX, port_reg); e_and_r_imm(T, RAX, 0xFF); e_shl_r_imm8(T, RAX, 8);
+    e_mov_r_r(T, RDX, port_reg); e_shr_r_imm8(T, RDX, 8);   e_and_r_imm(T, RDX, 0xFF);
+    e_or_r_r(T, RAX, RDX);
+    e_mov_mem16_r(T, base, disp + 2, RAX);
+
+    /* Resolve IPv4 into R10: NULL/"" -> any/loopback, "0.0.0.0" -> 0, "localhost" -> 127.0.0.1, else a.b.c.d */
+    e_test_r_r(T, host_reg, host_reg);
+    size_t host_nonnull = e_jcc(T, CC_NE);
+    e_mov_r_imm64(T, R10, for_bind ? 0ULL : 0x0100007FULL);
+    size_t ip_done1 = e_jmp(T);
+    here(c, host_nonnull);
+
+    e_movzx_r_mem8(T, RAX, host_reg, 0);
+    e_test_r_r(T, RAX, RAX);
+    size_t host_nonempty = e_jcc(T, CC_NE);
+    e_mov_r_imm64(T, R10, for_bind ? 0ULL : 0x0100007FULL);
+    size_t ip_done2 = e_jmp(T);
+    here(c, host_nonempty);
+
+    e_mov_r_r(T, RDI, host_reg);
+    nc_load_cstr(c, RSI, "localhost");
+    nc_call_rt(c, RT_STRCMP);
+    e_test_r_r(T, RAX, RAX);
+    size_t not_lh = e_jcc(T, CC_NE);
+    e_mov_r_imm64(T, R10, 0x0100007FULL);
+    size_t ip_done3 = e_jmp(T);
+    here(c, not_lh);
+
+    /* Parse 4 dotted octets from host_reg into R10 */
+    e_mov_r_r(T, R8, host_reg);
+    e_xor_r_r(T, R10, R10);
+    e_xor_r_r(T, RCX, RCX);
+    size_t oct_loop = T->len;
+    e_xor_r_r(T, R9, R9);
+    size_t dig_loop = T->len;
+    e_movzx_r_mem8(T, RAX, R8, 0);
+    e_sub_r_imm(T, RAX, '0');
+    e_cmp_r_imm(T, RAX, 9);
+    size_t dig_done = e_jcc(T, CC_A);
+    e_mov_r_imm64(T, RDX, 10);
+    e_imul_r_r(T, R9, RDX);
+    e_add_r_r(T, R9, RAX);
+    e_add_r_imm(T, R8, 1);
+    size_t dig_back = e_jmp(T); e_patch_rel32(T, dig_back, dig_loop);
+    here(c, dig_done);
+    e_and_r_imm(T, R9, 0xFF);
+    e_shl_r_cl(T, R9);
+    e_or_r_r(T, R10, R9);
+    e_movzx_r_mem8(T, RAX, R8, 0);
+    e_cmp_r_imm(T, RAX, '.');
+    size_t oct_done = e_jcc(T, CC_NE);
+    e_add_r_imm(T, R8, 1);
+    e_add_r_imm(T, RCX, 8);
+    e_cmp_r_imm(T, RCX, 32);
+    size_t oct_back = e_jmp(T); e_patch_rel32(T, oct_back, oct_loop);
+    here(c, oct_done);
+
+    here(c, ip_done1);
+    here(c, ip_done2);
+    here(c, ip_done3);
+    e_mov_mem32_r(T, base, disp + 4, R10);
+}
+
+/* rdi=host, rsi=port -> rax=server_fd (or -1) */
+static void emit_tcp_listen(NCtx *c) {
+    e_cmp_r_imm(T, RSI, 0);
+    size_t p_lo = e_jcc(T, CC_L);
+    e_cmp_r_imm(T, RSI, 65535);
+    size_t p_ok = e_jcc(T, CC_LE);
+    here(c, p_lo);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    e_ret(T);
+    here(c, p_ok);
+
+    e_push(T, RBP);
+    e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 48);
+    e_mov_r_r(T, R12, RDI);
+    e_mov_r_r(T, R13, RSI);
+
+    emit_fill_sockaddr_ipv4(c, R12, R13, RBP, -16, 1);
+
+    /* socket(AF_INET=2, SOCK_STREAM=1, 0) */
+    e_mov_r_imm64(T, RDI, 2);
+    e_mov_r_imm64(T, RSI, 1);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_r_imm64(T, RAX, 41);
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t sock_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t ret_err1 = e_jmp(T);
+    here(c, sock_ok);
+    e_mov_r_r(T, R14, RAX); /* fd */
+
+    /* setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4) */
+    e_mov_r_imm64(T, RAX, 1);
+    e_mov_mem32_r(T, RBP, -24, RAX);
+    e_mov_r_r(T, RDI, R14);
+    e_mov_r_imm64(T, RSI, 1);
+    e_mov_r_imm64(T, RDX, 2);
+    e_lea_r_mem(T, R10, RBP, -24);
+    e_mov_r_imm64(T, R8, 4);
+    e_mov_r_imm64(T, RAX, 54);
+    e_syscall(T);
+
+    /* bind(fd, &sa, 16) */
+    e_mov_r_r(T, RDI, R14);
+    e_lea_r_mem(T, RSI, RBP, -16);
+    e_mov_r_imm64(T, RDX, 16);
+    e_mov_r_imm64(T, RAX, 49);
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t bind_ok = e_jcc(T, CC_E);
+    size_t close_and_fail = T->len;
+    e_mov_r_r(T, RDI, R14);
+    e_mov_r_imm64(T, RAX, 3);
+    e_syscall(T);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t ret_err2 = e_jmp(T);
+    here(c, bind_ok);
+
+    /* listen(fd, 128) */
+    e_mov_r_r(T, RDI, R14);
+    e_mov_r_imm64(T, RSI, 128);
+    e_mov_r_imm64(T, RAX, 50);
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t listen_bad = e_jcc(T, CC_S);
+    e_mov_r_r(T, RAX, R14);
+    size_t done = e_jmp(T);
+    here(c, listen_bad);
+    size_t jmp_fail = e_jmp(T); e_patch_rel32(T, jmp_fail, close_and_fail);
+
+    here(c, ret_err1);
+    here(c, ret_err2);
+    here(c, done);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R14); e_pop(T, R13); e_pop(T, R12); e_pop(T, RBX);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* rdi=server_fd -> rax=client_fd (or -1) */
+static void emit_tcp_accept(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    e_ret(T);
+    here(c, fd_ok);
+
+    e_mov_r_r(T, R8, RDI);
+    size_t loop = T->len;
+    e_mov_r_r(T, RDI, R8);
+    e_xor_r_r(T, RSI, RSI);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_r_imm64(T, RAX, 43); /* sys_accept */
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t ok = e_jcc(T, CC_NS);
+    e_cmp_r_imm(T, RAX, -4); /* -EINTR */
+    size_t retry = e_jcc(T, CC_E);
+    e_patch_rel32(T, retry, loop);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    here(c, ok);
+    e_ret(T);
+}
+
+/* rdi=host, rsi=port -> rax=client_fd (or -1) */
+static void emit_tcp_connect(NCtx *c) {
+    e_cmp_r_imm(T, RSI, 0);
+    size_t p_lo = e_jcc(T, CC_LE);
+    e_cmp_r_imm(T, RSI, 65535);
+    size_t p_ok = e_jcc(T, CC_LE);
+    here(c, p_lo);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    e_ret(T);
+    here(c, p_ok);
+
+    e_push(T, RBP);
+    e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 32);
+    e_mov_r_r(T, R12, RDI);
+    e_mov_r_r(T, R13, RSI);
+
+    emit_fill_sockaddr_ipv4(c, R12, R13, RBP, -16, 0);
+
+    e_mov_r_imm64(T, RDI, 2);
+    e_mov_r_imm64(T, RSI, 1);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_r_imm64(T, RAX, 41);
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t sock_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t err1 = e_jmp(T);
+    here(c, sock_ok);
+    e_mov_r_r(T, R14, RAX);
+
+    size_t loop = T->len;
+    e_mov_r_r(T, RDI, R14);
+    e_lea_r_mem(T, RSI, RBP, -16);
+    e_mov_r_imm64(T, RDX, 16);
+    e_mov_r_imm64(T, RAX, 42); /* sys_connect */
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t conn_ok = e_jcc(T, CC_E);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t retry = e_jcc(T, CC_E);
+    e_patch_rel32(T, retry, loop);
+    e_mov_r_r(T, RDI, R14);
+    e_mov_r_imm64(T, RAX, 3);
+    e_syscall(T);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t err2 = e_jmp(T);
+
+    here(c, conn_ok);
+    e_mov_r_r(T, RAX, R14);
+    here(c, err1);
+    here(c, err2);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R14); e_pop(T, R13); e_pop(T, R12); e_pop(T, RBX);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* rdi=fd, rsi=max_bytes -> rax=str_ptr */
+static void emit_tcp_read(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t bad_fd = e_jcc(T, CC_S);
+    e_cmp_r_imm(T, RSI, 0);
+    size_t bad_sz = e_jcc(T, CC_LE);
+    size_t args_ok = e_jmp(T);
+    here(c, bad_fd);
+    here(c, bad_sz);
+    nc_load_cstr(c, RAX, "");
+    e_ret(T);
+
+    here(c, args_ok);
+    e_push(T, R12); e_push(T, R13); e_push(T, R14);
+    e_mov_r_r(T, R12, RDI);
+    e_mov_r_r(T, R13, RSI);
+    e_mov_r_imm64(T, RAX, 16 * 1024 * 1024);
+    e_cmp_r_r(T, R13, RAX);
+    size_t no_clamp = e_jcc(T, CC_LE);
+    e_mov_r_r(T, R13, RAX);
+    here(c, no_clamp);
+
+    e_mov_r_r(T, RDI, R13);
+    e_add_r_imm(T, RDI, 1);
+    nc_call_rt(c, RT_ALLOC);
+    e_mov_r_r(T, R14, RAX);
+
+    size_t loop = T->len;
+    e_mov_r_r(T, RDI, R12);
+    e_mov_r_r(T, RSI, R14);
+    e_mov_r_r(T, RDX, R13);
+    e_xor_r_r(T, R10, R10);
+    e_xor_r_r(T, R8, R8);
+    e_xor_r_r(T, R9, R9);
+    e_mov_r_imm64(T, RAX, 45); /* sys_recvfrom */
+    e_syscall(T);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t retry = e_jcc(T, CC_E);
+    e_patch_rel32(T, retry, loop);
+
+    e_test_r_r(T, RAX, RAX);
+    size_t got_data = e_jcc(T, CC_G);
+    nc_load_cstr(c, RAX, "");
+    size_t done = e_jmp(T);
+
+    here(c, got_data);
+    e_mov_r_r(T, RCX, R14);
+    e_add_r_r(T, RCX, RAX);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_mem8_r(T, RCX, 0, RDX);
+    e_mov_r_r(T, RAX, R14);
+
+    here(c, done);
+    e_pop(T, R14); e_pop(T, R13); e_pop(T, R12);
+    e_ret(T);
+}
+
+/* rdi=fd, rsi=str_ptr -> rax=bytes_written (or -1) */
+static void emit_tcp_write(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    e_ret(T);
+    here(c, fd_ok);
+
+    e_test_r_r(T, RSI, RSI);
+    size_t ptr_ok = e_jcc(T, CC_NE);
+    e_xor_r_r(T, RAX, RAX);
+    e_ret(T);
+    here(c, ptr_ok);
+
+    e_push(T, R12); e_push(T, R13); e_push(T, R14); e_push(T, R15);
+    e_mov_r_r(T, R12, RDI);
+    e_mov_r_r(T, R13, RSI);
+    e_mov_r_r(T, RDI, R13);
+    nc_call_rt(c, RT_STRLEN);
+    e_mov_r_r(T, R14, RAX); /* total */
+    e_xor_r_r(T, R15, R15); /* sent */
+
+    size_t loop = T->len;
+    e_cmp_r_r(T, R15, R14);
+    size_t done_ok = e_jcc(T, CC_GE);
+    e_mov_r_r(T, RDI, R12);
+    e_mov_r_r(T, RSI, R13); e_add_r_r(T, RSI, R15);
+    e_mov_r_r(T, RDX, R14); e_sub_r_r(T, RDX, R15);
+    e_mov_r_imm64(T, R10, 0x4000); /* MSG_NOSIGNAL */
+    e_xor_r_r(T, R8, R8);
+    e_xor_r_r(T, R9, R9);
+    e_mov_r_imm64(T, RAX, 44); /* sys_sendto */
+    e_syscall(T);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t retry = e_jcc(T, CC_E);
+    e_patch_rel32(T, retry, loop);
+    e_test_r_r(T, RAX, RAX);
+    size_t bad = e_jcc(T, CC_LE);
+    e_add_r_r(T, R15, RAX);
+    size_t next = e_jmp(T); e_patch_rel32(T, next, loop);
+
+    here(c, bad);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t ret_done = e_jmp(T);
+
+    here(c, done_ok);
+    e_mov_r_r(T, RAX, R15);
+    here(c, ret_done);
+    e_pop(T, R15); e_pop(T, R14); e_pop(T, R13); e_pop(T, R12);
+    e_ret(T);
+}
+
+/* rdi=fd -> rax=0/1 */
+static void emit_tcp_close(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_xor_r_r(T, RAX, RAX);
+    e_ret(T);
+    here(c, fd_ok);
+    e_mov_r_imm64(T, RAX, 3); /* sys_close */
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    e_setcc(T, CC_E, RAX);
+    e_movzx_r_r8(T, RAX, RAX);
+    e_ret(T);
+}
+
+/* rdi=fd -> rax=port or -1 */
+static void emit_tcp_port(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    e_ret(T);
+    here(c, fd_ok);
+
+    e_sub_r_imm(T, RSP, 32);
+    e_mov_r_imm64(T, RAX, 16);
+    e_mov_mem32_r(T, RSP, 16, RAX);
+    e_mov_r_r(T, RSI, RSP);
+    e_lea_r_mem(T, RDX, RSP, 16);
+    e_mov_r_imm64(T, RAX, 51); /* sys_getsockname */
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t gs_ok = e_jcc(T, CC_E);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t done = e_jmp(T);
+
+    here(c, gs_ok);
+    e_movzx_r_mem16(T, RAX, RSP, 2);
+    e_mov_r_r(T, RDX, RAX);
+    e_and_r_imm(T, RAX, 0xFF);
+    e_shl_r_imm8(T, RAX, 8);
+    e_shr_r_imm8(T, RDX, 8);
+    e_and_r_imm(T, RDX, 0xFF);
+    e_or_r_r(T, RAX, RDX);
+
+    here(c, done);
+    e_add_r_imm(T, RSP, 32);
+    e_ret(T);
+}
+
+/* rdi=fd -> rax="a.b.c.d:port" or "" */
+static void emit_tcp_peer(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    nc_load_cstr(c, RAX, "");
+    e_ret(T);
+    here(c, fd_ok);
+
+    e_push(T, RBP);
+    e_push(T, R12); e_push(T, R13);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 32);
+    e_mov_r_imm64(T, RAX, 16);
+    e_mov_mem32_r(T, RBP, -24, RAX);
+    e_lea_r_mem(T, RSI, RBP, -16);
+    e_lea_r_mem(T, RDX, RBP, -24);
+    e_mov_r_imm64(T, RAX, 52); /* sys_getpeername */
+    e_syscall(T);
+    e_test_r_r(T, RAX, RAX);
+    size_t gp_ok = e_jcc(T, CC_E);
+    nc_load_cstr(c, RAX, "");
+    size_t done = e_jmp(T);
+
+    here(c, gp_ok);
+    nc_load_cstr(c, R12, "");
+    for (int i = 0; i < 4; i++) {
+        e_movzx_r_mem8(T, RDI, RBP, -12 + i);
+        nc_call_rt(c, RT_I2S);
+        e_mov_r_r(T, RSI, RAX);
+        e_mov_r_r(T, RDI, R12);
+        nc_call_rt(c, RT_CONCAT);
+        e_mov_r_r(T, R12, RAX);
+        if (i < 3) {
+            e_mov_r_r(T, RDI, R12);
+            nc_load_cstr(c, RSI, ".");
+            nc_call_rt(c, RT_CONCAT);
+            e_mov_r_r(T, R12, RAX);
+        }
+    }
+    e_mov_r_r(T, RDI, R12);
+    nc_load_cstr(c, RSI, ":");
+    nc_call_rt(c, RT_CONCAT);
+    e_mov_r_r(T, R12, RAX);
+    e_movzx_r_mem16(T, RAX, RBP, -14);
+    e_mov_r_r(T, RDX, RAX);
+    e_and_r_imm(T, RAX, 0xFF); e_shl_r_imm8(T, RAX, 8);
+    e_shr_r_imm8(T, RDX, 8); e_and_r_imm(T, RDX, 0xFF);
+    e_or_r_r(T, RAX, RDX);
+    e_mov_r_r(T, RDI, RAX);
+    nc_call_rt(c, RT_I2S);
+    e_mov_r_r(T, RSI, RAX);
+    e_mov_r_r(T, RDI, R12);
+    nc_call_rt(c, RT_CONCAT);
+
+    here(c, done);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R13); e_pop(T, R12);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* -> rax = epoch milliseconds */
+static void emit_time_ms(NCtx *c) {
+    e_sub_r_imm(T, RSP, 32);
+    e_xor_r_r(T, RDI, RDI); /* CLOCK_REALTIME = 0 */
+    e_mov_r_r(T, RSI, RSP);
+    e_mov_r_imm64(T, RAX, 228); /* sys_clock_gettime */
+    e_syscall(T);
+    e_mov_r_mem(T, RAX, RSP, 0); /* tv_sec */
+    e_mov_r_imm64(T, RDX, 1000);
+    e_imul_r_r(T, RAX, RDX);
+    e_mov_r_r(T, R8, RAX);
+    e_mov_r_mem(T, RAX, RSP, 8); /* tv_nsec */
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_r_imm64(T, RCX, 1000000);
+    e_div_r(T, RCX);
+    e_add_r_r(T, RAX, R8);
+    e_add_r_imm(T, RSP, 32);
+    e_ret(T);
+}
+
+/* rdi = ms -> rax = 0 */
+static void emit_sleep_ms(NCtx *c) {
+    e_cmp_r_imm(T, RDI, 0);
+    size_t pos = e_jcc(T, CC_G);
+    e_xor_r_r(T, RAX, RAX);
+    e_ret(T);
+    here(c, pos);
+    e_sub_r_imm(T, RSP, 32);
+    e_mov_r_r(T, RAX, RDI);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_r_imm64(T, RCX, 1000);
+    e_div_r(T, RCX);
+    e_mov_mem_r(T, RSP, 0, RAX); /* tv_sec */
+    e_mov_r_imm64(T, RCX, 1000000);
+    e_imul_r_r(T, RDX, RCX);
+    e_mov_mem_r(T, RSP, 8, RDX); /* tv_nsec */
+    size_t loop = T->len;
+    e_mov_r_r(T, RDI, RSP);
+    e_mov_r_r(T, RSI, RSP);
+    e_mov_r_imm64(T, RAX, 35); /* sys_nanosleep */
+    e_syscall(T);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t retry = e_jcc(T, CC_E);
+    e_patch_rel32(T, retry, loop);
+    e_xor_r_r(T, RAX, RAX);
+    e_add_r_imm(T, RSP, 32);
+    e_ret(T);
+}
+
+/* Helper: load HTTP status reason string into RAX for status in RDI */
+static void emit_http_status_reason_inline(NCtx *c, int st_reg) {
+    static const struct { int code; const char *msg; } reasons[] = {
+        {200, "OK"}, {201, "Created"}, {202, "Accepted"}, {204, "No Content"},
+        {301, "Moved Permanently"}, {302, "Found"}, {304, "Not Modified"},
+        {400, "Bad Request"}, {401, "Unauthorized"}, {403, "Forbidden"},
+        {404, "Not Found"}, {405, "Method Not Allowed"}, {500, "Internal Server Error"},
+        {0, NULL}
+    };
+    size_t hits[16];
+    int nhits = 0;
+    for (int i = 0; reasons[i].msg; i++) {
+        e_cmp_r_imm(T, st_reg, reasons[i].code);
+        size_t miss = e_jcc(T, CC_NE);
+        nc_load_cstr(c, RAX, reasons[i].msg);
+        hits[nhits++] = e_jmp(T);
+        here(c, miss);
+    }
+    nc_load_cstr(c, RAX, "OK");
+    e_cmp_r_imm(T, st_reg, 300);
+    size_t ok_range = e_jcc(T, CC_L);
+    nc_load_cstr(c, RAX, "Error");
+    here(c, ok_range);
+    for (int i = 0; i < nhits; i++) here(c, hits[i]);
+}
+
+/* rdi=fd, rsi=status, rdx=content_type, rcx=body -> rax=bytes_written (or -1) */
+static void emit_http_send_resp(NCtx *c) {
+    e_push(T, RBP);
+    e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14); e_push(T, R15);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 32);
+
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t err_early = e_jmp(T);
+    here(c, fd_ok);
+
+    e_mov_mem_r(T, RBP, -8, RDI);   /* fd */
+    e_mov_mem_r(T, RBP, -16, RSI);  /* status */
+    e_test_r_r(T, RDX, RDX);
+    size_t has_ct = e_jcc(T, CC_NE);
+    nc_load_cstr(c, RDX, "text/plain; charset=utf-8");
+    here(c, has_ct);
+    e_mov_mem_r(T, RBP, -24, RDX);  /* ctype */
+    e_test_r_r(T, RCX, RCX);
+    size_t has_bd = e_jcc(T, CC_NE);
+    nc_load_cstr(c, RCX, "");
+    here(c, has_bd);
+    e_mov_r_r(T, R15, RCX);         /* body */
+
+    /* Build "HTTP/1.1 <st> <reason>\r\nContent-Type: <ct>\r\nContent-Length: <len>\r\nConnection: close\r\n\r\n" */
+    nc_load_cstr(c, R12, "HTTP/1.1 ");
+    e_mov_r_mem(T, RDI, RBP, -16);
+    nc_call_rt(c, RT_I2S);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, " "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_mem(T, RDI, RBP, -16);
+    emit_http_status_reason_inline(c, RDI);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\nContent-Type: "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); e_mov_r_mem(T, RSI, RBP, -24); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\nContent-Length: "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R15); nc_call_rt(c, RT_STRLEN);
+    e_mov_r_r(T, R14, RAX); /* body_len */
+    e_mov_r_r(T, RDI, R14); nc_call_rt(c, RT_I2S);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\nConnection: close\r\n\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R12);
+    nc_call_rt(c, RT_TCP_WRITE);
+    e_test_r_r(T, RAX, RAX);
+    size_t w1_err = e_jcc(T, CC_S);
+    e_mov_r_r(T, R13, RAX); /* w1 */
+
+    e_test_r_r(T, R14, R14);
+    size_t no_body = e_jcc(T, CC_E);
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R15);
+    nc_call_rt(c, RT_TCP_WRITE);
+    e_test_r_r(T, RAX, RAX);
+    size_t w2_err = e_jcc(T, CC_S);
+    e_add_r_r(T, R13, RAX);
+    here(c, no_body);
+    e_mov_r_r(T, RAX, R13);
+    size_t done = e_jmp(T);
+
+    here(c, w1_err);
+    here(c, w2_err);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    here(c, err_early);
+    here(c, done);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R15); e_pop(T, R14); e_pop(T, R13); e_pop(T, R12); e_pop(T, RBX);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* rdi=fd, rsi=status, rdx=headers_obj, rcx=body -> rax=bytes_written (or -1) */
+static void emit_http_respond(NCtx *c) {
+    e_push(T, RBP);
+    e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14); e_push(T, R15);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 48);
+
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    size_t err_early = e_jmp(T);
+    here(c, fd_ok);
+
+    e_mov_mem_r(T, RBP, -8, RDI);   /* fd */
+    e_mov_mem_r(T, RBP, -16, RSI);  /* status */
+    e_mov_mem_r(T, RBP, -24, RDX);  /* headers_obj */
+    e_xor_r_r(T, RAX, RAX);
+    e_mov_mem_r(T, RBP, -32, RAX);  /* has_cl = 0 */
+    e_mov_mem_r(T, RBP, -40, RAX);  /* has_conn = 0 */
+    e_test_r_r(T, RCX, RCX);
+    size_t has_bd = e_jcc(T, CC_NE);
+    nc_load_cstr(c, RCX, "");
+    here(c, has_bd);
+    e_mov_r_r(T, R15, RCX);         /* body */
+
+    nc_load_cstr(c, R12, "HTTP/1.1 ");
+    e_mov_r_mem(T, RDI, RBP, -16);
+    nc_call_rt(c, RT_I2S);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, " "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_mem(T, RDI, RBP, -16);
+    emit_http_status_reason_inline(c, RDI);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+
+    /* Iterate headers_obj slots */
+    e_mov_r_mem(T, R13, RBP, -24);
+    e_test_r_r(T, R13, R13);
+    size_t no_hdrs = e_jcc(T, CC_E);
+    e_xor_r_r(T, RBX, RBX); /* index */
+    size_t h_loop = T->len;
+    e_mov_r_mem(T, RAX, R13, OBJ_COUNT);
+    e_cmp_r_r(T, RBX, RAX);
+    size_t h_done = e_jcc(T, CC_GE);
+    e_mov_r_mem(T, R14, R13, OBJ_SLOTS);
+    e_imul_r_r_imm(T, RAX, RBX, SLOT_SIZE);
+    e_add_r_r(T, R14, RAX); /* slot ptr */
+    e_mov_r_mem(T, RDI, R14, SLOT_KEY);
+    e_test_r_r(T, RDI, RDI);
+    size_t skip_null_key = e_jcc(T, CC_E);
+    e_xor_r_r(T, RSI, RSI);
+    nc_call_rt(c, RT_STRCASE);
+    e_push(T, RAX); /* lower key */
+    e_mov_r_r(T, RDI, RAX); nc_load_cstr(c, RSI, "content-length"); nc_call_rt(c, RT_STRCMP);
+    e_test_r_r(T, RAX, RAX);
+    size_t not_cl_hdr = e_jcc(T, CC_NE);
+    e_mov_r_imm64(T, RAX, 1);
+    e_mov_mem_r(T, RBP, -32, RAX);
+    here(c, not_cl_hdr);
+    e_pop(T, RDI); /* lower key */
+    nc_load_cstr(c, RSI, "connection"); nc_call_rt(c, RT_STRCMP);
+    e_test_r_r(T, RAX, RAX);
+    size_t not_conn_hdr = e_jcc(T, CC_NE);
+    e_mov_r_imm64(T, RAX, 1);
+    e_mov_mem_r(T, RBP, -40, RAX);
+    here(c, not_conn_hdr);
+
+    e_mov_r_mem(T, RSI, R14, SLOT_KEY);
+    e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, ": "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_mem(T, RDI, R14, SLOT_VAL);
+    e_mov_r_mem(T, RSI, R14, SLOT_KIND);
+    nc_call_rt(c, RT_VAL_STR);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    here(c, skip_null_key);
+    e_add_r_imm(T, RBX, 1);
+    size_t h_back = e_jmp(T); e_patch_rel32(T, h_back, h_loop);
+    here(c, h_done);
+    here(c, no_hdrs);
+
+    e_mov_r_r(T, R14, R15); /* body */
+    e_mov_r_r(T, RDI, R14); nc_call_rt(c, RT_STRLEN);
+    e_mov_r_r(T, RBX, RAX); /* body_len */
+
+    e_mov_r_mem(T, RAX, RBP, -32);
+    e_test_r_r(T, RAX, RAX);
+    size_t skip_cl = e_jcc(T, CC_NE);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "Content-Length: "); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, RBX); nc_call_rt(c, RT_I2S);
+    e_mov_r_r(T, RSI, RAX); e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    here(c, skip_cl);
+
+    e_mov_r_mem(T, RAX, RBP, -40);
+    e_test_r_r(T, RAX, RAX);
+    size_t skip_conn = e_jcc(T, CC_NE);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "Connection: close\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+    here(c, skip_conn);
+
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "\r\n"); nc_call_rt(c, RT_CONCAT); e_mov_r_r(T, R12, RAX);
+
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R12);
+    nc_call_rt(c, RT_TCP_WRITE);
+    e_test_r_r(T, RAX, RAX);
+    size_t w1_err = e_jcc(T, CC_S);
+    e_mov_r_r(T, R13, RAX);
+    e_test_r_r(T, RBX, RBX);
+    size_t no_body = e_jcc(T, CC_E);
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R14);
+    nc_call_rt(c, RT_TCP_WRITE);
+    e_test_r_r(T, RAX, RAX);
+    size_t w2_err = e_jcc(T, CC_S);
+    e_add_r_r(T, R13, RAX);
+    here(c, no_body);
+    e_mov_r_r(T, RAX, R13);
+    size_t done = e_jmp(T);
+
+    here(c, w1_err);
+    here(c, w2_err);
+    e_mov_r_imm64(T, RAX, (uint64_t)(int64_t)-1);
+    here(c, err_early);
+    here(c, done);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R15); e_pop(T, R14); e_pop(T, R13); e_pop(T, R12); e_pop(T, RBX);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* rdi=fd -> rax=SubObject* {method, path, raw_path, query, version, headers, body} or 0 */
+static void emit_http_read_req(NCtx *c) {
+    e_push(T, RBP);
+    e_push(T, RBX); e_push(T, R12); e_push(T, R13); e_push(T, R14); e_push(T, R15);
+    e_mov_r_r(T, RBP, RSP);
+    e_sub_r_imm(T, RSP, 112);
+
+    e_test_r_r(T, RDI, RDI);
+    size_t fd_ok = e_jcc(T, CC_NS);
+    e_xor_r_r(T, RAX, RAX);
+    size_t fail_early = e_jmp(T);
+    here(c, fd_ok);
+
+    e_mov_mem_r(T, RBP, -8, RDI);  /* fd */
+    e_xor_r_r(T, RAX, RAX);
+    e_mov_mem_r(T, RBP, -40, RAX); /* content_len = 0 */
+
+    /* Growable buffer: RBX=cap, R14=buf, R15=len */
+    e_mov_r_imm64(T, RBX, 8192);
+    e_mov_r_r(T, RDI, RBX);
+    nc_call_rt(c, RT_ALLOC);
+    e_mov_r_r(T, R14, RAX);
+    e_xor_r_r(T, R15, R15);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_mem8_r(T, R14, 0, RDX);
+
+    size_t rd_loop = T->len;
+    e_mov_r_r(T, RAX, R15); e_add_r_imm(T, RAX, 2048);
+    e_cmp_r_r(T, RAX, RBX);
+    size_t rd_room = e_jcc(T, CC_B);
+    e_mov_r_imm64(T, RAX, 65536);
+    e_cmp_r_r(T, RBX, RAX);
+    size_t cap_ok = e_jcc(T, CC_B);
+    e_xor_r_r(T, RAX, RAX);
+    size_t fail_hdr1 = e_jmp(T);
+    here(c, cap_ok);
+    e_shl_r_imm8(T, RBX, 1);
+    e_mov_r_r(T, RDI, RBX); nc_call_rt(c, RT_ALLOC);
+    e_mov_r_r(T, R12, RAX);
+    e_mov_r_r(T, RDI, R12); e_mov_r_r(T, RSI, R14); e_mov_r_r(T, RDX, R15);
+    nc_call_rt(c, RT_MEMCPY);
+    e_mov_r_r(T, R14, R12);
+    here(c, rd_room);
+
+    size_t recv_retry = T->len;
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R14); e_add_r_r(T, RSI, R15);
+    e_mov_r_r(T, RDX, RBX); e_sub_r_r(T, RDX, R15); e_sub_r_imm(T, RDX, 1);
+    e_xor_r_r(T, R10, R10); e_xor_r_r(T, R8, R8); e_xor_r_r(T, R9, R9);
+    e_mov_r_imm64(T, RAX, 45); /* sys_recvfrom */
+    e_syscall(T);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t do_retry = e_jcc(T, CC_E); e_patch_rel32(T, do_retry, recv_retry);
+    e_test_r_r(T, RAX, RAX);
+    size_t rd_eof = e_jcc(T, CC_LE);
+    e_add_r_r(T, R15, RAX);
+    e_mov_r_r(T, RAX, R14); e_add_r_r(T, RAX, R15);
+    e_xor_r_r(T, RDX, RDX); e_mov_mem8_r(T, RAX, 0, RDX);
+
+    /* Check for "\r\n\r\n" */
+    e_mov_r_r(T, RDI, R14); nc_load_cstr(c, RSI, "\r\n\r\n"); e_xor_r_r(T, RDX, RDX);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t no_crlf = e_jcc(T, CC_L);
+    e_mov_mem_r(T, RBP, -16, RAX); /* hdr_end */
+    e_add_r_imm(T, RAX, 4);
+    e_mov_mem_r(T, RBP, -24, RAX); /* body_off */
+    e_mov_r_imm64(T, RAX, 2);
+    e_mov_mem_r(T, RBP, -104, RAX); /* line_sep = 2 */
+    size_t found_hdr = e_jmp(T);
+    here(c, no_crlf);
+
+    /* Fallback check for "\n\n" */
+    e_mov_r_r(T, RDI, R14); nc_load_cstr(c, RSI, "\n\n"); e_xor_r_r(T, RDX, RDX);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t no_lf = e_jcc(T, CC_L);
+    e_mov_mem_r(T, RBP, -16, RAX);
+    e_add_r_imm(T, RAX, 2);
+    e_mov_mem_r(T, RBP, -24, RAX);
+    e_mov_r_imm64(T, RAX, 1);
+    e_mov_mem_r(T, RBP, -104, RAX); /* line_sep = 1 */
+    size_t found_hdr2 = e_jmp(T);
+    here(c, no_lf);
+    size_t rd_again = e_jmp(T); e_patch_rel32(T, rd_again, rd_loop);
+
+    here(c, rd_eof);
+    e_xor_r_r(T, RAX, RAX);
+    size_t fail_eof = e_jmp(T);
+
+    here(c, found_hdr);
+    here(c, found_hdr2);
+    /* NUL-terminate buf at hdr_end so RT_FIND stays inside headers */
+    e_mov_r_mem(T, RAX, RBP, -16);
+    e_add_r_r(T, RAX, R14);
+    e_xor_r_r(T, RDX, RDX);
+    e_mov_mem8_r(T, RAX, 0, RDX);
+
+    /* Find first '\n' (handles \r\n, \n, and mixed line endings) */
+    e_mov_r_r(T, RDI, R14);
+    nc_load_cstr(c, RSI, "\n");
+    e_xor_r_r(T, RDX, RDX);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t has_le = e_jcc(T, CC_GE);
+    e_mov_r_mem(T, RAX, RBP, -16); /* hdr_end */
+    e_mov_mem_r(T, RBP, -96, RAX); /* cur = hdr_end */
+    e_mov_mem_r(T, RBP, -32, RAX); /* line_trim = hdr_end */
+    size_t le_done = e_jmp(T);
+    here(c, has_le);
+    e_mov_r_r(T, RDX, RAX);
+    e_add_r_imm(T, RDX, 1);
+    e_mov_mem_r(T, RBP, -96, RDX); /* cur = line_end + 1 */
+    e_test_r_r(T, RAX, RAX);
+    size_t no_cr1 = e_jcc(T, CC_E);
+    e_mov_r_r(T, RCX, R14); e_add_r_r(T, RCX, RAX);
+    e_movzx_r_mem8(T, RDX, RCX, -1);
+    e_cmp_r_imm(T, RDX, '\r');
+    size_t no_cr2 = e_jcc(T, CC_NE);
+    e_sub_r_imm(T, RAX, 1);
+    here(c, no_cr1);
+    here(c, no_cr2);
+    e_mov_mem_r(T, RBP, -32, RAX); /* line_trim */
+    here(c, le_done);
+
+    /* sp1 = find(buf, " ", 0) */
+    e_mov_r_r(T, RDI, R14); nc_load_cstr(c, RSI, " "); e_xor_r_r(T, RDX, RDX);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t sp1_ok = e_jcc(T, CC_GE);
+    e_xor_r_r(T, RAX, RAX);
+    size_t fail_bad_req = e_jmp(T);
+    here(c, sp1_ok);
+    e_mov_r_mem(T, RCX, RBP, -32);
+    e_cmp_r_r(T, RAX, RCX);
+    size_t sp1_in_line = e_jcc(T, CC_L);
+    e_xor_r_r(T, RAX, RAX);
+    size_t fail_bad_req2 = e_jmp(T);
+    here(c, sp1_in_line);
+    e_mov_r_r(T, R12, RAX); /* sp1 */
+
+    /* method = substr(buf, 0, sp1) */
+    e_mov_r_r(T, RDI, R14); e_xor_r_r(T, RSI, RSI); e_mov_r_r(T, RDX, R12);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_mem_r(T, RBP, -56, RAX);
+
+    /* Skip extra spaces after sp1 */
+    e_add_r_imm(T, R12, 1); /* target_start */
+    e_mov_r_mem(T, RCX, RBP, -32);
+    size_t skip_sp_loop = T->len;
+    e_cmp_r_r(T, R12, RCX);
+    size_t skip_sp_done = e_jcc(T, CC_GE);
+    e_mov_r_r(T, RAX, R14); e_add_r_r(T, RAX, R12);
+    e_movzx_r_mem8(T, RDX, RAX, 0);
+    e_cmp_r_imm(T, RDX, ' ');
+    size_t skip_sp_done2 = e_jcc(T, CC_NE);
+    e_add_r_imm(T, R12, 1);
+    size_t skip_sp_back = e_jmp(T); e_patch_rel32(T, skip_sp_back, skip_sp_loop);
+    here(c, skip_sp_done);
+    here(c, skip_sp_done2);
+
+    /* sp2 = find(buf, " ", target_start) */
+    e_mov_r_r(T, RDI, R14); nc_load_cstr(c, RSI, " "); e_mov_r_r(T, RDX, R12);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t sp2_miss = e_jcc(T, CC_L);
+    e_mov_r_mem(T, RCX, RBP, -32);
+    e_cmp_r_r(T, RAX, RCX);
+    size_t sp2_past = e_jcc(T, CC_GE);
+    e_mov_r_r(T, R13, RAX); /* sp2 */
+    e_mov_r_r(T, RDI, R14); e_mov_r_r(T, RSI, R12); e_mov_r_r(T, RDX, R13);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_mem_r(T, RBP, -64, RAX); /* raw_path */
+    e_mov_r_r(T, RDI, R14); e_mov_r_r(T, RSI, R13); e_add_r_imm(T, RSI, 1);
+    e_mov_r_mem(T, RDX, RBP, -32);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_r_r(T, RDI, RAX); nc_call_rt(c, RT_TRIM);
+    e_mov_mem_r(T, RBP, -88, RAX); /* version */
+    size_t tgt_done = e_jmp(T);
+
+    here(c, sp2_miss);
+    here(c, sp2_past);
+    e_mov_r_r(T, RDI, R14); e_mov_r_r(T, RSI, R12); e_mov_r_mem(T, RDX, RBP, -32);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_mem_r(T, RBP, -64, RAX);
+    nc_load_cstr(c, RAX, "HTTP/1.1");
+    e_mov_mem_r(T, RBP, -88, RAX);
+    here(c, tgt_done);
+
+    /* Split raw_path at '?' into path and query */
+    e_mov_r_mem(T, R12, RBP, -64);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "?"); e_xor_r_r(T, RDX, RDX);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t no_q = e_jcc(T, CC_L);
+    e_mov_r_r(T, R13, RAX); /* qpos */
+    e_mov_r_r(T, RDI, R12); e_xor_r_r(T, RSI, RSI); e_mov_r_r(T, RDX, R13);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_mem_r(T, RBP, -72, RAX); /* path */
+    e_mov_r_r(T, RDI, R12); nc_call_rt(c, RT_STRLEN);
+    e_mov_r_r(T, RDX, RAX);
+    e_mov_r_r(T, RDI, R12); e_mov_r_r(T, RSI, R13); e_add_r_imm(T, RSI, 1);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_mem_r(T, RBP, -80, RAX); /* query */
+    size_t q_done = e_jmp(T);
+    here(c, no_q);
+    e_mov_mem_r(T, RBP, -72, R12);
+    nc_load_cstr(c, RAX, "");
+    e_mov_mem_r(T, RBP, -80, RAX);
+    here(c, q_done);
+
+    /* Create headers object */
+    e_mov_r_imm64(T, RDI, 8);
+    nc_call_rt(c, RT_OBJ_NEW);
+    e_mov_mem_r(T, RBP, -48, RAX); /* headers_obj */
+
+    /* Header parse loop: cur already set to line_end + 1 */
+    size_t h_loop = T->len;
+    e_mov_r_mem(T, R12, RBP, -96);
+    e_mov_r_mem(T, RAX, RBP, -16); /* hdr_end */
+    e_cmp_r_r(T, R12, RAX);
+    size_t h_done = e_jcc(T, CC_GE);
+
+    e_mov_r_r(T, RDI, R14);
+    nc_load_cstr(c, RSI, "\n");
+    e_mov_r_r(T, RDX, R12);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t has_nl = e_jcc(T, CC_GE);
+    e_mov_r_mem(T, RAX, RBP, -16);
+    e_mov_mem_r(T, RBP, -104, RAX); /* next_cur = hdr_end */
+    size_t nl_done = e_jmp(T);
+    here(c, has_nl);
+    e_mov_r_r(T, RDX, RAX);
+    e_add_r_imm(T, RDX, 1);
+    e_mov_mem_r(T, RBP, -104, RDX); /* next_cur = nl + 1 */
+    here(c, nl_done);
+    e_mov_r_r(T, R13, RAX); /* nl */
+
+    /* Find ':' in [R12, R13) */
+    e_mov_r_r(T, RDI, R14); nc_load_cstr(c, RSI, ":"); e_mov_r_r(T, RDX, R12);
+    nc_call_rt(c, RT_FIND);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t col_miss = e_jcc(T, CC_L);
+    e_cmp_r_r(T, RAX, R13);
+    size_t col_past = e_jcc(T, CC_GE);
+
+    e_push(T, RAX); /* save col */
+    e_mov_r_r(T, RDI, R14); e_mov_r_r(T, RSI, R12); e_mov_r_r(T, RDX, RAX);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_r_r(T, RDI, RAX); nc_call_rt(c, RT_TRIM);
+    e_mov_r_r(T, RDI, RAX); e_xor_r_r(T, RSI, RSI); nc_call_rt(c, RT_STRCASE);
+    e_mov_r_r(T, R12, RAX); /* lower key */
+    e_pop(T, RAX); /* col */
+    e_mov_r_r(T, RDI, R14); e_mov_r_r(T, RSI, RAX); e_add_r_imm(T, RSI, 1); e_mov_r_r(T, RDX, R13);
+    nc_call_rt(c, RT_SUBSTR);
+    e_mov_r_r(T, RDI, RAX); nc_call_rt(c, RT_TRIM);
+    e_push(T, RAX); /* save val */
+
+    e_mov_r_mem(T, RDI, RBP, -48);
+    e_mov_r_r(T, RSI, R12);
+    e_mov_r_r(T, RDX, RAX);
+    e_mov_r_imm64(T, RCX, VK_STRING);
+    nc_call_rt(c, RT_OBJ_SET);
+
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "content-length");
+    nc_call_rt(c, RT_STRCMP);
+    e_pop(T, RDI); /* val */
+    e_test_r_r(T, RAX, RAX);
+    size_t not_cl = e_jcc(T, CC_NE);
+    nc_call_rt(c, RT_STRTOL);
+    e_cmp_r_imm(T, RAX, 0);
+    size_t cl_pos = e_jcc(T, CC_GE);
+    e_xor_r_r(T, RAX, RAX);
+    here(c, cl_pos);
+    e_mov_r_imm64(T, RCX, 16 * 1024 * 1024);
+    e_cmp_r_r(T, RAX, RCX);
+    size_t cl_ok = e_jcc(T, CC_LE);
+    e_mov_r_r(T, RAX, RCX);
+    here(c, cl_ok);
+    e_mov_mem_r(T, RBP, -40, RAX);
+    here(c, not_cl);
+
+    here(c, col_miss);
+    here(c, col_past);
+    e_mov_r_mem(T, RAX, RBP, -104); /* next_cur */
+    e_mov_mem_r(T, RBP, -96, RAX);
+    size_t h_back = e_jmp(T); e_patch_rel32(T, h_back, h_loop);
+    here(c, h_done);
+
+    /* Read remaining body bytes up to body_off + content_len */
+    e_mov_r_mem(T, R12, RBP, -24); /* body_off */
+    e_mov_r_mem(T, RAX, RBP, -40); /* content_len */
+    e_add_r_r(T, R12, RAX);        /* need = body_off + content_len */
+    e_cmp_r_r(T, R12, RBX);
+    size_t buf_big_enough = e_jcc(T, CC_B);
+    e_mov_r_r(T, RBX, R12); e_add_r_imm(T, RBX, 1);
+    e_mov_r_r(T, RDI, RBX); nc_call_rt(c, RT_ALLOC);
+    e_mov_r_r(T, R13, RAX);
+    e_mov_r_r(T, RDI, R13); e_mov_r_r(T, RSI, R14); e_mov_r_r(T, RDX, R15);
+    nc_call_rt(c, RT_MEMCPY);
+    e_mov_r_r(T, R14, R13);
+    here(c, buf_big_enough);
+
+    size_t bd_loop = T->len;
+    e_cmp_r_r(T, R15, R12);
+    size_t bd_done = e_jcc(T, CC_GE);
+    size_t bd_retry = T->len;
+    e_mov_r_mem(T, RDI, RBP, -8);
+    e_mov_r_r(T, RSI, R14); e_add_r_r(T, RSI, R15);
+    e_mov_r_r(T, RDX, R12); e_sub_r_r(T, RDX, R15);
+    e_xor_r_r(T, R10, R10); e_xor_r_r(T, R8, R8); e_xor_r_r(T, R9, R9);
+    e_mov_r_imm64(T, RAX, 45);
+    e_syscall(T);
+    e_cmp_r_imm(T, RAX, -4);
+    size_t do_bd_retry = e_jcc(T, CC_E); e_patch_rel32(T, do_bd_retry, bd_retry);
+    e_test_r_r(T, RAX, RAX);
+    size_t bd_eof = e_jcc(T, CC_LE);
+    e_add_r_r(T, R15, RAX);
+    size_t bd_back = e_jmp(T); e_patch_rel32(T, bd_back, bd_loop);
+    here(c, bd_eof);
+    here(c, bd_done);
+
+    /* Extract body substring (body_off .. body_off + have_body) */
+    e_mov_r_mem(T, R12, RBP, -24); /* body_off */
+    e_mov_r_r(T, R13, R15);
+    e_sub_r_r(T, R13, R12);        /* len - body_off */
+    e_cmp_r_imm(T, R13, 0);
+    size_t hb_nonneg = e_jcc(T, CC_GE);
+    e_xor_r_r(T, R13, R13);
+    here(c, hb_nonneg);
+    e_mov_r_mem(T, RAX, RBP, -40); /* content_len */
+    e_cmp_r_r(T, R13, RAX);
+    size_t hb_ok = e_jcc(T, CC_LE);
+    e_mov_r_r(T, R13, RAX);
+    here(c, hb_ok);
+
+    e_mov_r_r(T, RDI, R13); e_add_r_imm(T, RDI, 1);
+    nc_call_rt(c, RT_ALLOC);
+    e_mov_r_r(T, R15, RAX);        /* body_str */
+    e_test_r_r(T, R13, R13);
+    size_t hb_zero = e_jcc(T, CC_E);
+    e_mov_r_r(T, RDI, R15);
+    e_mov_r_r(T, RSI, R14); e_add_r_r(T, RSI, R12);
+    e_mov_r_r(T, RDX, R13);
+    nc_call_rt(c, RT_MEMCPY);
+    here(c, hb_zero);
+    e_mov_r_r(T, RAX, R15); e_add_r_r(T, RAX, R13);
+    e_xor_r_r(T, RDX, RDX); e_mov_mem8_r(T, RAX, 0, RDX);
+
+    /* Construct req object */
+    e_mov_r_imm64(T, RDI, 8);
+    nc_call_rt(c, RT_OBJ_NEW);
+    e_mov_r_r(T, R12, RAX); /* req */
+
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "method");   e_mov_r_mem(T, RDX, RBP, -56); e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "path");     e_mov_r_mem(T, RDX, RBP, -72); e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "raw_path"); e_mov_r_mem(T, RDX, RBP, -64); e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "query");    e_mov_r_mem(T, RDX, RBP, -80); e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "version");  e_mov_r_mem(T, RDX, RBP, -88); e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "headers");  e_mov_r_mem(T, RDX, RBP, -48); e_mov_r_imm64(T, RCX, VK_OBJECT); nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RDI, R12); nc_load_cstr(c, RSI, "body");     e_mov_r_r(T, RDX, R15);        e_mov_r_imm64(T, RCX, VK_STRING); nc_call_rt(c, RT_OBJ_SET);
+
+    e_mov_r_r(T, RAX, R12);
+    size_t done = e_jmp(T);
+
+    here(c, fail_early);
+    here(c, fail_hdr1);
+    here(c, fail_eof);
+    here(c, fail_bad_req);
+    here(c, fail_bad_req2);
+    here(c, done);
+    e_mov_r_r(T, RSP, RBP);
+    e_pop(T, R15); e_pop(T, R14); e_pop(T, R13); e_pop(T, R12); e_pop(T, RBX);
+    e_pop(T, RBP);
+    e_ret(T);
+}
+
+/* ----------------------------------------------------------------
    Driver
    ---------------------------------------------------------------- */
 
@@ -4133,6 +5253,19 @@ void nc_emit_runtime(NCtx *c) {
         { RT_EXEC,        win ? emit_win_exec       : emit_exec    },
         { RT_SHA256,      emit_sha256  },
         { RT_NET_HTTP,    win ? emit_win_net_http   : emit_net_http },
+        { RT_TCP_LISTEN,  win ? emit_win_tcp_stub   : emit_tcp_listen },
+        { RT_TCP_ACCEPT,  win ? emit_win_tcp_stub   : emit_tcp_accept },
+        { RT_TCP_CONNECT, win ? emit_win_tcp_stub   : emit_tcp_connect },
+        { RT_TCP_READ,    win ? emit_win_tcp_stub   : emit_tcp_read },
+        { RT_TCP_WRITE,   win ? emit_win_tcp_stub   : emit_tcp_write },
+        { RT_TCP_CLOSE,   win ? emit_win_tcp_stub   : emit_tcp_close },
+        { RT_TCP_PEER,    win ? emit_win_tcp_stub   : emit_tcp_peer },
+        { RT_TCP_PORT,    win ? emit_win_tcp_stub   : emit_tcp_port },
+        { RT_HTTP_READ_REQ,  win ? emit_win_tcp_stub : emit_http_read_req },
+        { RT_HTTP_SEND_RESP, win ? emit_win_tcp_stub : emit_http_send_resp },
+        { RT_HTTP_RESPOND,   win ? emit_win_tcp_stub : emit_http_respond },
+        { RT_TIME_MS,     win ? emit_win_time_ms    : emit_time_ms },
+        { RT_SLEEP_MS,    win ? emit_win_sleep_ms   : emit_sleep_ms },
     };
     int n = (int)(sizeof(routines) / sizeof(routines[0]));
     for (int i = 0; i < n; i++) {

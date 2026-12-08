@@ -129,16 +129,42 @@ static unsigned fn_hash_str(const char *s) {
     return h;
 }
 
+static ASTNode **g_ffi_fn_decls = NULL;
+static int g_ffi_fn_decl_count = 0;
+
+static int is_ffi_fn_decl(ASTNode *fn) {
+    if (!fn) return 0;
+    for (int i = 0; i < g_ffi_fn_decl_count; i++) {
+        if (g_ffi_fn_decls[i] == fn) return 1;
+    }
+    return 0;
+}
+
 static void fn_hash_rebuild(ASTNode *ast) {
     free(g_fn_hash);
     g_fn_hash = NULL;
     g_fn_hash_cap = 0;
+    free(g_ffi_fn_decls);
+    g_ffi_fn_decls = NULL;
+    g_ffi_fn_decl_count = 0;
     if (!ast) return;
     ASTNode *first = ast->body ? ast->body
                    : (ast->children && ast->child_count > 0 ? ast->children[0] : ast->left);
     int count = 0;
-    for (ASTNode *s = first; s; s = s->next)
+    int ffi_count = 0;
+    for (ASTNode *s = first; s; s = s->next) {
         if (s->type == AST_FUNCTION_DECL && s->value) count++;
+        else if (s->type == AST_FFI_DECL) {
+            for (int i = 0; i < s->child_count; i++)
+                if (s->children[i] && s->children[i]->type == AST_FUNCTION_DECL && s->children[i]->value) {
+                    count++;
+                    ffi_count++;
+                }
+        }
+    }
+    if (ffi_count > 0) {
+        g_ffi_fn_decls = malloc((size_t)ffi_count * sizeof(ASTNode *));
+    }
     if (count == 0) return;
     int cap = 16;
     while (cap < count * 2) cap *= 2;
@@ -146,13 +172,28 @@ static void fn_hash_rebuild(ASTNode *ast) {
     if (!g_fn_hash) return;
     g_fn_hash_cap = cap;
     for (ASTNode *s = first; s; s = s->next) {
-        if (s->type != AST_FUNCTION_DECL || !s->value) continue;
-        unsigned h = fn_hash_str(s->value) & (unsigned)(cap - 1);
-        while (g_fn_hash[h]) {
-            if (strcmp(g_fn_hash[h]->value, s->value) == 0) break;
-            h = (h + 1) & (unsigned)(cap - 1);
+        if (s->type == AST_FUNCTION_DECL && s->value) {
+            unsigned h = fn_hash_str(s->value) & (unsigned)(cap - 1);
+            while (g_fn_hash[h]) {
+                if (strcmp(g_fn_hash[h]->value, s->value) == 0) break;
+                h = (h + 1) & (unsigned)(cap - 1);
+            }
+            g_fn_hash[h] = s;
+        } else if (s->type == AST_FFI_DECL) {
+            for (int i = 0; i < s->child_count; i++) {
+                ASTNode *fc = s->children[i];
+                if (!fc || fc->type != AST_FUNCTION_DECL || !fc->value) continue;
+                if (g_ffi_fn_decls && g_ffi_fn_decl_count < ffi_count) {
+                    g_ffi_fn_decls[g_ffi_fn_decl_count++] = fc;
+                }
+                unsigned h = fn_hash_str(fc->value) & (unsigned)(cap - 1);
+                while (g_fn_hash[h]) {
+                    if (strcmp(g_fn_hash[h]->value, fc->value) == 0) break;
+                    h = (h + 1) & (unsigned)(cap - 1);
+                }
+                g_fn_hash[h] = fc;
+            }
         }
-        g_fn_hash[h] = s;
     }
 }
 
@@ -173,6 +214,13 @@ static ASTNode *find_fn_decl(const char *name) {
          s; s = s->next) {
         if (s->type == AST_FUNCTION_DECL && s->value && strcmp(s->value, name) == 0)
             return s;
+        if (s->type == AST_FFI_DECL) {
+            for (int i = 0; i < s->child_count; i++) {
+                ASTNode *fc = s->children[i];
+                if (fc && fc->type == AST_FUNCTION_DECL && fc->value && strcmp(fc->value, name) == 0)
+                    return fc;
+            }
+        }
     }
     return NULL;
 }
@@ -399,7 +447,10 @@ static const char* sanitize_c_identifier(const char *name, char *buf, size_t buf
         "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
         "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof",
         "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn",
-        "_Static_assert", "_Thread_local", NULL
+        "_Static_assert", "_Thread_local",
+        "dup", "dup2", "truncate", "pipe", "sleep", "select",
+        "listen", "bind", "accept", "connect", "socket", "send", "recv",
+        "close", "open", "read", "write", NULL
     };
     for (int i = 0; c_kw[i]; i++) {
         if (strcmp(name, c_kw[i]) == 0) {
@@ -533,10 +584,10 @@ static const char *c_fn_ret_type(ASTNode *fn) {
     return c_type_from_dt(ft, 0, 1);
 }
 
-static void emit_c_fn_signature(StringBuilder *sb, ASTNode *node) {
+static void emit_c_fn_signature_prefixed(StringBuilder *sb, ASTNode *node, const char *prefix) {
     char fn_buf[128];
     const char *fn_name = sanitize_c_identifier(node->value, fn_buf, sizeof(fn_buf));
-    sb_append(sb, "%s %s(", c_fn_ret_type(node), fn_name);
+    sb_append(sb, "%s %s%s(", c_fn_ret_type(node), prefix ? prefix : "", fn_name);
     if (node->child_count == 0) {
         sb_append(sb, "void");
     } else {
@@ -550,6 +601,10 @@ static void emit_c_fn_signature(StringBuilder *sb, ASTNode *node) {
         }
     }
     sb_append(sb, ")");
+}
+
+static void emit_c_fn_signature(StringBuilder *sb, ASTNode *node) {
+    emit_c_fn_signature_prefixed(sb, node, "");
 }
 
 static void emit_obj_base_and_key(StringBuilder *sb, ASTNode *slot) {
@@ -712,6 +767,33 @@ static void emit_c_converted_expr(StringBuilder *sb, ASTNode *expr, const char *
 static ASTNode* class_lookup(const char *name);
 
 /* Generate expression code */
+static void emit_ffi_args_expr(StringBuilder *sb, ASTNode *arg_node) {
+    if (arg_node && arg_node->type == AST_ARRAY_LITERAL) {
+        sb_append(sb, "sub_array_of_mixed(%lld", (long long)arg_node->child_count);
+        for (int i = 0; i < arg_node->child_count; i++) {
+            ASTNode *el = arg_node->children[i];
+            if (is_obj_slot_expr(el)) {
+                sb_append(sb, ", (int)sub_obj_get_kind(");
+                emit_obj_base_and_key(sb, el);
+                sb_append(sb, "), sub_obj_get(");
+                emit_obj_base_and_key(sb, el);
+                sb_append(sb, ")");
+            } else {
+                DataType vt = el ? infer_expr_type(el) : TYPE_INT;
+                sb_append(sb, ", %d, ", val_kind_code(el, TYPE_INT));
+                gen_elem_in(sb, el, vt);
+            }
+        }
+        sb_append(sb, ")");
+    } else if (arg_node) {
+        sb_append(sb, "(SubArray*)(");
+        generate_expression(sb, arg_node);
+        sb_append(sb, ")");
+    } else {
+        sb_append(sb, "NULL");
+    }
+}
+
 static void generate_expression(StringBuilder *sb, ASTNode *node) {
     if (!node) return;
     
@@ -1571,10 +1653,193 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                     sb_append(sb, "), (const char*)(");
                     if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
                     sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_listen") == 0) {
+                    sb_append(sb, "sub_tcp_listen((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"0.0.0.0\"");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_accept") == 0) {
+                    sb_append(sb, "sub_tcp_accept((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_connect") == 0) {
+                    sb_append(sb, "sub_tcp_connect((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"127.0.0.1\"");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_read") == 0) {
+                    sb_append(sb, "sub_tcp_read((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "65536");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_write") == 0) {
+                    sb_append(sb, "sub_tcp_write((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_close") == 0) {
+                    sb_append(sb, "sub_tcp_close((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_peer") == 0) {
+                    sb_append(sb, "sub_tcp_peer((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tcp_port") == 0) {
+                    sb_append(sb, "sub_tcp_port((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "http_read_request") == 0) {
+                    sb_append(sb, "sub_http_read_request((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "http_send_response") == 0) {
+                    sb_append(sb, "sub_http_send_response((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "\"text/plain\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "http_respond") == 0) {
+                    int is_str = (node->child_count > 2 && infer_expr_type(node->children[2]) == TYPE_STRING);
+                    if (is_str) {
+                        sb_append(sb, "sub_http_send_response((int)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), (int)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                        sb_append(sb, "), (const char*)(");
+                        generate_expression(sb, node->children[2]);
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                        sb_append(sb, "))");
+                    } else {
+                        sb_append(sb, "sub_http_respond((int)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), (int)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                        sb_append(sb, "), (SubObject*)(");
+                        if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "NULL");
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                        sb_append(sb, "))");
+                    }
+                } else if (strcmp(fn, "time_ms") == 0) {
+                    sb_append(sb, "sub_time_ms()");
+                } else if (strcmp(fn, "sleep_ms") == 0) {
+                    sb_append(sb, "sub_sleep_ms((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_open") == 0) {
+                    sb_append(sb, "sub_ffi_open(");
+                    if (node->child_count > 0 && !expr_is_null_literal(node->children[0])) {
+                        sb_append(sb, "(const char*)(");
+                        generate_expression(sb, node->children[0]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "ffi_sym") == 0) {
+                    sb_append(sb, "sub_ffi_sym((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_close") == 0) {
+                    sb_append(sb, "sub_ffi_close((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_error") == 0) {
+                    sb_append(sb, "sub_ffi_error()");
+                } else if (strcmp(fn, "ffi_call_int") == 0) {
+                    sb_append(sb, "sub_ffi_call_int((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), ");
+                    emit_ffi_args_expr(sb, node->child_count > 1 ? node->children[1] : NULL);
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "ffi_call_float") == 0) {
+                    sb_append(sb, "sub_ffi_call_float((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), ");
+                    emit_ffi_args_expr(sb, node->child_count > 1 ? node->children[1] : NULL);
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "ffi_call_str") == 0) {
+                    sb_append(sb, "sub_ffi_call_str((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), ");
+                    emit_ffi_args_expr(sb, node->child_count > 1 ? node->children[1] : NULL);
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "ffi_call_void") == 0) {
+                    sb_append(sb, "sub_ffi_call_void((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), ");
+                    emit_ffi_args_expr(sb, node->child_count > 1 ? node->children[1] : NULL);
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "ffi_call") == 0) {
+                    if (node->child_count > 1 && node->children[1]->type == AST_LITERAL && node->children[1]->value) {
+                        const char *rt = node->children[1]->value;
+                        const char *cfn = "sub_ffi_call_int";
+                        if (strcmp(rt, "float") == 0 || strcmp(rt, "double") == 0) cfn = "sub_ffi_call_float";
+                        else if (strcmp(rt, "string") == 0 || strcmp(rt, "str") == 0) cfn = "sub_ffi_call_str";
+                        else if (strcmp(rt, "bool") == 0) cfn = "sub_ffi_call_bool";
+                        else if (strcmp(rt, "void") == 0) cfn = "sub_ffi_call_void";
+                        sb_append(sb, "%s((long long)(", cfn);
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), ");
+                        emit_ffi_args_expr(sb, node->child_count > 2 ? node->children[2] : NULL);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "sub_ffi_call_dyn_int((long long)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"int\"");
+                        sb_append(sb, "), ");
+                        emit_ffi_args_expr(sb, node->child_count > 2 ? node->children[2] : NULL);
+                        sb_append(sb, ")");
+                    }
+                } else if (strcmp(fn, "ffi_alloc") == 0) {
+                    sb_append(sb, "sub_ffi_alloc((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_free") == 0) {
+                    sb_append(sb, "sub_ffi_free((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_read_str") == 0) {
+                    sb_append(sb, "sub_ffi_read_str((long long)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "ffi_write_bytes") == 0) {
+                    if (node->child_count > 1 && infer_expr_type(node->children[1]) == TYPE_ARRAY) {
+                        sb_append(sb, "sub_ffi_write_bytes_arr((long long)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                        sb_append(sb, "), (SubArray*)(");
+                        generate_expression(sb, node->children[1]);
+                        sb_append(sb, "))");
+                    } else {
+                        sb_append(sb, "sub_ffi_write_bytes((long long)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "0");
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                        sb_append(sb, "))");
+                    }
                 } else {
-                    char fn_buf[128];
+                    char fn_buf[160];
                     ASTNode *fdecl = find_fn_decl(fn);
-                    const char *cname = sanitize_c_identifier(fn, fn_buf, sizeof(fn_buf));
+                    const char *base_cname = sanitize_c_identifier(fn, fn_buf, sizeof(fn_buf));
+                    char ffi_cname[192];
+                    const char *cname = base_cname;
+                    if (fdecl && is_ffi_fn_decl(fdecl)) {
+                        snprintf(ffi_cname, sizeof(ffi_cname), "_sub_ffi_fn_%s", base_cname);
+                        cname = ffi_cname;
+                    }
                     if (fdecl && node->child_count > 1) {
                         int seq = g_loop_seq++;
                         sb_append(sb, "({ ");
@@ -2262,6 +2527,88 @@ static bool ast_uses_sys_builtin(ASTNode *n) {
             if (ast_uses_sys_builtin(s)) return true;
     }
     return false;
+}
+
+static bool ast_uses_tcp_http_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "tcp_listen") || !strcmp(n->value, "tcp_accept") ||
+         !strcmp(n->value, "tcp_connect") || !strcmp(n->value, "tcp_read") ||
+         !strcmp(n->value, "tcp_write") || !strcmp(n->value, "tcp_close") ||
+         !strcmp(n->value, "tcp_peer") || !strcmp(n->value, "tcp_port") ||
+         !strcmp(n->value, "http_read_request") || !strcmp(n->value, "http_send_response") ||
+         !strcmp(n->value, "http_respond")))
+        return true;
+    if (ast_uses_tcp_http_builtin(n->left) || ast_uses_tcp_http_builtin(n->right) ||
+        ast_uses_tcp_http_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_tcp_http_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_tcp_http_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_tcp_http_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool ast_uses_ffi_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_FFI_DECL) return true;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "ffi_open") || !strcmp(n->value, "ffi_sym") ||
+         !strcmp(n->value, "ffi_close") || !strcmp(n->value, "ffi_error") ||
+         !strcmp(n->value, "ffi_call") || !strcmp(n->value, "ffi_call_int") ||
+         !strcmp(n->value, "ffi_call_float") || !strcmp(n->value, "ffi_call_str") ||
+         !strcmp(n->value, "ffi_call_void") || !strcmp(n->value, "ffi_alloc") ||
+         !strcmp(n->value, "ffi_free") || !strcmp(n->value, "ffi_read_str") ||
+         !strcmp(n->value, "ffi_write_bytes")))
+        return true;
+    if (ast_uses_ffi_builtin(n->left) || ast_uses_ffi_builtin(n->right) ||
+        ast_uses_ffi_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_ffi_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_ffi_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_ffi_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool ast_uses_time_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "time_ms") || !strcmp(n->value, "sleep_ms")))
+        return true;
+    if (ast_uses_time_builtin(n->left) || ast_uses_time_builtin(n->right) ||
+        ast_uses_time_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_time_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_time_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_time_builtin(s)) return true;
+    }
+    return false;
+}
+
+static const char *c_ffi_sig_type(DataType t, int for_param, int for_ret) {
+    switch (t) {
+    case TYPE_FLOAT:  return "double";
+    case TYPE_STRING: return for_param ? "const char*" : "char*";
+    case TYPE_BOOL:   return for_param ? "int" : "long long";
+    case TYPE_VOID:   return for_ret ? "void" : "long long";
+    default:          return "long long";
+    }
 }
 
 /* Generate C code from AST */
@@ -2955,6 +3302,260 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "static inline long long sub_net_download(const char* url, const char* p) { (void)url; (void)p; sub_die(\"net_download is not supported on this platform\"); }\n");
     sb_append(sb, "#endif\n\n");
     }
+
+    if (ast_uses_time_builtin(ast)) {
+        sb_append(sb, "#include <time.h>\n");
+        sb_append(sb, "#ifdef _WIN32\n");
+        sb_append(sb, "void __stdcall Sleep(unsigned int dwMilliseconds);\n");
+        sb_append(sb, "static inline long long sub_time_ms(void) { return (long long)time(NULL) * 1000LL; }\n");
+        sb_append(sb, "static inline void sub_sleep_ms(long long ms) { if (ms > 0) Sleep((unsigned int)ms); }\n");
+        sb_append(sb, "#else\n");
+        sb_append(sb, "static inline long long sub_time_ms(void) {\n");
+        sb_append(sb, "    struct timespec ts; if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;\n");
+        sb_append(sb, "    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);\n}\n");
+        sb_append(sb, "static inline void sub_sleep_ms(long long ms) {\n");
+        sb_append(sb, "    if (ms <= 0) return; struct timespec ts; ts.tv_sec = (time_t)(ms / 1000LL); ts.tv_nsec = (long)((ms %% 1000LL) * 1000000LL);\n");
+        sb_append(sb, "    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}\n}\n");
+        sb_append(sb, "#endif\n\n");
+    }
+
+    if (ast_uses_tcp_http_builtin(ast)) {
+        sb_append(sb, "#ifndef _WIN32\n");
+        if (!ast_uses_net_builtin(ast)) {
+            sb_append(sb, "#include <sys/types.h>\n#include <sys/socket.h>\n");
+            sb_append(sb, "#include <netinet/in.h>\n#include <netdb.h>\n#include <arpa/inet.h>\n");
+            sb_append(sb, "extern int close(int);\n");
+        } else {
+            sb_append(sb, "#include <netinet/in.h>\n");
+        }
+        sb_append(sb, "#include <signal.h>\n");
+        sb_append(sb, "static void sub_sigpipe_ign(void) { static int d = 0; if (!d) { d = 1; signal(SIGPIPE, SIG_IGN); } }\n");
+        sb_append(sb, "static int sub_resolve_ipv4(const char* host, int port, struct sockaddr_in* out, int for_bind) {\n");
+        sb_append(sb, "    memset(out, 0, sizeof(*out)); out->sin_family = AF_INET; out->sin_port = htons((uint16_t)port);\n");
+        sb_append(sb, "    if (!host || !host[0] || strcmp(host, \"0.0.0.0\") == 0) { out->sin_addr.s_addr = for_bind ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK); return 0; }\n");
+        sb_append(sb, "    if (strcmp(host, \"localhost\") == 0) { out->sin_addr.s_addr = htonl(INADDR_LOOPBACK); return 0; }\n");
+        sb_append(sb, "    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;\n");
+        sb_append(sb, "    struct addrinfo hints, *res = NULL; memset(&hints, 0, sizeof hints);\n");
+        sb_append(sb, "    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;\n");
+        sb_append(sb, "    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;\n");
+        sb_append(sb, "    out->sin_addr = ((struct sockaddr_in*)res->ai_addr)->sin_addr; freeaddrinfo(res); return 0;\n}\n");
+        sb_append(sb, "static long long sub_tcp_listen(const char* host, int port) {\n");
+        sb_append(sb, "    if (port < 0 || port > 65535) return -1;\n");
+        sb_append(sb, "    sub_sigpipe_ign(); struct sockaddr_in sa;\n");
+        sb_append(sb, "    if (sub_resolve_ipv4(host, port, &sa, 1) != 0) return -1;\n");
+        sb_append(sb, "    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1;\n");
+        sb_append(sb, "    int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);\n");
+        sb_append(sb, "    if (bind(fd, (struct sockaddr*)&sa, sizeof sa) != 0) { close(fd); return -1; }\n");
+        sb_append(sb, "    if (listen(fd, 128) != 0) { close(fd); return -1; }\n    return (long long)fd;\n}\n");
+        sb_append(sb, "static long long sub_tcp_accept(int sfd) {\n");
+        sb_append(sb, "    if (sfd < 0) return -1;\n");
+        sb_append(sb, "    for (;;) { int c = accept(sfd, NULL, NULL); if (c >= 0) return (long long)c; if (errno == EINTR) continue; return -1; }\n}\n");
+        sb_append(sb, "static long long sub_tcp_connect(const char* host, int port) {\n");
+        sb_append(sb, "    if (port <= 0 || port > 65535) return -1;\n");
+        sb_append(sb, "    sub_sigpipe_ign(); struct sockaddr_in sa;\n");
+        sb_append(sb, "    if (sub_resolve_ipv4(host, port, &sa, 0) != 0) return -1;\n");
+        sb_append(sb, "    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1;\n");
+        sb_append(sb, "    for (;;) { if (connect(fd, (struct sockaddr*)&sa, sizeof sa) == 0) return (long long)fd; if (errno == EINTR) continue; close(fd); return -1; }\n}\n");
+        sb_append(sb, "static char* sub_tcp_read(int fd, long long max_bytes) {\n");
+        sb_append(sb, "    if (fd < 0 || max_bytes <= 0) return sub_strdup(\"\");\n");
+        sb_append(sb, "    if (max_bytes > 16 * 1024 * 1024) max_bytes = 16 * 1024 * 1024;\n");
+        sb_append(sb, "    char* buf = (char*)malloc((size_t)max_bytes + 1); if (!buf) return sub_strdup(\"\");\n");
+        sb_append(sb, "    ssize_t n; for (;;) { n = recv(fd, buf, (size_t)max_bytes, 0); if (n < 0 && errno == EINTR) continue; break; }\n");
+        sb_append(sb, "    if (n <= 0) { free(buf); return sub_strdup(\"\"); }\n");
+        sb_append(sb, "    buf[n] = 0; return buf;\n}\n");
+        sb_append(sb, "static long long sub_tcp_write_n(int fd, const char* data, size_t len) {\n");
+        sb_append(sb, "    if (fd < 0) return -1; if (!data || len == 0) return 0;\n");
+        sb_append(sb, "    sub_sigpipe_ign(); size_t sent = 0;\n");
+        sb_append(sb, "    while (sent < len) {\n");
+        sb_append(sb, "#ifdef MSG_NOSIGNAL\n        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);\n#else\n        ssize_t n = send(fd, data + sent, len - sent, 0);\n#endif\n");
+        sb_append(sb, "        if (n < 0) { if (errno == EINTR) continue; return -1; }\n        if (n == 0) return -1;\n        sent += (size_t)n;\n    }\n    return (long long)sent;\n}\n");
+        sb_append(sb, "static inline long long sub_tcp_write(int fd, const char* data) { return sub_tcp_write_n(fd, data, data ? strlen(data) : 0); }\n");
+        sb_append(sb, "static inline int sub_tcp_close(int fd) { return (fd >= 0 && close(fd) == 0) ? 1 : 0; }\n");
+        sb_append(sb, "static char* sub_tcp_peer(int fd) {\n");
+        sb_append(sb, "    if (fd < 0) return sub_strdup(\"\"); struct sockaddr_in sa; socklen_t al = sizeof sa;\n");
+        sb_append(sb, "    if (getpeername(fd, (struct sockaddr*)&sa, &al) != 0) return sub_strdup(\"\");\n");
+        sb_append(sb, "    char ip[64] = \"\"; if (!inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip)) return sub_strdup(\"\");\n");
+        sb_append(sb, "    char out[96]; snprintf(out, sizeof out, \"%%s:%%d\", ip, (int)ntohs(sa.sin_port)); return sub_strdup(out);\n}\n");
+        sb_append(sb, "static long long sub_tcp_port(int fd) {\n");
+        sb_append(sb, "    if (fd < 0) return -1; struct sockaddr_in sa; socklen_t al = sizeof sa;\n");
+        sb_append(sb, "    if (getsockname(fd, (struct sockaddr*)&sa, &al) != 0) return -1;\n    return (long long)ntohs(sa.sin_port);\n}\n");
+        sb_append(sb, "static const char* sub_http_reason(int st) {\n");
+        sb_append(sb, "    switch (st) { case 200: return \"OK\"; case 201: return \"Created\"; case 204: return \"No Content\";\n");
+        sb_append(sb, "    case 301: return \"Moved Permanently\"; case 302: return \"Found\"; case 400: return \"Bad Request\";\n");
+        sb_append(sb, "    case 401: return \"Unauthorized\"; case 403: return \"Forbidden\"; case 404: return \"Not Found\";\n");
+        sb_append(sb, "    case 405: return \"Method Not Allowed\"; case 500: return \"Internal Server Error\";\n");
+        sb_append(sb, "    default: return (st >= 200 && st < 300) ? \"OK\" : \"Error\"; }\n}\n");
+        sb_append(sb, "static SubObject* sub_http_read_request(int fd) {\n");
+        sb_append(sb, "    if (fd < 0) return NULL; size_t cap = 8192, len = 0; char* buf = (char*)malloc(cap + 1);\n");
+        sb_append(sb, "    if (!buf) return NULL; size_t hdr_end = 0, sep = 0; int found = 0;\n");
+        sb_append(sb, "    while (!found) {\n");
+        sb_append(sb, "        if (len + 2048 > cap) { if (cap >= 65536) { free(buf); return NULL; } cap *= 2; char* nb = (char*)realloc(buf, cap + 1); if (!nb) { free(buf); return NULL; } buf = nb; }\n");
+        sb_append(sb, "        ssize_t n; for (;;) { n = recv(fd, buf + len, cap - len, 0); if (n < 0 && errno == EINTR) continue; break; }\n");
+        sb_append(sb, "        if (n <= 0) break; len += (size_t)n; buf[len] = 0;\n");
+        sb_append(sb, "        char* p = strstr(buf, \"\\r\\n\\r\\n\"); if (p) { hdr_end = (size_t)(p - buf); sep = 4; found = 1; }\n");
+        sb_append(sb, "        else { char* p2 = strstr(buf, \"\\n\\n\"); if (p2) { hdr_end = (size_t)(p2 - buf); sep = 2; found = 1; } }\n");
+        sb_append(sb, "    }\n    if (!found || len == 0) { free(buf); return NULL; }\n");
+        sb_append(sb, "    size_t body_off = hdr_end + sep; buf[hdr_end] = 0;\n");
+        sb_append(sb, "    char* le = strchr(buf, '\\n'); char* hs = le ? (le + 1) : (buf + hdr_end); if (le) { if (le > buf && le[-1] == '\\r') le[-1] = 0; *le = 0; }\n");
+        sb_append(sb, "    char* sp1 = strchr(buf, ' '); if (!sp1) { free(buf); return NULL; } *sp1 = 0;\n");
+        sb_append(sb, "    const char* method = buf; char* target = sp1 + 1; while (*target == ' ') target++;\n");
+        sb_append(sb, "    char* sp2 = strchr(target, ' '); const char* ver = \"HTTP/1.1\";\n");
+        sb_append(sb, "    if (sp2) { *sp2 = 0; ver = sp2 + 1; while (*ver == ' ') ver++; }\n");
+        sb_append(sb, "    char* raw_path = sub_strdup(target); char* qm = strchr(target, '?'); const char* query = \"\";\n");
+        sb_append(sb, "    if (qm) { *qm = 0; query = qm + 1; }\n");
+        sb_append(sb, "    SubObject* hdrs = sub_object_new(); long long clen = 0; char* cur = hs;\n");
+        sb_append(sb, "    while (cur < buf + hdr_end && *cur) {\n");
+        sb_append(sb, "        char* nl = strchr(cur, '\\n'); char* ncur = nl ? (nl + 1) : (buf + hdr_end); if (nl) { if (nl > cur && nl[-1] == '\\r') nl[-1] = 0; *nl = 0; }\n");
+        sb_append(sb, "        char* col = strchr(cur, ':');\n");
+        sb_append(sb, "        if (col) {\n");
+        sb_append(sb, "            *col = 0; char* k = cur; while (*k == ' ' || *k == '\\t') k++;\n");
+        sb_append(sb, "            size_t kl = strlen(k); while (kl > 0 && (k[kl-1] == ' ' || k[kl-1] == '\\t')) k[--kl] = 0;\n");
+        sb_append(sb, "            for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);\n");
+        sb_append(sb, "            char* v = col + 1; while (*v == ' ' || *v == '\\t') v++;\n");
+        sb_append(sb, "            size_t vl = strlen(v); while (vl > 0 && (v[vl-1] == ' ' || v[vl-1] == '\\t' || v[vl-1] == '\\r')) v[--vl] = 0;\n");
+        sb_append(sb, "            sub_obj_set(hdrs, k, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(v));\n");
+        sb_append(sb, "            if (strcmp(k, \"content-length\") == 0) { clen = strtoll(v, NULL, 10); if (clen < 0) clen = 0; if (clen > 16*1024*1024) clen = 16*1024*1024; }\n");
+        sb_append(sb, "        }\n        if (!nl) break; cur = ncur;\n    }\n");
+        sb_append(sb, "    size_t need = body_off + (size_t)clen;\n");
+        sb_append(sb, "    if (need > cap) { char* nb = (char*)realloc(buf, need + 1); if (!nb) { free(raw_path); free(buf); return NULL; } buf = nb; cap = need; }\n");
+        sb_append(sb, "    while (len < need) { ssize_t n; for (;;) { n = recv(fd, buf + len, need - len, 0); if (n < 0 && errno == EINTR) continue; break; } if (n <= 0) break; len += (size_t)n; }\n");
+        sb_append(sb, "    size_t hb = (len > body_off) ? (len - body_off) : 0; if (hb > (size_t)clen) hb = (size_t)clen;\n");
+        sb_append(sb, "    char* body = (char*)malloc(hb + 1); if (hb > 0) memcpy(body, buf + body_off, hb); body[hb] = 0;\n");
+        sb_append(sb, "    SubObject* req = sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(req, \"method\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(method));\n");
+        sb_append(sb, "    sub_obj_set(req, \"path\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(target));\n");
+        sb_append(sb, "    sub_obj_set(req, \"raw_path\", GEN_VK_STRING, (long long)(intptr_t)raw_path);\n");
+        sb_append(sb, "    sub_obj_set(req, \"query\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(query));\n");
+        sb_append(sb, "    sub_obj_set(req, \"version\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(ver));\n");
+        sb_append(sb, "    sub_obj_set(req, \"headers\", GEN_VK_OBJECT, (long long)(intptr_t)hdrs);\n");
+        sb_append(sb, "    sub_obj_set(req, \"body\", GEN_VK_STRING, (long long)(intptr_t)body);\n");
+        sb_append(sb, "    free(buf); return req;\n}\n");
+        sb_append(sb, "static long long sub_http_send_response(int fd, int st, const char* ctype, const char* body) {\n");
+        sb_append(sb, "    if (fd < 0) return -1; if (!ctype || !*ctype) ctype = \"text/plain; charset=utf-8\"; if (!body) body = \"\";\n");
+        sb_append(sb, "    size_t bl = strlen(body); char shdr[1024]; char* hdr = shdr;\n");
+        sb_append(sb, "    int hl = snprintf(hdr, sizeof shdr, \"HTTP/1.1 %%d %%s\\r\\nContent-Type: %%s\\r\\nContent-Length: %%zu\\r\\nConnection: close\\r\\n\\r\\n\", st, sub_http_reason(st), ctype, bl);\n");
+        sb_append(sb, "    if (hl < 0) return -1;\n");
+        sb_append(sb, "    if ((size_t)hl >= sizeof shdr) { hdr = (char*)malloc((size_t)hl + 1); if (!hdr) return -1; snprintf(hdr, (size_t)hl + 1, \"HTTP/1.1 %%d %%s\\r\\nContent-Type: %%s\\r\\nContent-Length: %%zu\\r\\nConnection: close\\r\\n\\r\\n\", st, sub_http_reason(st), ctype, bl); }\n");
+        sb_append(sb, "    long long w1 = sub_tcp_write_n(fd, hdr, (size_t)hl); if (hdr != shdr) free(hdr); if (w1 < 0) return -1;\n");
+        sb_append(sb, "    long long w2 = bl > 0 ? sub_tcp_write_n(fd, body, bl) : 0; if (w2 < 0) return -1;\n    return w1 + w2;\n}\n");
+        sb_append(sb, "static long long sub_http_respond(int fd, int st, SubObject* hdrs, const char* body) {\n");
+        sb_append(sb, "    if (fd < 0) return -1; if (!body) body = \"\"; size_t bl = strlen(body);\n");
+        sb_append(sb, "    size_t cap = 1024, len = 0; char* hdr = (char*)malloc(cap); if (!hdr) return -1;\n");
+        sb_append(sb, "    len = (size_t)snprintf(hdr, cap, \"HTTP/1.1 %%d %%s\\r\\n\", st, sub_http_reason(st));\n");
+        sb_append(sb, "    int has_cl = 0, has_conn = 0;\n");
+        sb_append(sb, "    if (hdrs) { for (long long i = 0; i < hdrs->count; i++) {\n");
+        sb_append(sb, "        const char* k = hdrs->slots[i].key; if (!k) continue;\n");
+        sb_append(sb, "        if (strcasecmp(k, \"Content-Length\") == 0) has_cl = 1;\n");
+        sb_append(sb, "        if (strcasecmp(k, \"Connection\") == 0) has_conn = 1;\n");
+        sb_append(sb, "        char* vs = sub_val_format(hdrs->slots[i].kind, hdrs->slots[i].val);\n");
+        sb_append(sb, "        size_t need = strlen(k) + strlen(vs) + 8;\n");
+        sb_append(sb, "        while (len + need + 128 > cap) { cap *= 2; hdr = (char*)realloc(hdr, cap); }\n");
+        sb_append(sb, "        len += (size_t)snprintf(hdr + len, cap - len, \"%%s: %%s\\r\\n\", k, vs); free(vs);\n");
+        sb_append(sb, "    } }\n");
+        sb_append(sb, "    if (len + 128 > cap) { cap += 256; hdr = (char*)realloc(hdr, cap); }\n");
+        sb_append(sb, "    if (!has_cl) len += (size_t)snprintf(hdr + len, cap - len, \"Content-Length: %%zu\\r\\n\", bl);\n");
+        sb_append(sb, "    if (!has_conn) len += (size_t)snprintf(hdr + len, cap - len, \"Connection: close\\r\\n\");\n");
+        sb_append(sb, "    len += (size_t)snprintf(hdr + len, cap - len, \"\\r\\n\");\n");
+        sb_append(sb, "    long long w1 = sub_tcp_write_n(fd, hdr, len); free(hdr); if (w1 < 0) return -1;\n");
+        sb_append(sb, "    long long w2 = bl > 0 ? sub_tcp_write_n(fd, body, bl) : 0; if (w2 < 0) return -1;\n    return w1 + w2;\n}\n");
+        sb_append(sb, "#else\n");
+        sb_append(sb, "static inline long long sub_tcp_listen(const char* h, int p) { (void)h; (void)p; sub_die(\"tcp_listen not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "static inline long long sub_tcp_accept(int fd) { (void)fd; sub_die(\"tcp_accept not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "static inline long long sub_tcp_connect(const char* h, int p) { (void)h; (void)p; sub_die(\"tcp_connect not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "static inline char* sub_tcp_read(int fd, long long m) { (void)fd; (void)m; sub_die(\"tcp_read not supported on Windows\"); return sub_strdup(\"\"); }\n");
+        sb_append(sb, "static inline long long sub_tcp_write(int fd, const char* d) { (void)fd; (void)d; sub_die(\"tcp_write not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "static inline int sub_tcp_close(int fd) { (void)fd; return 0; }\n");
+        sb_append(sb, "static inline char* sub_tcp_peer(int fd) { (void)fd; return sub_strdup(\"\"); }\n");
+        sb_append(sb, "static inline long long sub_tcp_port(int fd) { (void)fd; return -1; }\n");
+        sb_append(sb, "static inline SubObject* sub_http_read_request(int fd) { (void)fd; sub_die(\"http_read_request not supported on Windows\"); return NULL; }\n");
+        sb_append(sb, "static inline long long sub_http_send_response(int fd, int s, const char* c, const char* b) { (void)fd; (void)s; (void)c; (void)b; sub_die(\"http_send_response not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "static inline long long sub_http_respond(int fd, int s, SubObject* h, const char* b) { (void)fd; (void)s; (void)h; (void)b; sub_die(\"http_respond not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "#endif\n\n");
+    }
+
+    if (ast_uses_ffi_builtin(ast)) {
+        sb_append(sb, "#ifndef _WIN32\n#include <dlfcn.h>\n#else\n");
+        sb_append(sb, "void* __stdcall LoadLibraryA(const char*);\nvoid* __stdcall GetProcAddress(void*, const char*);\nint __stdcall FreeLibrary(void*);\n#endif\n");
+        sb_append(sb, "typedef struct { void* h; int open; int self; } SubFfiLib;\n");
+        sb_append(sb, "static SubFfiLib* g_ffi_libs = NULL; static int g_ffi_lc = 0, g_ffi_lcap = 0;\n");
+        sb_append(sb, "static void** g_ffi_syms = NULL; static int g_ffi_sc = 0, g_ffi_scap = 0;\n");
+        sb_append(sb, "static char g_ffi_err[512] = \"\";\n");
+        sb_append(sb, "static inline const char* sub_ffi_error(void) { return g_ffi_err; }\n");
+        sb_append(sb, "static long long sub_ffi_open(const char* path) {\n");
+        sb_append(sb, "    void* h = NULL;\n");
+        sb_append(sb, "#ifndef _WIN32\n    dlerror(); h = dlopen(path && path[0] ? path : NULL, RTLD_LAZY);\n");
+        sb_append(sb, "    if (!h) { const char* e = dlerror(); snprintf(g_ffi_err, sizeof g_ffi_err, \"%%s\", e ? e : \"dlopen failed\"); return -1; }\n");
+        sb_append(sb, "#else\n    if (!path || !path[0]) { snprintf(g_ffi_err, sizeof g_ffi_err, \"null path\"); return -1; }\n");
+        sb_append(sb, "    h = LoadLibraryA(path); if (!h) { snprintf(g_ffi_err, sizeof g_ffi_err, \"LoadLibraryA failed\"); return -1; }\n#endif\n");
+        sb_append(sb, "    g_ffi_err[0] = 0;\n");
+        sb_append(sb, "    if (g_ffi_lc >= g_ffi_lcap) { g_ffi_lcap = g_ffi_lcap ? g_ffi_lcap * 2 : 16; g_ffi_libs = (SubFfiLib*)realloc(g_ffi_libs, sizeof(SubFfiLib) * (size_t)g_ffi_lcap); }\n");
+        sb_append(sb, "    int id = g_ffi_lc++; g_ffi_libs[id].h = h; g_ffi_libs[id].open = 1; g_ffi_libs[id].self = (!path || !path[0]); return (long long)id;\n}\n");
+        sb_append(sb, "static long long sub_ffi_sym(long long lid, const char* name) {\n");
+        sb_append(sb, "    if (lid < 0 || lid >= g_ffi_lc || !g_ffi_libs[lid].open || !name || !name[0]) { snprintf(g_ffi_err, sizeof g_ffi_err, \"invalid handle or name\"); return -1; }\n");
+        sb_append(sb, "    void* p = NULL;\n#ifndef _WIN32\n    dlerror(); p = dlsym(g_ffi_libs[lid].h, name); const char* e = dlerror();\n");
+        sb_append(sb, "    if (e) { snprintf(g_ffi_err, sizeof g_ffi_err, \"%%s\", e); return -1; }\n");
+        sb_append(sb, "#else\n    p = GetProcAddress(g_ffi_libs[lid].h, name); if (!p) { snprintf(g_ffi_err, sizeof g_ffi_err, \"GetProcAddress failed\"); return -1; }\n#endif\n");
+        sb_append(sb, "    g_ffi_err[0] = 0;\n");
+        sb_append(sb, "    if (g_ffi_sc >= g_ffi_scap) { g_ffi_scap = g_ffi_scap ? g_ffi_scap * 2 : 32; g_ffi_syms = (void**)realloc(g_ffi_syms, sizeof(void*) * (size_t)g_ffi_scap); }\n");
+        sb_append(sb, "    int id = g_ffi_sc++; g_ffi_syms[id] = p; return (long long)id;\n}\n");
+        sb_append(sb, "static int sub_ffi_close(long long lid) {\n");
+        sb_append(sb, "    if (lid < 0 || lid >= g_ffi_lc || !g_ffi_libs[lid].open) return 0;\n");
+        sb_append(sb, "    if (!g_ffi_libs[lid].self && g_ffi_libs[lid].h) { \n#ifndef _WIN32\n        dlclose(g_ffi_libs[lid].h);\n#else\n        FreeLibrary(g_ffi_libs[lid].h);\n#endif\n    }\n");
+        sb_append(sb, "    g_ffi_libs[lid].open = 0; g_ffi_libs[lid].h = NULL; return 1;\n}\n");
+        sb_append(sb, "static void sub_ffi_invoke(long long sid, SubArray* a, int want_flt, intptr_t* out_i, double* out_f) {\n");
+        sb_append(sb, "    if (sid < 0 || sid >= g_ffi_sc || !g_ffi_syms[sid]) sub_die(\"ffi: invalid symbol handle\");\n");
+        sb_append(sb, "    void* fn = g_ffi_syms[sid]; int argc = a ? (int)a->count : 0; if (argc > 8) sub_die(\"ffi: max 8 args\");\n");
+        sb_append(sb, "    int has_flt = 0, fmask = 0; intptr_t ia[8] = {0}; double da[8] = {0.0};\n");
+        sb_append(sb, "    for (int i = 0; i < argc; i++) {\n");
+        sb_append(sb, "        int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind; long long v = a->items[i];\n");
+        sb_append(sb, "        if (k == GEN_VK_FLOAT) { has_flt = 1; fmask |= (1 << i); da[i] = sub_dbl(v); }\n");
+        sb_append(sb, "        else if (k == GEN_VK_NULL) { ia[i] = 0; }\n");
+        sb_append(sb, "        else if (k == GEN_VK_STRING) { ia[i] = (intptr_t)(v ? (const char*)(intptr_t)v : \"\"); }\n");
+        sb_append(sb, "        else { ia[i] = (intptr_t)v; da[i] = (double)v; }\n    }\n");
+        sb_append(sb, "    if (has_flt && argc > 4) sub_die(\"ffi: max 4 args when using float\");\n");
+        sb_append(sb, "#define SUB_FFI_CALL(TI, TF, ARGS) do { if (want_flt) { TF fp; memcpy(&fp, &fn, sizeof fp); *out_f = fp ARGS; } else { TI fp; memcpy(&fp, &fn, sizeof fp); *out_i = fp ARGS; } } while (0)\n");
+        sb_append(sb, "    if (!has_flt) { typedef intptr_t (*ti)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t); typedef double (*tf)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t);\n");
+        sb_append(sb, "        SUB_FFI_CALL(ti, tf, (ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7])); }\n");
+        sb_append(sb, "    else switch (fmask & 0xF) {\n");
+        sb_append(sb, "        case 0x1: { typedef intptr_t (*ti)(double,intptr_t,intptr_t,intptr_t); typedef double (*tf)(double,intptr_t,intptr_t,intptr_t); SUB_FFI_CALL(ti,tf,(da[0],ia[1],ia[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x2: { typedef intptr_t (*ti)(intptr_t,double,intptr_t,intptr_t); typedef double (*tf)(intptr_t,double,intptr_t,intptr_t); SUB_FFI_CALL(ti,tf,(ia[0],da[1],ia[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x3: { typedef intptr_t (*ti)(double,double,intptr_t,intptr_t); typedef double (*tf)(double,double,intptr_t,intptr_t); SUB_FFI_CALL(ti,tf,(da[0],da[1],ia[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x4: { typedef intptr_t (*ti)(intptr_t,intptr_t,double,intptr_t); typedef double (*tf)(intptr_t,intptr_t,double,intptr_t); SUB_FFI_CALL(ti,tf,(ia[0],ia[1],da[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x5: { typedef intptr_t (*ti)(double,intptr_t,double,intptr_t); typedef double (*tf)(double,intptr_t,double,intptr_t); SUB_FFI_CALL(ti,tf,(da[0],ia[1],da[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x6: { typedef intptr_t (*ti)(intptr_t,double,double,intptr_t); typedef double (*tf)(intptr_t,double,double,intptr_t); SUB_FFI_CALL(ti,tf,(ia[0],da[1],da[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x7: { typedef intptr_t (*ti)(double,double,double,intptr_t); typedef double (*tf)(double,double,double,intptr_t); SUB_FFI_CALL(ti,tf,(da[0],da[1],da[2],ia[3])); break; }\n");
+        sb_append(sb, "        case 0x8: { typedef intptr_t (*ti)(intptr_t,intptr_t,intptr_t,double); typedef double (*tf)(intptr_t,intptr_t,intptr_t,double); SUB_FFI_CALL(ti,tf,(ia[0],ia[1],ia[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0x9: { typedef intptr_t (*ti)(double,intptr_t,intptr_t,double); typedef double (*tf)(double,intptr_t,intptr_t,double); SUB_FFI_CALL(ti,tf,(da[0],ia[1],ia[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0xA: { typedef intptr_t (*ti)(intptr_t,double,intptr_t,double); typedef double (*tf)(intptr_t,double,intptr_t,double); SUB_FFI_CALL(ti,tf,(ia[0],da[1],ia[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0xB: { typedef intptr_t (*ti)(double,double,intptr_t,double); typedef double (*tf)(double,double,intptr_t,double); SUB_FFI_CALL(ti,tf,(da[0],da[1],ia[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0xC: { typedef intptr_t (*ti)(intptr_t,intptr_t,double,double); typedef double (*tf)(intptr_t,intptr_t,double,double); SUB_FFI_CALL(ti,tf,(ia[0],ia[1],da[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0xD: { typedef intptr_t (*ti)(double,intptr_t,double,double); typedef double (*tf)(double,intptr_t,double,double); SUB_FFI_CALL(ti,tf,(da[0],ia[1],da[2],da[3])); break; }\n");
+        sb_append(sb, "        case 0xE: { typedef intptr_t (*ti)(intptr_t,double,double,double); typedef double (*tf)(intptr_t,double,double,double); SUB_FFI_CALL(ti,tf,(ia[0],da[1],da[2],da[3])); break; }\n");
+        sb_append(sb, "        default:  { typedef intptr_t (*ti)(double,double,double,double); typedef double (*tf)(double,double,double,double); SUB_FFI_CALL(ti,tf,(da[0],da[1],da[2],da[3])); break; }\n    }\n");
+        sb_append(sb, "#undef SUB_FFI_CALL\n}\n");
+        sb_append(sb, "static inline long long sub_ffi_call_int(long long s, SubArray* a) { intptr_t r = 0; double f = 0; sub_ffi_invoke(s, a, 0, &r, &f); return (long long)r; }\n");
+        sb_append(sb, "static inline bool sub_ffi_call_bool(long long s, SubArray* a) { intptr_t r = 0; double f = 0; sub_ffi_invoke(s, a, 0, &r, &f); return r != 0; }\n");
+        sb_append(sb, "static inline double sub_ffi_call_float(long long s, SubArray* a) { intptr_t r = 0; double f = 0; sub_ffi_invoke(s, a, 1, &r, &f); return f; }\n");
+        sb_append(sb, "static inline char* sub_ffi_call_str(long long s, SubArray* a) { intptr_t r = 0; double f = 0; sub_ffi_invoke(s, a, 0, &r, &f); return sub_strdup(r ? (const char*)r : \"\"); }\n");
+        sb_append(sb, "static inline void sub_ffi_call_void(long long s, SubArray* a) { intptr_t r = 0; double f = 0; sub_ffi_invoke(s, a, 0, &r, &f); }\n");
+        sb_append(sb, "static inline long long sub_ffi_call_dyn_int(long long s, const char* rt, SubArray* a) {\n");
+        sb_append(sb, "    intptr_t r = 0; double f = 0;\n");
+        sb_append(sb, "    if (rt && (strcmp(rt, \"float\") == 0 || strcmp(rt, \"double\") == 0)) { sub_ffi_invoke(s, a, 1, &r, &f); return (long long)f; }\n");
+        sb_append(sb, "    sub_ffi_invoke(s, a, 0, &r, &f);\n");
+        sb_append(sb, "    if (rt && strcmp(rt, \"bool\") == 0) return r != 0 ? 1LL : 0LL;\n");
+        sb_append(sb, "    if (rt && strcmp(rt, \"void\") == 0) return 0LL;\n");
+        sb_append(sb, "    return (long long)r;\n}\n");
+        sb_append(sb, "static inline long long sub_ffi_alloc(long long sz) { return sz > 0 ? (long long)(intptr_t)calloc(1, (size_t)sz) : 0; }\n");
+        sb_append(sb, "static inline void sub_ffi_free(long long ptr) { if (ptr) free((void*)(intptr_t)ptr); }\n");
+        sb_append(sb, "static inline char* sub_ffi_read_str(long long ptr) { return sub_strdup(ptr ? (const char*)(intptr_t)ptr : \"\"); }\n");
+        sb_append(sb, "static inline long long sub_ffi_write_bytes(long long ptr, const char* s) { if (!ptr || !s) return 0; size_t l = strlen(s); memcpy((void*)(intptr_t)ptr, s, l + 1); return (long long)l; }\n");
+        sb_append(sb, "static inline long long sub_ffi_write_bytes_arr(long long ptr, SubArray* a) {\n");
+        sb_append(sb, "    if (!ptr || !a) return 0; unsigned char* dst = (unsigned char*)(intptr_t)ptr;\n");
+        sb_append(sb, "    for (long long i = 0; i < a->count; i++) {\n");
+        sb_append(sb, "        int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind; long long v = a->items[i];\n");
+        sb_append(sb, "        long long bv = (k == GEN_VK_FLOAT) ? (long long)sub_dbl(v) : v;\n");
+        sb_append(sb, "        dst[i] = (unsigned char)(bv & 0xFF);\n    }\n    return a->count;\n}\n\n");
+    }
     
     /* Pass 1: top-level variables at file scope. */
     globals_collect(&g_globals, ast);
@@ -2975,6 +3576,14 @@ static char* generate_c_code(ASTNode *ast) {
                 emit_c_fn_signature(sb, stmt);
                 sb_append(sb, ";\n");
                 infer_enter_function(prev_fn);
+            } else if (stmt->type == AST_FFI_DECL) {
+                for (int i = 0; i < stmt->child_count; i++) {
+                    ASTNode *fc = stmt->children[i];
+                    if (fc && fc->type == AST_FUNCTION_DECL) {
+                        emit_c_fn_signature_prefixed(sb, fc, "_sub_ffi_fn_");
+                        sb_append(sb, ";\n");
+                    }
+                }
             }
         }
         sb_append(sb, "\n");
@@ -2982,9 +3591,65 @@ static char* generate_c_code(ASTNode *ast) {
 
     /* Pass 2: Generate function declarations at file scope */
     if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
+        int ffi_seq = 0;
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
             if (stmt->type == AST_FUNCTION_DECL) {
                 generate_node(sb, stmt, 0);
+            } else if (stmt->type == AST_FFI_DECL) {
+                int lid = ffi_seq++;
+                char *esc_lib = escape_c_string_literal(stmt->value ? stmt->value : "");
+                sb_append(sb, "static void* _sub_ffi_lib_%d = NULL;\n", lid);
+                for (int i = 0; i < stmt->child_count; i++) {
+                    ASTNode *fc = stmt->children[i];
+                    if (!fc || fc->type != AST_FUNCTION_DECL || !fc->value) continue;
+                    char fn_buf[128];
+                    const char *cname = sanitize_c_identifier(fc->value, fn_buf, sizeof(fn_buf));
+                    const char *ret_t = c_ffi_sig_type(fc->data_type, 0, 1);
+                    emit_c_fn_signature_prefixed(sb, fc, "_sub_ffi_fn_");
+                    sb_append(sb, " {\n");
+                    sb_append(sb, "    static %s (*_fn)(", ret_t);
+                    if (fc->child_count == 0) sb_append(sb, "void");
+                    else {
+                        for (int p = 0; p < fc->child_count; p++) {
+                            if (p > 0) sb_append(sb, ", ");
+                            sb_append(sb, "%s", c_ffi_sig_type(fc->children[p]->data_type, 1, 0));
+                        }
+                    }
+                    sb_append(sb, ") = NULL;\n");
+                    sb_append(sb, "    if (!_fn) {\n");
+                    sb_append(sb, "        if (!_sub_ffi_lib_%d) {\n", lid);
+                    if (esc_lib[0]) {
+                        sb_append(sb, "#ifndef _WIN32\n            _sub_ffi_lib_%d = dlopen(\"%s\", RTLD_LAZY);\n", lid, esc_lib);
+                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = LoadLibraryA(\"%s\");\n#endif\n", lid, esc_lib);
+                    } else {
+                        sb_append(sb, "#ifndef _WIN32\n            _sub_ffi_lib_%d = dlopen(NULL, RTLD_LAZY);\n", lid);
+                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = NULL;\n#endif\n", lid);
+                    }
+                    sb_append(sb, "            if (!_sub_ffi_lib_%d) sub_die(\"ffi: cannot open library\");\n", lid);
+                    sb_append(sb, "        }\n");
+                    sb_append(sb, "        void* _sym = NULL;\n");
+                    sb_append(sb, "#ifndef _WIN32\n        _sym = dlsym(_sub_ffi_lib_%d, \"%s\");\n#else\n        _sym = GetProcAddress(_sub_ffi_lib_%d, \"%s\");\n#endif\n",
+                              lid, fc->value, lid, fc->value);
+                    sb_append(sb, "        if (!_sym) sub_die(\"ffi: symbol '%s' not found\");\n", fc->value);
+                    sb_append(sb, "        memcpy(&_fn, &_sym, sizeof(_fn));\n");
+                    sb_append(sb, "    }\n");
+                    if (fc->data_type == TYPE_VOID) sb_append(sb, "    _fn(");
+                    else if (fc->data_type == TYPE_STRING) sb_append(sb, "    char* _r = _fn(");
+                    else sb_append(sb, "    return _fn(");
+                    for (int p = 0; p < fc->child_count; p++) {
+                        if (p > 0) sb_append(sb, ", ");
+                        char pbuf[128];
+                        const char *pname = fc->children[p]->value
+                            ? sanitize_c_identifier(fc->children[p]->value, pbuf, sizeof(pbuf))
+                            : "arg";
+                        sb_append(sb, "%s", pname);
+                    }
+                    sb_append(sb, ");\n");
+                    if (fc->data_type == TYPE_STRING) sb_append(sb, "    return sub_strdup(_r ? _r : \"\");\n");
+                    sb_append(sb, "}\n\n");
+                    (void)cname;
+                }
+                free(esc_lib);
             }
         }
     }
@@ -2996,7 +3661,7 @@ static char* generate_c_code(ASTNode *ast) {
     
     if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
-            if (stmt->type != AST_FUNCTION_DECL) {
+            if (stmt->type != AST_FUNCTION_DECL && stmt->type != AST_FFI_DECL) {
                 generate_node(sb, stmt, 1);
             }
         }

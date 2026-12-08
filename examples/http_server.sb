@@ -1,0 +1,66 @@
+# ============================================================
+# SUB Example: Native & Interpreted HTTP/1.1 Server
+#
+# Run interpreted:
+#   ./subi examples/http_server.sb [port]
+#
+# Compile native x86-64 ELF (zero C toolchain required):
+#   ./subc examples/http_server.sb -o http_server --native
+#   ./http_server [port]
+# ============================================================
+
+import "http"
+
+let cli_args = args()
+let port = len(cli_args) > 0 ? int(cli_args[0]) : 8080
+let server_fd = tcp_listen("127.0.0.1", port)
+if server_fd < 0 {
+    println("Failed to listen on port " + str(port))
+    exit(1)
+}
+
+let actual_port = tcp_port(server_fd)
+println("SUB HTTP server listening on http://127.0.0.1:" + str(actual_port))
+
+let requests_served = 0
+let started_at = time_ms()
+let running = true
+
+while running {
+    let client_fd = tcp_accept(server_fd)
+    if client_fd < 0 {
+        continue
+    }
+
+    let req = http_read_request(client_fd)
+    if req == null {
+        tcp_close(client_fd)
+        continue
+    }
+
+    requests_served = requests_served + 1
+    let m = req.method
+    let p = req.path
+
+    if m == "GET" && p == "/" {
+        http_html_response(client_fd, 200, "<h1>SUB HTTP Server</h1><p>Running on port " + str(actual_port) + "</p>")
+    } elif m == "GET" && p == "/health" {
+        let uptime = time_ms() - started_at
+        http_json_response(client_fd, 200, "{\"status\":\"ok\",\"requests\":" + str(requests_served) + ",\"uptime_ms\":" + str(uptime) + "}")
+    } elif m == "GET" && p == "/greet" {
+        let name = http_query_get(req.query, "name", "world")
+        http_json_response(client_fd, 200, "{\"greeting\":\"Hello, " + name + "!\"}")
+    } elif m == "POST" && p == "/echo" {
+        http_json_response(client_fd, 200, "{\"method\":\"POST\",\"body\":" + (len(req.body) > 0 ? req.body : "null") + "}")
+    } elif m == "GET" && p == "/quit" {
+        http_ok(client_fd, "shutting down")
+        running = false
+    } else {
+        http_not_found(client_fd, "404 Not Found: " + m + " " + p)
+    }
+
+    tcp_close(client_fd)
+}
+
+tcp_close(server_fd)
+println("Server stopped after " + str(requests_served) + " requests.")

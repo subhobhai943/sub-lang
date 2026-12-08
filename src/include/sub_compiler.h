@@ -64,9 +64,10 @@ typedef enum {
     TOKEN_JAVASCRIPT,     // javascript
     TOKEN_RUST,           // rust
     
-    // Module System
+    // Module System & FFI
     TOKEN_IMPORT,         // import
     TOKEN_UI,             // ui
+    TOKEN_FFI,            // ffi
     
     // OOP Keywords
     TOKEN_CLASS,          // class
@@ -194,7 +195,8 @@ typedef enum {
     AST_CASE_CLAUSE,      // case clause in switch
     AST_DEFAULT_CLAUSE,   // default clause in switch
     AST_WHY_EXPR,         // why <expr>
-    AST_TX_STMT           // tx target1, target2 { ... }
+    AST_TX_STMT,          // tx target1, target2 { ... }
+    AST_FFI_DECL          // ffi { library: "...", fn ... }
 } ASTNodeType;
 
 /* AST Node Structure */
