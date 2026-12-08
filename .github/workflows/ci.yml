@@ -205,10 +205,10 @@ jobs:
           swift-version: '5.10'
         continue-on-error: true
 
-      - name: Test Rust fast-kernel crate (rust/sub_fast)
-        run: cargo test --manifest-path rust/sub_fast/Cargo.toml
+      - name: Test Rust runtime (src/runtime)
+        run: cargo test
 
-      - name: Build (with Rust fast kernels)
+      - name: Build (with Rust runtime)
         run: |
           make USE_RUST=1 all
           ./subi tests/test_fast_kernels.sb

@@ -44,25 +44,60 @@ endif
 # warnings job while the ordinary build kept working.
 CFLAGS += $(ARCH_CFLAGS) $(EXTRA_CFLAGS)
 
-# Optional Rust acceleration crate (`rust/sub_fast`, zero external crates).
-# USE_RUST=auto (default): uses Rust when `cargo` is on PATH for native builds,
-#                          otherwise falls back seamlessly to C11.
-# USE_RUST=1:              require and link rust/sub_fast/target/release/libsub_fast.a.
+# Integrated Rust runtime (`Cargo.toml` + `src/runtime/*.rs`, zero external crates).
+# USE_RUST=auto (default): links `libsub_runtime.a` whenever a matching host `cargo`/`rustc`
+#                          toolchain is installed for the target ABI/architecture;
+#                          falls back seamlessly to portable C11 otherwise.
+# USE_RUST=1:              require and link the Rust runtime (`src/runtime/*.rs`).
+#                          Pass `RUST_TARGET=<triple>` when cross-compiling with Rust.
 # USE_RUST=0:              force the portable C11 fallback.
 USE_RUST ?= auto
+RUST_TARGET ?=
 HAS_CARGO := $(shell command -v cargo 2>/dev/null)
-IS_CROSS_WIN := $(if $(findstring mingw,$(CC_TARGET)),$(if $(findstring MINGW,$(UNAME_S)),,yes),)
+RUSTC_HOST := $(shell rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+RUST_EFFECTIVE_TARGET := $(if $(RUST_TARGET),$(RUST_TARGET),$(RUSTC_HOST))
+
+# Detect whether the Rust target matches the C compiler's target arch & ABI
+# (prevents mixing e.g. x86_64 Rust with aarch64-linux-gnu-gcc, or MSVC Rust
+# with MSYS2 MINGW64 gcc on Windows runners).
+CC_IS_X64   := $(if $(filter x86_64% amd64%,$(TARGET_ARCH)),yes,)
+CC_IS_ARM64 := $(if $(filter aarch64% arm64%,$(TARGET_ARCH)),yes,)
+CC_IS_MINGW := $(if $(findstring mingw,$(CC_TARGET)),yes,)
+CC_IS_MSVC  := $(if $(findstring msvc,$(CC_TARGET)),yes,)
+RUST_IS_X64   := $(if $(filter x86_64%,$(RUST_EFFECTIVE_TARGET)),yes,)
+RUST_IS_ARM64 := $(if $(filter aarch64%,$(RUST_EFFECTIVE_TARGET)),yes,)
+RUST_IS_GNU   := $(if $(findstring -gnu,$(RUST_EFFECTIVE_TARGET)),yes,)
+RUST_IS_WIN   := $(if $(findstring windows,$(RUST_EFFECTIVE_TARGET)),yes,)
+RUST_IS_DARWIN := $(if $(findstring apple-darwin,$(RUST_EFFECTIVE_TARGET)),yes,)
+
+RUST_ARCH_MATCH := $(if $(and $(CC_IS_X64),$(RUST_IS_X64)),yes,$(if $(and $(CC_IS_ARM64),$(RUST_IS_ARM64)),yes,))
+RUST_ABI_OK := yes
+ifeq ($(CC_IS_MINGW),yes)
+    # MinGW gcc requires a windows-gnu Rust target, never windows-msvc or Linux.
+    RUST_ABI_OK := $(if $(and $(RUST_IS_WIN),$(RUST_IS_GNU)),yes,)
+else ifeq ($(IS_DARWIN),yes)
+    RUST_ABI_OK := $(if $(RUST_IS_DARWIN),yes,)
+else ifeq ($(RUST_IS_WIN),yes)
+    RUST_ABI_OK :=
+else ifeq ($(RUST_IS_DARWIN),yes)
+    RUST_ABI_OK :=
+endif
+
 ifeq ($(USE_RUST),1)
     RUST_ENABLED = yes
 else ifeq ($(USE_RUST),auto)
     ifneq ($(HAS_CARGO),)
-        ifneq ($(IS_CROSS_WIN),yes)
-            RUST_ENABLED = yes
+        ifneq ($(RUSTC_HOST),)
+            ifeq ($(RUST_ARCH_MATCH),yes)
+                ifeq ($(RUST_ABI_OK),yes)
+                    RUST_ENABLED = yes
+                endif
+            endif
         endif
     endif
 endif
 
-# Portable baseline CPU flags for Rust staticlib (never target-cpu=native).
+# Portable baseline CPU flags for Rust runtime (never target-cpu=native).
 ifneq (,$(filter x86_64% amd64%,$(TARGET_ARCH)))
     RUST_CPU_FLAGS = -C target-cpu=x86-64
 else ifneq (,$(filter aarch64% arm64%,$(TARGET_ARCH)))
@@ -71,14 +106,31 @@ else
     RUST_CPU_FLAGS =
 endif
 
-SUB_FAST_RUST_LIB = rust/sub_fast/target/release/libsub_fast.a
-SUB_FAST_RUST_SRC = rust/sub_fast/Cargo.toml rust/sub_fast/src/lib.rs rust/sub_fast/src/map.rs rust/sub_fast/src/sha256.rs
+ifeq ($(IS_DARWIN),yes)
+    ifneq (,$(filter aarch64% arm64%,$(TARGET_ARCH)))
+        RUST_ENV_PREFIX = MACOSX_DEPLOYMENT_TARGET=11.0
+    else
+        RUST_ENV_PREFIX = MACOSX_DEPLOYMENT_TARGET=10.15
+    endif
+else
+    RUST_ENV_PREFIX =
+endif
+
+ifneq ($(RUST_TARGET),)
+    CARGO_TARGET_FLAG = --target $(RUST_TARGET)
+    SUB_RUST_LIB = target/$(RUST_TARGET)/release/libsub_runtime.a
+else
+    CARGO_TARGET_FLAG =
+    SUB_RUST_LIB = target/release/libsub_runtime.a
+endif
+
+SUB_RUST_SRC = Cargo.toml src/runtime/lib.rs src/runtime/map.rs src/runtime/sha256.rs src/runtime/bytes.rs
 SUB_FAST_FALLBACK_OBJ = src/core/sub_fast_fallback.o
 
 ifeq ($(RUST_ENABLED),yes)
-    SUB_FAST_LINK = $(SUB_FAST_RUST_LIB)
+    SUB_FAST_LINK = $(SUB_RUST_LIB)
     RUST_SYS_LIBS =
-    ifneq (,$(findstring mingw,$(CC_TARGET)))
+    ifeq ($(CC_IS_MINGW),yes)
         RUST_SYS_LIBS += -lws2_32 -luserenv -lbcrypt -lntdll
     else ifeq ($(UNAME_S),Linux)
         RUST_SYS_LIBS += -ldl
@@ -149,16 +201,16 @@ endif
 
 # Default target - build all three
 all: compiler native_compiler interpreter
-	@echo "Build complete! (fast kernels: $(if $(filter yes,$(RUST_ENABLED)),Rust staticlib,portable C11))"
+	@echo "Build complete! (runtime kernels: $(if $(filter yes,$(RUST_ENABLED)),Rust src/runtime,portable C11))"
 	@echo "Compiler/Transpiler: ./$(COMPILER_TARGET)"
 	@echo "Native Compiler:     ./$(NATIVE_COMPILER_TARGET)"
 	@echo "Interpreter:         ./$(INTERP_TARGET)"
 
-$(SUB_FAST_RUST_LIB): $(SUB_FAST_RUST_SRC)
-	RUSTFLAGS="$(RUST_CPU_FLAGS) $(RUSTFLAGS)" cargo build --release --manifest-path rust/sub_fast/Cargo.toml
+$(SUB_RUST_LIB): $(SUB_RUST_SRC)
+	$(RUST_ENV_PREFIX) RUSTFLAGS="$(RUST_CPU_FLAGS) $(RUSTFLAGS)" cargo build --release $(CARGO_TARGET_FLAG)
 
 rust-test:
-	cargo test --manifest-path rust/sub_fast/Cargo.toml
+	cargo test
 
 # Main compiler/transpiler
 compiler: $(COMPILER_TARGET)
@@ -196,7 +248,7 @@ clean:
 	@rm -f $(COMPILER_TARGET) $(NATIVE_COMPILER_TARGET) $(INTERP_TARGET)
 	@rm -f sub.exe subc.exe subi.exe
 	@rm -f *.o
-	@rm -rf rust/sub_fast/target
+	@rm -rf target
 	@echo "Clean complete."
 
 # Install. The binaries go in bin/ and the standard library in

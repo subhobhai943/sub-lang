@@ -1,10 +1,11 @@
 /* ============================================================
-   SUB Fast Native Kernels (Rust C-ABI with Portable C Fallback)
+   SUB Fast Native Runtime ABI (Rust src/runtime + C11 Fallback)
 
-   Implemented in Rust under rust/sub_fast/ (libsub_fast.a) when
-   building with Rust enabled (`make USE_RUST=1` or auto-detected
-   when cargo is available), with an ABI-identical C11 fallback in
-   src/core/sub_fast_fallback.c for C-only environments.
+   Implemented in Rust in src/runtime/ (Cargo.toml at repo
+   root, built into target/release/libsub_runtime.a) whenever
+   `cargo` is available or `make USE_RUST=1` is passed, with an
+   ABI-identical C11 fallback in src/core/sub_fast_fallback.c
+   for C-only environments.
    ============================================================ */
 
 #ifndef SUB_FAST_H

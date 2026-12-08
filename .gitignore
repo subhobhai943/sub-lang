@@ -60,7 +60,6 @@ build/
 dist/
 out/
 target/
-rust/sub_fast/target/
 
 # Test outputs
 *_output.txt
@@ -78,13 +77,14 @@ test_hello.c
 *.rb
 *.java
 *.cpp
-*.rs
 *.kt
 *.swift
 # Anchored to the repo root: transpiler output lands beside the .sb file, but
-# a bare *.c / *.go would also swallow the compiler's own sources in src/.
+# a bare *.c / *.go / *.rs would also swallow the compiler's own sources in src/.
 /*.c
 /*.go
+output.rs
+test_*.rs
 !tests/*.py
 !tests/bootstrap/*.py
 !examples/*.py
