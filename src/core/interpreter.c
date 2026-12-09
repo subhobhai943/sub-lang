@@ -27,6 +27,7 @@
 #include "module.h"
 #include "sub_fast.h"
 #include "sub_tls.h"
+#include "sub_db.h"
 #include "foreign.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -4430,6 +4431,185 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             SubVal res = sub_https_request(method, url, hdrs, body, verify, ca_path);
             val_free(mv); val_free(uv); val_free(hv); val_free(bv); val_free(vv); val_free(cav);
             return res;
+        }
+
+        /* ---- Database Builtins (SQLite3 + PostgreSQL Wire v3.0) ---- */
+
+        if (fn && strcmp(fn, "db_sqlite_available") == 0) {
+            return make_bool(sub_db_sqlite_available() != 0);
+        }
+
+        if (fn && strcmp(fn, "db_sqlite_version") == 0) {
+            return make_str(sub_db_sqlite_version());
+        }
+
+        if (fn && strcmp(fn, "db_last_error") == 0) {
+            return make_str(sub_db_last_error());
+        }
+
+        if (fn && strcmp(fn, "db_open") == 0) {
+            SubVal uv = (node->child_count > 0) ? eval(node->children[0], env) : make_str(":memory:");
+            const char *u = (uv.type == VAL_STRING && uv.sv) ? uv.sv : ":memory:";
+            int h = sub_db_open(u);
+            val_free(uv);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "sqlite_open") == 0) {
+            SubVal pv = (node->child_count > 0) ? eval(node->children[0], env) : make_str(":memory:");
+            const char *p = (pv.type == VAL_STRING && pv.sv) ? pv.sv : ":memory:";
+            int h = sub_db_sqlite_open(p);
+            val_free(pv);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "pg_connect") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("pg_connect needs (conn_str)");
+                return NULL_VAL;
+            }
+            SubVal cv = eval(node->children[0], env);
+            const char *cs = (cv.type == VAL_STRING && cv.sv) ? cv.sv : "";
+            int h = sub_db_pg_connect(cs);
+            val_free(cv);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "db_close") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("db_close needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int ok = sub_db_close((int)val_as_int(hv));
+            val_free(hv);
+            return make_bool(ok != 0);
+        }
+
+        if (fn && strcmp(fn, "db_driver") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("db_driver needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            const char *drv = sub_db_driver((int)val_as_int(hv));
+            val_free(hv);
+            return make_str(drv);
+        }
+
+        if (fn && (strcmp(fn, "db_exec") == 0 || strcmp(fn, "db_query") == 0)) {
+            int is_query = (strcmp(fn, "db_query") == 0);
+            if (node->child_count < 2) {
+                runtime_error("%s needs (handle, sql [, params])", fn);
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal pv = (node->child_count > 2) ? eval(node->children[2], env) : NULL_VAL;
+            int handle = (int)val_as_int(hv);
+            const char *sql = (sv.type == VAL_STRING && sv.sv) ? sv.sv : "";
+
+            SubDbVal *db_params = NULL;
+            SubVal *tmp_strs = NULL;
+            int pcount = 0;
+            if (pv.type == VAL_ARRAY && pv.arr && pv.arr->count > 0) {
+                pcount = pv.arr->count;
+                db_params = (SubDbVal *)calloc((size_t)pcount, sizeof(SubDbVal));
+                tmp_strs = (SubVal *)calloc((size_t)pcount, sizeof(SubVal));
+                for (int i = 0; i < pcount; i++) {
+                    SubVal item = pv.arr->items[i];
+                    if (item.type == VAL_NULL) {
+                        db_params[i].kind = SUB_DB_NULL;
+                    } else if (item.type == VAL_INT) {
+                        db_params[i].kind = SUB_DB_INT;
+                        db_params[i].iv = item.iv;
+                    } else if (item.type == VAL_FLOAT) {
+                        db_params[i].kind = SUB_DB_FLOAT;
+                        db_params[i].fv = item.fv;
+                    } else if (item.type == VAL_BOOL) {
+                        db_params[i].kind = SUB_DB_BOOL;
+                        db_params[i].bv = item.bv ? 1 : 0;
+                    } else if (item.type == VAL_STRING) {
+                        db_params[i].kind = SUB_DB_STRING;
+                        db_params[i].sv = item.sv ? item.sv : (char *)"";
+                    } else {
+                        tmp_strs[i] = val_to_str(item);
+                        db_params[i].kind = SUB_DB_STRING;
+                        db_params[i].sv = tmp_strs[i].sv ? tmp_strs[i].sv : (char *)"";
+                    }
+                }
+            }
+
+            SubVal result = NULL_VAL;
+            if (is_query) {
+                SubDbResult *res = sub_db_query(handle, sql, db_params, pcount);
+                if (res) {
+                    result = make_array_val();
+                    for (int r = 0; r < res->row_count; r++) {
+                        SubVal row = make_object_val();
+                        for (int c = 0; c < res->col_count; c++) {
+                            const char *cname = res->col_names[c] ? res->col_names[c] : "";
+                            SubDbVal v = res->rows[r][c];
+                            if (v.kind == SUB_DB_NULL) object_set(row.obj, cname, NULL_VAL);
+                            else if (v.kind == SUB_DB_INT) object_set(row.obj, cname, make_int(v.iv));
+                            else if (v.kind == SUB_DB_FLOAT) object_set(row.obj, cname, make_float(v.fv));
+                            else if (v.kind == SUB_DB_BOOL) object_set(row.obj, cname, make_bool(v.bv));
+                            else object_set(row.obj, cname, make_str(v.sv ? v.sv : ""));
+                        }
+                        array_push(result.arr, row);
+                    }
+                    sub_db_result_free(res);
+                }
+            } else {
+                SubDbExecInfo info;
+                sub_db_exec(handle, sql, db_params, pcount, &info);
+                result = make_object_val();
+                object_set(result.obj, "ok", make_bool(info.ok));
+                object_set(result.obj, "rows_affected", make_int(info.rows_affected));
+                object_set(result.obj, "last_insert_id", make_int(info.last_insert_id));
+                object_set(result.obj, "error", make_str(info.error));
+            }
+
+            if (tmp_strs) {
+                for (int i = 0; i < pcount; i++) val_free(tmp_strs[i]);
+                free(tmp_strs);
+            }
+            free(db_params);
+            val_free(hv); val_free(sv); val_free(pv);
+            return result;
+        }
+
+        if (fn && strcmp(fn, "db_begin") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("db_begin needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int ok = sub_db_begin((int)val_as_int(hv));
+            val_free(hv);
+            return make_bool(ok != 0);
+        }
+
+        if (fn && strcmp(fn, "db_commit") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("db_commit needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int ok = sub_db_commit((int)val_as_int(hv));
+            val_free(hv);
+            return make_bool(ok != 0);
+        }
+
+        if (fn && strcmp(fn, "db_rollback") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("db_rollback needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int ok = sub_db_rollback((int)val_as_int(hv));
+            val_free(hv);
+            return make_bool(ok != 0);
         }
 
         if (fn && strcmp(fn, "time_ms") == 0) {

@@ -592,6 +592,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "tls_port") == 0 ||
                                 strcmp(fn_name, "https_send_response") == 0 ||
                                 strcmp(fn_name, "https_respond") == 0 ||
+                                strcmp(fn_name, "db_open") == 0 ||
+                                strcmp(fn_name, "sqlite_open") == 0 ||
+                                strcmp(fn_name, "pg_connect") == 0 ||
                                 strcmp(fn_name, "time_ms") == 0 ||
                                 strcmp(fn_name, "ffi_open") == 0 ||
                                 strcmp(fn_name, "ffi_sym") == 0 ||
@@ -628,6 +631,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "tls_last_error") == 0 ||
                                 strcmp(fn_name, "tls_read") == 0 ||
                                 strcmp(fn_name, "tls_peer") == 0 ||
+                                strcmp(fn_name, "db_sqlite_version") == 0 ||
+                                strcmp(fn_name, "db_last_error") == 0 ||
+                                strcmp(fn_name, "db_driver") == 0 ||
                                 strcmp(fn_name, "fingerprint") == 0 ||
                                 strcmp(fn_name, "foreign_type") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
@@ -648,6 +654,11 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "tcp_close") == 0 ||
                                 strcmp(fn_name, "tls_available") == 0 ||
                                 strcmp(fn_name, "tls_close") == 0 ||
+                                strcmp(fn_name, "db_sqlite_available") == 0 ||
+                                strcmp(fn_name, "db_close") == 0 ||
+                                strcmp(fn_name, "db_begin") == 0 ||
+                                strcmp(fn_name, "db_commit") == 0 ||
+                                strcmp(fn_name, "db_rollback") == 0 ||
                                 strcmp(fn_name, "ffi_close") == 0 ||
                                 strcmp(fn_name, "foreign_install") == 0 ||
                                 strcmp(fn_name, "foreign_bind") == 0 ||
@@ -674,7 +685,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "matmul") == 0 ||
                                 strcmp(fn_name, "diff") == 0 ||
                                 strcmp(fn_name, "guards") == 0 ||
-                                strcmp(fn_name, "history") == 0)) {
+                                strcmp(fn_name, "history") == 0 ||
+                                strcmp(fn_name, "db_query") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_ARRAY;
@@ -724,7 +736,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "http_read_request") == 0 ||
                                 strcmp(fn_name, "tls_info") == 0 ||
                                 strcmp(fn_name, "https_read_request") == 0 ||
-                                strcmp(fn_name, "https_request") == 0)) {
+                                strcmp(fn_name, "https_request") == 0 ||
+                                strcmp(fn_name, "db_exec") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_OBJECT;

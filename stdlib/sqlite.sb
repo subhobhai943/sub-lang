@@ -1,0 +1,67 @@
+# ============================================================
+# SUB Standard Library - sqlite
+#
+#   import "sqlite"
+#
+# Ergonomic SQLite3 helpers backed by dynamically loaded libsqlite3.
+# Compatible with both the interpreter (subi) and compiled C backend (subc).
+# ============================================================
+
+import "db"
+
+fn sqlite_available(): bool {
+    return db_sqlite_available()
+}
+
+fn sqlite_version(): string {
+    return db_sqlite_version()
+}
+
+fn sqlite_memory(): int {
+    return sqlite_open(":memory:")
+}
+
+fn sqlite_close(handle: int): bool {
+    return db_close(handle)
+}
+
+fn sqlite_exec(handle: int, sql: string) {
+    return db_exec(handle, sql)
+}
+
+fn sqlite_exec_params(handle: int, sql: string, params) {
+    return db_exec(handle, sql, params)
+}
+
+fn sqlite_query(handle: int, sql: string) {
+    return db_query(handle, sql)
+}
+
+fn sqlite_query_params(handle: int, sql: string, params) {
+    return db_query(handle, sql, params)
+}
+
+fn sqlite_query_one(handle: int, sql: string, params) {
+    return db_query_one_params(handle, sql, params)
+}
+
+fn sqlite_begin(handle: int): bool {
+    return db_begin(handle)
+}
+
+fn sqlite_commit(handle: int): bool {
+    return db_commit(handle)
+}
+
+fn sqlite_rollback(handle: int): bool {
+    return db_rollback(handle)
+}
+
+fn sqlite_enable_wal(handle: int): bool {
+    let rows = db_query(handle, "PRAGMA journal_mode = WAL;")
+    return rows != null
+}
+
+fn sqlite_tables(handle: int) {
+    return db_query(handle, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+}

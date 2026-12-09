@@ -8,6 +8,7 @@
 #include "sub_compiler.h"
 #include "codegen_infer.h"
 #include "codegen_globals.h"
+#include "codegen_db.h"
 #include "windows_compat.h"
 #include <stdarg.h>
 
@@ -65,6 +66,24 @@ static void sb_append(StringBuilder *sb, const char *fmt, ...) {
     vsnprintf(sb->buffer + sb->size, (size_t)needed + 1, fmt, args);
     sb->size += (size_t)needed;
     va_end(args);
+}
+
+static void sb_append_raw(void *ctx, const char *s) {
+    StringBuilder *sb = (StringBuilder *)ctx;
+    if (!sb || !s) return;
+    size_t len = strlen(s);
+    if (len == 0) return;
+    while (sb->size + len + 1 > sb->capacity) {
+        size_t new_cap = sb->capacity * 2;
+        if (new_cap <= sb->capacity) return;
+        char *nb = realloc(sb->buffer, new_cap);
+        if (!nb) return;
+        sb->buffer = nb;
+        sb->capacity = new_cap;
+    }
+    memcpy(sb->buffer + sb->size, s, len);
+    sb->size += len;
+    sb->buffer[sb->size] = '\0';
 }
 
 static char* sb_to_string(StringBuilder *sb) {
@@ -1859,6 +1878,72 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         sb_append(sb, "NULL");
                     }
                     sb_append(sb, ")");
+                } else if (strcmp(fn, "db_sqlite_available") == 0) {
+                    sb_append(sb, "(sub_db_sqlite_available() != 0)");
+                } else if (strcmp(fn, "db_sqlite_version") == 0) {
+                    sb_append(sb, "sub_db_sqlite_version()");
+                } else if (strcmp(fn, "db_last_error") == 0) {
+                    sb_append(sb, "sub_strdup(sub_db_last_error())");
+                } else if (strcmp(fn, "db_open") == 0) {
+                    sb_append(sb, "sub_db_open((const char*)(");
+                    if (node->child_count > 0 && !expr_is_null_literal(node->children[0])) generate_expression(sb, node->children[0]); else sb_append(sb, "\":memory:\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "sqlite_open") == 0) {
+                    sb_append(sb, "sub_db_sqlite_open((const char*)(");
+                    if (node->child_count > 0 && !expr_is_null_literal(node->children[0])) generate_expression(sb, node->children[0]); else sb_append(sb, "\":memory:\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "pg_connect") == 0) {
+                    sb_append(sb, "sub_db_pg_connect((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "db_close") == 0) {
+                    sb_append(sb, "(sub_db_close((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, ")) != 0)");
+                } else if (strcmp(fn, "db_driver") == 0) {
+                    sb_append(sb, "sub_db_driver((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "db_exec") == 0) {
+                    sb_append(sb, "sub_db_exec((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) {
+                        sb_append(sb, "(SubArray*)(");
+                        generate_expression(sb, node->children[2]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "db_query") == 0) {
+                    sb_append(sb, "sub_db_query((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) {
+                        sb_append(sb, "(SubArray*)(");
+                        generate_expression(sb, node->children[2]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "db_begin") == 0) {
+                    sb_append(sb, "(sub_db_tx((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), \"BEGIN\") != 0)");
+                } else if (strcmp(fn, "db_commit") == 0) {
+                    sb_append(sb, "(sub_db_tx((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), \"COMMIT\") != 0)");
+                } else if (strcmp(fn, "db_rollback") == 0) {
+                    sb_append(sb, "(sub_db_tx((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), \"ROLLBACK\") != 0)");
                 } else if (strcmp(fn, "time_ms") == 0) {
                     sb_append(sb, "sub_time_ms()");
                 } else if (strcmp(fn, "sleep_ms") == 0) {
@@ -2706,6 +2791,32 @@ static bool ast_uses_tls_builtin(ASTNode *n) {
     } else if (n->body) {
         for (ASTNode *s = n->body; s; s = s->next)
             if (ast_uses_tls_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool ast_uses_db_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "db_sqlite_available") || !strcmp(n->value, "db_sqlite_version") ||
+         !strcmp(n->value, "db_last_error") || !strcmp(n->value, "db_open") ||
+         !strcmp(n->value, "sqlite_open") || !strcmp(n->value, "pg_connect") ||
+         !strcmp(n->value, "db_close") || !strcmp(n->value, "db_driver") ||
+         !strcmp(n->value, "db_exec") || !strcmp(n->value, "db_query") ||
+         !strcmp(n->value, "db_begin") || !strcmp(n->value, "db_commit") ||
+         !strcmp(n->value, "db_rollback")))
+        return true;
+    if (ast_uses_db_builtin(n->left) || ast_uses_db_builtin(n->right) ||
+        ast_uses_db_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_db_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_db_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_db_builtin(s)) return true;
     }
     return false;
 }
@@ -3629,7 +3740,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "#endif\n\n");
     }
 
-    if (ast_uses_tls_builtin(ast)) {
+    if (ast_uses_tls_builtin(ast) || ast_uses_db_builtin(ast)) {
         sb_append(sb, "static char g_tls_err[512] = \"\";\n");
         sb_append(sb, "static void sub_tls_set_err(const char* m) { snprintf(g_tls_err, sizeof g_tls_err, \"%%s\", m ? m : \"\"); }\n");
         sb_append(sb, "static size_t sub_tls_san(const char* s, char* d, size_t cap) {\n");
@@ -3715,22 +3826,25 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    sub_tls_tmo(cfd); int id=sub_tls_slot(); if (id<0){ close(cfd); return -1; }\n");
         sb_append(sb, "    void* s=g_ssl.ssl_new(g_tls[sid].ctx); if(!s||g_ssl.set_fd(s,cfd)!=1||g_ssl.ssl_acc(s)!=1){ sub_tls_ossl_err(\"tls_accept\"); if(s)g_ssl.ssl_free(s); close(cfd); return -1; }\n");
         sb_append(sb, "    g_tls[id]=(SubTlsSlot){2,cfd,0,g_tls[sid].ctx,s}; return id;\n}\n");
+        sb_append(sb, "static long long sub_tls_wrap_fd(int fd, const char* h, int ver, const char* ca) {\n");
+        sb_append(sb, "    if (!sub_tls_load()||fd<0) return -1; sub_tls_sigp(); int id=sub_tls_slot(); if (id<0) return -1;\n");
+        sb_append(sb, "    void* ctx=g_ssl.ctx_new(g_ssl.cli_m()); if(!ctx) return -1;\n");
+        sb_append(sb, "    if (g_ssl.ctx_ctrl) g_ssl.ctx_ctrl(ctx,123,0x0303,NULL);\n");
+        sb_append(sb, "    if (ver) { if (ca&&*ca) { if(!g_ssl.load_ca||g_ssl.load_ca(ctx,ca,NULL)!=1){ g_ssl.ctx_free(ctx); return -1; } } else if(g_ssl.def_ca) g_ssl.def_ca(ctx); if(g_ssl.set_ver) g_ssl.set_ver(ctx,1,NULL); }\n");
+        sb_append(sb, "    else if (g_ssl.set_ver) g_ssl.set_ver(ctx,0,NULL);\n");
+        sb_append(sb, "    void* s=g_ssl.ssl_new(ctx); if(!s){ g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    struct in_addr a4; struct in6_addr a6; int is_ip=(!h||!*h)?1:(inet_pton(AF_INET,h,&a4)==1||inet_pton(AF_INET6,h,&a6)==1);\n");
+        sb_append(sb, "    if (h && *h && !is_ip && g_ssl.ssl_ctrl) g_ssl.ssl_ctrl(s,55,0,(void*)h);\n");
+        sb_append(sb, "    if (ver && h && *h) { if(is_ip && g_ssl.get_param && g_ssl.vp_ip) { void* pm=g_ssl.get_param(s); if(pm) g_ssl.vp_ip(pm,h); }\n");
+        sb_append(sb, "               else if(!is_ip && g_ssl.set1_host) g_ssl.set1_host(s,h); }\n");
+        sb_append(sb, "    if (g_ssl.set_fd(s,fd)!=1||g_ssl.ssl_con(s)!=1||(ver && g_ssl.ver_res && g_ssl.ver_res(s)!=0)) { sub_tls_ossl_err(\"tls_connect\"); g_ssl.ssl_free(s); g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    g_tls[id]=(SubTlsSlot){2,fd,1,ctx,s}; return id;\n}\n");
         sb_append(sb, "static long long sub_tls_connect(const char* h, int p, int ver, const char* ca) {\n");
         sb_append(sb, "    if (!sub_tls_load()||!h||!*h||p<=0||p>65535) return -1; sub_tls_sigp();\n");
-        sb_append(sb, "    int id=sub_tls_slot(); if (id<0) return -1; struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,0)!=0) return -1;\n");
+        sb_append(sb, "    struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,0)!=0) return -1;\n");
         sb_append(sb, "    int fd=socket(AF_INET,SOCK_STREAM,0); if (fd<0) return -1; sub_tls_tmo(fd);\n");
         sb_append(sb, "    for(;;){ if(connect(fd,(struct sockaddr*)&sa,sizeof sa)==0)break; if(errno==EINTR)continue; close(fd); return -1; }\n");
-        sb_append(sb, "    void* ctx=g_ssl.ctx_new(g_ssl.cli_m()); if(!ctx){ close(fd); return -1; }\n");
-        sb_append(sb, "    if (g_ssl.ctx_ctrl) g_ssl.ctx_ctrl(ctx,123,0x0303,NULL);\n");
-        sb_append(sb, "    if (ver) { if (ca&&*ca) { if(!g_ssl.load_ca||g_ssl.load_ca(ctx,ca,NULL)!=1){ g_ssl.ctx_free(ctx); close(fd); return -1; } } else if(g_ssl.def_ca) g_ssl.def_ca(ctx); if(g_ssl.set_ver) g_ssl.set_ver(ctx,1,NULL); }\n");
-        sb_append(sb, "    else if (g_ssl.set_ver) g_ssl.set_ver(ctx,0,NULL);\n");
-        sb_append(sb, "    void* s=g_ssl.ssl_new(ctx); if(!s){ g_ssl.ctx_free(ctx); close(fd); return -1; }\n");
-        sb_append(sb, "    struct in_addr a4; struct in6_addr a6; int is_ip=(inet_pton(AF_INET,h,&a4)==1||inet_pton(AF_INET6,h,&a6)==1);\n");
-        sb_append(sb, "    if (!is_ip && g_ssl.ssl_ctrl) g_ssl.ssl_ctrl(s,55,0,(void*)h);\n");
-        sb_append(sb, "    if (ver) { if(is_ip && g_ssl.get_param && g_ssl.vp_ip) { void* pm=g_ssl.get_param(s); if(pm) g_ssl.vp_ip(pm,h); }\n");
-        sb_append(sb, "               else if(!is_ip && g_ssl.set1_host) g_ssl.set1_host(s,h); }\n");
-        sb_append(sb, "    if (g_ssl.set_fd(s,fd)!=1||g_ssl.ssl_con(s)!=1||(ver && g_ssl.ver_res && g_ssl.ver_res(s)!=0)) { sub_tls_ossl_err(\"tls_connect\"); g_ssl.ssl_free(s); g_ssl.ctx_free(ctx); close(fd); return -1; }\n");
-        sb_append(sb, "    g_tls[id]=(SubTlsSlot){2,fd,1,ctx,s}; return id;\n}\n");
+        sb_append(sb, "    long long id=sub_tls_wrap_fd(fd,h,ver,ca); if(id<1){ close(fd); return -1; } return id;\n}\n");
         sb_append(sb, "static long long sub_tls_read_raw(int id, char* b, size_t m) {\n");
         sb_append(sb, "    if (id<1||id>=1024||g_tls[id].kind!=2||!g_tls[id].ssl||!b||!m) return -1;\n");
         sb_append(sb, "    int tr=(m>0x7fffffffULL)?0x7fffffff:(int)m;\n");
@@ -3890,6 +4004,10 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "static inline long long sub_https_respond(int id,int s,SubObject* h,const char* b){(void)id;(void)s;(void)h;(void)b;return -1;}\n");
         sb_append(sb, "static inline SubObject* sub_https_request(const char* m,const char* u,SubObject* h,const char* b,int v,const char* a){(void)m;(void)u;(void)h;(void)b;(void)v;(void)a;return NULL;}\n");
         sb_append(sb, "#endif\n\n");
+    }
+
+    if (ast_uses_db_builtin(ast)) {
+        codegen_emit_db_runtime(sb_append_raw, sb);
     }
 
     if (ast_uses_ffi_builtin(ast)) {

@@ -2022,7 +2022,14 @@ static void gen_call(ASTNode *n) {
         !strcmp(fn, "tls_close") || !strcmp(fn, "tls_port") ||
         !strcmp(fn, "tls_peer") || !strcmp(fn, "tls_info") ||
         !strcmp(fn, "https_read_request") || !strcmp(fn, "https_send_response") ||
-        !strcmp(fn, "https_respond") || !strcmp(fn, "https_request")) {
+        !strcmp(fn, "https_respond") || !strcmp(fn, "https_request") ||
+        !strcmp(fn, "db_sqlite_available") || !strcmp(fn, "db_sqlite_version") ||
+        !strcmp(fn, "db_last_error") || !strcmp(fn, "db_open") ||
+        !strcmp(fn, "sqlite_open") || !strcmp(fn, "pg_connect") ||
+        !strcmp(fn, "db_close") || !strcmp(fn, "db_driver") ||
+        !strcmp(fn, "db_exec") || !strcmp(fn, "db_query") ||
+        !strcmp(fn, "db_begin") || !strcmp(fn, "db_commit") ||
+        !strcmp(fn, "db_rollback")) {
         nc_fail(C, "%s requires dynamic linking (C backend)", fn);
         return;
     }

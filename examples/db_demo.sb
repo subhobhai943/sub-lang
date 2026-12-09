@@ -1,0 +1,47 @@
+# ============================================================
+# SUB Language - Database Demo (SQLite3 + Parameterized SQL)
+# Run: ./subi examples/db_demo.sb  OR  ./subc examples/db_demo.sb -o db_demo && ./db_demo
+# ============================================================
+
+import "sqlite"
+
+println("SQLite available: " + str(sqlite_available()) + " (v" + sqlite_version() + ")")
+
+let db = sqlite_memory()
+if db < 1 {
+    println("Failed to open database: " + db_last_error())
+    exit(1)
+}
+
+let ddl = sqlite_exec(db, "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, balance REAL NOT NULL, active INTEGER NOT NULL, note TEXT);")
+if !ddl["ok"] {
+    println("DDL error: " + ddl["error"])
+    exit(1)
+}
+
+# Safe parameterized inserts (immune to SQL injection)
+let r1 = sqlite_exec_params(db, "INSERT INTO users (name, balance, active, note) VALUES (?, ?, ?, ?);", ["Alice", 125.50, true, "Founder"])
+let r2 = sqlite_exec_params(db, "INSERT INTO users (name, balance, active, note) VALUES (?, ?, ?, ?);", ["Bob", 42.25, true, null])
+println("Inserted Alice id=" + str(r1["last_insert_id"]) + ", Bob id=" + str(r2["last_insert_id"]))
+
+# Transaction with commit
+sqlite_begin(db)
+sqlite_exec_params(db, "UPDATE users SET balance = balance - ? WHERE name = ?;", [25.50, "Alice"])
+sqlite_exec_params(db, "UPDATE users SET balance = balance + ? WHERE name = ?;", [25.50, "Bob"])
+sqlite_commit(db)
+
+# Transaction with rollback
+sqlite_begin(db)
+sqlite_exec_params(db, "DELETE FROM users WHERE name = ?;", ["Bob"])
+sqlite_rollback(db)
+
+# Parameterized SELECT query
+let rows = sqlite_query_params(db, "SELECT id, name, balance, note FROM users WHERE active = ? ORDER BY id;", [1])
+let i = 0
+while i < len(rows) {
+    let u = rows[i]
+    println("User #" + str(u["id"]) + ": " + str(u["name"]) + " balance=" + str(u["balance"]))
+    i = i + 1
+}
+
+sqlite_close(db)

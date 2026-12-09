@@ -1,0 +1,61 @@
+# ============================================================
+# SUB Standard Library - db
+#
+#   import "db"
+#
+# Unified relational database helpers for SQLite3 and PostgreSQL
+# (Wire Protocol v3.0 over TCP / TLS 1.2+ with SCRAM-SHA-256).
+# Compatible with both the interpreter (subi) and compiled C backend (subc).
+# ============================================================
+
+fn db_is_open(handle: int): bool {
+    return handle >= 1 && len(db_driver(handle)) > 0
+}
+
+fn db_execute(handle: int, sql: string) {
+    return db_exec(handle, sql)
+}
+
+fn db_execute_params(handle: int, sql: string, params) {
+    return db_exec(handle, sql, params)
+}
+
+fn db_query_all(handle: int, sql: string) {
+    return db_query(handle, sql)
+}
+
+fn db_query_params(handle: int, sql: string, params) {
+    return db_query(handle, sql, params)
+}
+
+fn db_query_one(handle: int, sql: string) {
+    let rows = db_query(handle, sql)
+    if rows == null || len(rows) == 0 {
+        return null
+    }
+    return rows[0]
+}
+
+fn db_query_one_params(handle: int, sql: string, params) {
+    let rows = db_query(handle, sql, params)
+    if rows == null || len(rows) == 0 {
+        return null
+    }
+    return rows[0]
+}
+
+fn db_scalar_int(handle: int, sql: string, col: string): int {
+    let row = db_query_one(handle, sql)
+    if row == null {
+        return 0
+    }
+    return int(row[col])
+}
+
+fn db_scalar_str(handle: int, sql: string, col: string): string {
+    let row = db_query_one(handle, sql)
+    if row == null {
+        return ""
+    }
+    return str(row[col])
+}

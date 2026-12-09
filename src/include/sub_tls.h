@@ -45,6 +45,12 @@ int sub_tls_accept(int server_handle);
  * Returns a positive client TLS handle (>= 1) or -1 on error. */
 int sub_tls_connect(const char *host, int port, int verify, const char *ca_path);
 
+/* Upgrade an already-connected TCP client file descriptor (e.g., PostgreSQL
+ * SSLRequest / STARTTLS) to TLS 1.2+. Takes ownership of fd on success
+ * (sub_tls_close will close it); on failure, leaves fd open for the caller.
+ * Returns a positive client TLS handle (>= 1) or -1 on error. */
+int sub_tls_wrap_client_fd(int fd, const char *host, int verify, const char *ca_path);
+
 /* Read up to max_bytes decrypted bytes into buf. Returns >0 bytes read,
  * 0 on clean EOF/close_notify, or -1 on error. */
 long long sub_tls_read(int handle, char *buf, size_t max_bytes);

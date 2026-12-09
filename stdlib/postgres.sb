@@ -1,0 +1,53 @@
+# ============================================================
+# SUB Standard Library - postgres
+#
+#   import "postgres"
+#
+# Native PostgreSQL Wire Protocol v3.0 client helpers over TCP
+# and TLS 1.2/1.3 (SSLRequest) with Cleartext, MD5, and SCRAM-SHA-256
+# authentication and Extended Query Protocol ($1, $2, ...) parameters.
+# Compatible with both the interpreter (subi) and compiled C backend (subc).
+# ============================================================
+
+import "db"
+
+fn pg_close(handle: int): bool {
+    return db_close(handle)
+}
+
+fn pg_exec(handle: int, sql: string) {
+    return db_exec(handle, sql)
+}
+
+fn pg_exec_params(handle: int, sql: string, params) {
+    return db_exec(handle, sql, params)
+}
+
+fn pg_query(handle: int, sql: string) {
+    return db_query(handle, sql)
+}
+
+fn pg_query_params(handle: int, sql: string, params) {
+    return db_query(handle, sql, params)
+}
+
+fn pg_query_one(handle: int, sql: string, params) {
+    return db_query_one_params(handle, sql, params)
+}
+
+fn pg_begin(handle: int): bool {
+    return db_begin(handle)
+}
+
+fn pg_commit(handle: int): bool {
+    return db_commit(handle)
+}
+
+fn pg_rollback(handle: int): bool {
+    return db_rollback(handle)
+}
+
+fn pg_ping(handle: int): bool {
+    let rows = db_query(handle, "SELECT 1 AS ok")
+    return rows != null && len(rows) == 1
+}

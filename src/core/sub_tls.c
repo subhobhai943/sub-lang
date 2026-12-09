@@ -499,6 +499,110 @@ int sub_tls_accept(int server_handle) {
     return slot_id;
 }
 
+int sub_tls_wrap_client_fd(int fd, const char *host, int verify, const char *ca_path) {
+    if (!tls_load_openssl()) return -1;
+    if (fd < 0) {
+        tls_set_err("tls_wrap: invalid file descriptor");
+        return -1;
+    }
+
+    tls_ignore_sigpipe_once();
+
+    int slot_id = tls_alloc_slot();
+    if (slot_id < 0) return -1;
+
+    void *ctx = g_ossl.SSL_CTX_new(g_ossl.TLS_client_method());
+    if (!ctx) {
+        tls_set_ossl_err("tls_connect: SSL_CTX_new failed");
+        return -1;
+    }
+
+    /* Enforce TLS 1.2+ minimum on client connections as well */
+    if (g_ossl.SSL_CTX_ctrl) {
+        g_ossl.SSL_CTX_ctrl(ctx, SUB_SSL_CTRL_SET_MIN_PROTO, SUB_TLS1_2_VERSION, NULL);
+    }
+
+    if (verify) {
+        if (ca_path && *ca_path) {
+            if (!g_ossl.SSL_CTX_load_verify_locations ||
+                g_ossl.SSL_CTX_load_verify_locations(ctx, ca_path, NULL) != 1) {
+                tls_set_ossl_err("tls_connect: failed to load CA bundle");
+                g_ossl.SSL_CTX_free(ctx);
+                return -1;
+            }
+        } else if (g_ossl.SSL_CTX_set_default_verify_paths) {
+            g_ossl.SSL_CTX_set_default_verify_paths(ctx);
+        }
+        if (g_ossl.SSL_CTX_set_verify) {
+            g_ossl.SSL_CTX_set_verify(ctx, SUB_SSL_VERIFY_PEER, NULL);
+        }
+    } else if (g_ossl.SSL_CTX_set_verify) {
+        g_ossl.SSL_CTX_set_verify(ctx, SUB_SSL_VERIFY_NONE, NULL);
+    }
+
+    void *ssl = g_ossl.SSL_new(ctx);
+    if (!ssl) {
+        tls_set_ossl_err("tls_connect: SSL_new failed");
+        g_ossl.SSL_CTX_free(ctx);
+        return -1;
+    }
+
+    /* Set SNI for DNS hostnames (not IP literals per RFC 6066) */
+    int is_ip = (host && *host) ? tls_is_ip_literal(host) : 1;
+    if (host && *host && !is_ip && g_ossl.SSL_ctrl) {
+        g_ossl.SSL_ctrl(ssl, SUB_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                        SUB_TLSEXT_NAMETYPE_HOST_NAME, (void *)host);
+    }
+
+    /* Enforce hostname / IP verification against peer certificate SAN/CN */
+    if (verify && host && *host) {
+        if (is_ip && g_ossl.SSL_get0_param && g_ossl.X509_VERIFY_PARAM_set1_ip_asc) {
+            void *param = g_ossl.SSL_get0_param(ssl);
+            if (param) g_ossl.X509_VERIFY_PARAM_set1_ip_asc(param, host);
+        } else if (!is_ip && g_ossl.SSL_set1_host) {
+            g_ossl.SSL_set1_host(ssl, host);
+        } else if (!is_ip && g_ossl.SSL_get0_param && g_ossl.X509_VERIFY_PARAM_set1_host) {
+            void *param = g_ossl.SSL_get0_param(ssl);
+            if (param) g_ossl.X509_VERIFY_PARAM_set1_host(param, host, strlen(host));
+        }
+    }
+
+    if (g_ossl.SSL_set_fd(ssl, fd) != 1) {
+        tls_set_ossl_err("tls_connect: SSL_set_fd failed");
+        g_ossl.SSL_free(ssl);
+        g_ossl.SSL_CTX_free(ctx);
+        return -1;
+    }
+
+    int rc = g_ossl.SSL_connect(ssl);
+    if (rc != 1) {
+        tls_set_ossl_err("tls_connect: TLS handshake/verification failed");
+        g_ossl.SSL_free(ssl);
+        g_ossl.SSL_CTX_free(ctx);
+        return -1;
+    }
+
+    if (verify && g_ossl.SSL_get_verify_result) {
+        long vr = g_ossl.SSL_get_verify_result(ssl);
+        if (vr != 0) {
+            snprintf(g_tls_err, sizeof(g_tls_err),
+                     "tls_connect: peer certificate verification failed (code %ld)", vr);
+            g_ossl.SSL_shutdown(ssl);
+            g_ossl.SSL_free(ssl);
+            g_ossl.SSL_CTX_free(ctx);
+            return -1;
+        }
+    }
+
+    g_tls_slots[slot_id].kind = TLS_SLOT_CLIENT;
+    g_tls_slots[slot_id].fd = fd;
+    g_tls_slots[slot_id].ctx = ctx;
+    g_tls_slots[slot_id].ssl = ssl;
+    g_tls_slots[slot_id].owns_ctx = 1;
+    tls_set_err("");
+    return slot_id;
+}
+
 int sub_tls_connect(const char *host, int port, int verify, const char *ca_path) {
     if (!tls_load_openssl()) return -1;
     if (!host || !*host || port <= 0 || port > 65535) {
@@ -507,9 +611,6 @@ int sub_tls_connect(const char *host, int port, int verify, const char *ca_path)
     }
 
     tls_ignore_sigpipe_once();
-
-    int slot_id = tls_alloc_slot();
-    if (slot_id < 0) return -1;
 
     struct sockaddr_in addr;
     if (tls_resolve_ipv4(host, port, &addr, 0) != 0) {
@@ -532,101 +633,11 @@ int sub_tls_connect(const char *host, int port, int verify, const char *ca_path)
         return -1;
     }
 
-    void *ctx = g_ossl.SSL_CTX_new(g_ossl.TLS_client_method());
-    if (!ctx) {
-        tls_set_ossl_err("tls_connect: SSL_CTX_new failed");
+    int slot_id = sub_tls_wrap_client_fd(fd, host, verify, ca_path);
+    if (slot_id < 0) {
         tls_close_fd(fd);
         return -1;
     }
-
-    /* Enforce TLS 1.2+ minimum on client connections as well */
-    if (g_ossl.SSL_CTX_ctrl) {
-        g_ossl.SSL_CTX_ctrl(ctx, SUB_SSL_CTRL_SET_MIN_PROTO, SUB_TLS1_2_VERSION, NULL);
-    }
-
-    if (verify) {
-        if (ca_path && *ca_path) {
-            if (!g_ossl.SSL_CTX_load_verify_locations ||
-                g_ossl.SSL_CTX_load_verify_locations(ctx, ca_path, NULL) != 1) {
-                tls_set_ossl_err("tls_connect: failed to load CA bundle");
-                g_ossl.SSL_CTX_free(ctx);
-                tls_close_fd(fd);
-                return -1;
-            }
-        } else if (g_ossl.SSL_CTX_set_default_verify_paths) {
-            g_ossl.SSL_CTX_set_default_verify_paths(ctx);
-        }
-        if (g_ossl.SSL_CTX_set_verify) {
-            g_ossl.SSL_CTX_set_verify(ctx, SUB_SSL_VERIFY_PEER, NULL);
-        }
-    } else if (g_ossl.SSL_CTX_set_verify) {
-        g_ossl.SSL_CTX_set_verify(ctx, SUB_SSL_VERIFY_NONE, NULL);
-    }
-
-    void *ssl = g_ossl.SSL_new(ctx);
-    if (!ssl) {
-        tls_set_ossl_err("tls_connect: SSL_new failed");
-        g_ossl.SSL_CTX_free(ctx);
-        tls_close_fd(fd);
-        return -1;
-    }
-
-    /* Set SNI for DNS hostnames (not IP literals per RFC 6066) */
-    int is_ip = tls_is_ip_literal(host);
-    if (!is_ip && g_ossl.SSL_ctrl) {
-        g_ossl.SSL_ctrl(ssl, SUB_SSL_CTRL_SET_TLSEXT_HOSTNAME,
-                        SUB_TLSEXT_NAMETYPE_HOST_NAME, (void *)host);
-    }
-
-    /* Enforce hostname / IP verification against peer certificate SAN/CN */
-    if (verify) {
-        if (is_ip && g_ossl.SSL_get0_param && g_ossl.X509_VERIFY_PARAM_set1_ip_asc) {
-            void *param = g_ossl.SSL_get0_param(ssl);
-            if (param) g_ossl.X509_VERIFY_PARAM_set1_ip_asc(param, host);
-        } else if (!is_ip && g_ossl.SSL_set1_host) {
-            g_ossl.SSL_set1_host(ssl, host);
-        } else if (!is_ip && g_ossl.SSL_get0_param && g_ossl.X509_VERIFY_PARAM_set1_host) {
-            void *param = g_ossl.SSL_get0_param(ssl);
-            if (param) g_ossl.X509_VERIFY_PARAM_set1_host(param, host, strlen(host));
-        }
-    }
-
-    if (g_ossl.SSL_set_fd(ssl, fd) != 1) {
-        tls_set_ossl_err("tls_connect: SSL_set_fd failed");
-        g_ossl.SSL_free(ssl);
-        g_ossl.SSL_CTX_free(ctx);
-        tls_close_fd(fd);
-        return -1;
-    }
-
-    int rc = g_ossl.SSL_connect(ssl);
-    if (rc != 1) {
-        tls_set_ossl_err("tls_connect: TLS handshake/verification failed");
-        g_ossl.SSL_free(ssl);
-        g_ossl.SSL_CTX_free(ctx);
-        tls_close_fd(fd);
-        return -1;
-    }
-
-    if (verify && g_ossl.SSL_get_verify_result) {
-        long vr = g_ossl.SSL_get_verify_result(ssl);
-        if (vr != 0) {
-            snprintf(g_tls_err, sizeof(g_tls_err),
-                     "tls_connect: peer certificate verification failed (code %ld)", vr);
-            g_ossl.SSL_shutdown(ssl);
-            g_ossl.SSL_free(ssl);
-            g_ossl.SSL_CTX_free(ctx);
-            tls_close_fd(fd);
-            return -1;
-        }
-    }
-
-    g_tls_slots[slot_id].kind = TLS_SLOT_CLIENT;
-    g_tls_slots[slot_id].fd = fd;
-    g_tls_slots[slot_id].ctx = ctx;
-    g_tls_slots[slot_id].ssl = ssl;
-    g_tls_slots[slot_id].owns_ctx = 1;
-    tls_set_err("");
     return slot_id;
 }
 
@@ -757,6 +768,11 @@ int sub_tls_listen(const char *host, int port, const char *cert_path, const char
     return -1;
 }
 int sub_tls_accept(int server_handle) { (void)server_handle; tls_set_err("tls_accept is not supported on this Windows build"); return -1; }
+int sub_tls_wrap_client_fd(int fd, const char *host, int verify, const char *ca_path) {
+    (void)fd; (void)host; (void)verify; (void)ca_path;
+    tls_set_err("tls_wrap_client_fd is not supported on this Windows build");
+    return -1;
+}
 int sub_tls_connect(const char *host, int port, int verify, const char *ca_path) {
     (void)host; (void)port; (void)verify; (void)ca_path;
     tls_set_err("tls_connect is not supported on this Windows build");

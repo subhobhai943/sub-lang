@@ -198,6 +198,8 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"tcp_read",  TYPE_STRING}, {"tcp_peer",  TYPE_STRING},
         {"tls_version", TYPE_STRING}, {"tls_last_error", TYPE_STRING},
         {"tls_read",  TYPE_STRING}, {"tls_peer",  TYPE_STRING},
+        {"db_sqlite_version", TYPE_STRING}, {"db_last_error", TYPE_STRING},
+        {"db_driver", TYPE_STRING},
         {"ffi_error", TYPE_STRING}, {"ffi_call_str", TYPE_STRING},
         {"ffi_read_str", TYPE_STRING},
 
@@ -214,6 +216,8 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"tls_connect", TYPE_INT},  {"tls_write", TYPE_INT},
         {"tls_port", TYPE_INT},     {"https_send_response", TYPE_INT},
         {"https_respond", TYPE_INT},
+        {"db_open", TYPE_INT},      {"sqlite_open", TYPE_INT},
+        {"pg_connect", TYPE_INT},
         {"ffi_open", TYPE_INT},     {"ffi_sym", TYPE_INT},
         {"ffi_call_int", TYPE_INT}, {"ffi_alloc", TYPE_INT},
         {"ffi_write_bytes", TYPE_INT},
@@ -235,16 +239,20 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"rename",    TYPE_BOOL},   {"chmod",     TYPE_BOOL},
         {"has_key",   TYPE_BOOL},   {"tcp_close", TYPE_BOOL},
         {"tls_available", TYPE_BOOL}, {"tls_close", TYPE_BOOL},
+        {"db_sqlite_available", TYPE_BOOL}, {"db_close", TYPE_BOOL},
+        {"db_begin", TYPE_BOOL},    {"db_commit", TYPE_BOOL},
+        {"db_rollback", TYPE_BOOL},
         {"ffi_close", TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
         {"range",     TYPE_ARRAY},  {"keys",      TYPE_ARRAY},
         {"object_keys", TYPE_ARRAY}, {"args",     TYPE_ARRAY},
         {"list_dir",  TYPE_ARRAY},  {"read_bytes", TYPE_ARRAY},
+        {"db_query",  TYPE_ARRAY},
 
         {"exec",      TYPE_OBJECT}, {"http_read_request", TYPE_OBJECT},
         {"tls_info",  TYPE_OBJECT}, {"https_read_request", TYPE_OBJECT},
-        {"https_request", TYPE_OBJECT},
+        {"https_request", TYPE_OBJECT}, {"db_exec", TYPE_OBJECT},
 
         {"print",     TYPE_VOID},   {"println",   TYPE_VOID},
         {"show",      TYPE_VOID},   {"eprint",    TYPE_VOID},
@@ -1866,6 +1874,8 @@ static DataType infer_elem_type_impl(ASTNode *expr, int strict) {
                    strcmp(fn, "list_dir") == 0)) return TYPE_STRING;
         if (fn && (strcmp(fn, "read_bytes") == 0 || strcmp(fn, "range") == 0))
             return TYPE_INT;
+        if (fn && strcmp(fn, "db_query") == 0)
+            return TYPE_OBJECT;
         if (fn) {
             ASTNode *decl = fn_lookup(fn);
             if (decl && !type_is_unresolved(decl->elem_type))

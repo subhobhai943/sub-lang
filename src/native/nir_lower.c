@@ -964,7 +964,14 @@ static int try_gen_builtin(LowerCtx *L, ASTNode *n, DataType *out_t) {
         !strcmp(name, "tls_close") || !strcmp(name, "tls_port") ||
         !strcmp(name, "tls_peer") || !strcmp(name, "tls_info") ||
         !strcmp(name, "https_read_request") || !strcmp(name, "https_send_response") ||
-        !strcmp(name, "https_respond") || !strcmp(name, "https_request")) {
+        !strcmp(name, "https_respond") || !strcmp(name, "https_request") ||
+        !strcmp(name, "db_sqlite_available") || !strcmp(name, "db_sqlite_version") ||
+        !strcmp(name, "db_last_error") || !strcmp(name, "db_open") ||
+        !strcmp(name, "sqlite_open") || !strcmp(name, "pg_connect") ||
+        !strcmp(name, "db_close") || !strcmp(name, "db_driver") ||
+        !strcmp(name, "db_exec") || !strcmp(name, "db_query") ||
+        !strcmp(name, "db_begin") || !strcmp(name, "db_commit") ||
+        !strcmp(name, "db_rollback")) {
         l_fail(L, "%s requires dynamic linking (C backend) (line %d)", name, n->line);
         *out_t = TYPE_INT;
         return 1;
