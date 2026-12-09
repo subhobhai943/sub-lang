@@ -119,6 +119,7 @@
         <File Id="stdlib.format" Source="stdlib\format.sb" />
         <File Id="stdlib.fs" Source="stdlib\fs.sb" />
         <File Id="stdlib.hash" Source="stdlib\hash.sb" />
+        <File Id="stdlib.http" Source="stdlib\http.sb" />
         <File Id="stdlib.io" Source="stdlib\io.sb" />
         <File Id="stdlib.json" Source="stdlib\json.sb" />
         <File Id="stdlib.path" Source="stdlib\path.sb" />

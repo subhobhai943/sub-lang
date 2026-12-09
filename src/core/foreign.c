@@ -5,6 +5,27 @@
    ============================================================ */
 
 #define _GNU_SOURCE
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  define TokenType SubWin32TokenType
+#  include <windows.h>
+#  undef TokenType
+#  undef ERROR
+#  undef CONST
+#  undef IN
+#  undef OUT
+#  undef DELETE
+#  undef VOID
+#  undef interface
+#  include <direct.h>
+#  define sub_mkdir(p) _mkdir(p)
+#  define SUB_DYLIB_EXT ".dll"
+#  ifdef _MSC_VER
+#    define strdup _strdup
+#  endif
+#endif
+
 #include "foreign.h"
 #include "sub_fast.h"
 
@@ -18,12 +39,7 @@
 #include <math.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
-#  include <windows.h>
-#  include <direct.h>
-#  define sub_mkdir(p) _mkdir(p)
-#  define SUB_DYLIB_EXT ".dll"
-#else
+#ifndef _WIN32
 #  include <unistd.h>
 #  include <signal.h>
 #  include <dlfcn.h>
@@ -693,7 +709,7 @@ static int worker_start(ForeignLang lang) {
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
     /* Write worker script to a temp file to avoid Windows 32K cmdline escaping issues */
-    char tmp_dir[MAX_PATH], script_path[MAX_PATH];
+    char tmp_dir[MAX_PATH], script_path[MAX_PATH + 128];
     GetTempPathA(MAX_PATH, tmp_dir);
     snprintf(script_path, sizeof(script_path), "%ssub_bridge_%s_%lu.%s",
              tmp_dir, lang == FOREIGN_PYTHON ? "py" : "js",
@@ -1009,30 +1025,32 @@ static SubVal invoke_c_symbol(void *sym, ForeignCAbiType ret_t,
         }
     }
 
+#define SUB_SYM_CALL(OUT, RET, PARAMS, ARGS) do { RET (*_fn) PARAMS; memcpy(&_fn, &sym, sizeof(_fn)); (OUT) = _fn ARGS; } while (0)
+
     /* All integer/pointer/string arguments */
     if (all_gp) {
         if (ret_t == FFI_F64) {
             double r = 0.0;
             switch (argc) {
-            case 0: r = ((double (*)(void))sym)(); break;
-            case 1: r = ((double (*)(intptr_t))sym)(gp[0]); break;
-            case 2: r = ((double (*)(intptr_t,intptr_t))sym)(gp[0],gp[1]); break;
-            case 3: r = ((double (*)(intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2]); break;
-            case 4: r = ((double (*)(intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3]); break;
-            case 5: r = ((double (*)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3],gp[4]); break;
-            case 6: r = ((double (*)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3],gp[4],gp[5]); break;
+            case 0: SUB_SYM_CALL(r, double, (void), ()); break;
+            case 1: SUB_SYM_CALL(r, double, (intptr_t), (gp[0])); break;
+            case 2: SUB_SYM_CALL(r, double, (intptr_t,intptr_t), (gp[0],gp[1])); break;
+            case 3: SUB_SYM_CALL(r, double, (intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2])); break;
+            case 4: SUB_SYM_CALL(r, double, (intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3])); break;
+            case 5: SUB_SYM_CALL(r, double, (intptr_t,intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3],gp[4])); break;
+            case 6: SUB_SYM_CALL(r, double, (intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3],gp[4],gp[5])); break;
             }
             return make_float_v(r);
         }
         intptr_t r = 0;
         switch (argc) {
-        case 0: r = ((intptr_t (*)(void))sym)(); break;
-        case 1: r = ((intptr_t (*)(intptr_t))sym)(gp[0]); break;
-        case 2: r = ((intptr_t (*)(intptr_t,intptr_t))sym)(gp[0],gp[1]); break;
-        case 3: r = ((intptr_t (*)(intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2]); break;
-        case 4: r = ((intptr_t (*)(intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3]); break;
-        case 5: r = ((intptr_t (*)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3],gp[4]); break;
-        case 6: r = ((intptr_t (*)(intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t))sym)(gp[0],gp[1],gp[2],gp[3],gp[4],gp[5]); break;
+        case 0: SUB_SYM_CALL(r, intptr_t, (void), ()); break;
+        case 1: SUB_SYM_CALL(r, intptr_t, (intptr_t), (gp[0])); break;
+        case 2: SUB_SYM_CALL(r, intptr_t, (intptr_t,intptr_t), (gp[0],gp[1])); break;
+        case 3: SUB_SYM_CALL(r, intptr_t, (intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2])); break;
+        case 4: SUB_SYM_CALL(r, intptr_t, (intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3])); break;
+        case 5: SUB_SYM_CALL(r, intptr_t, (intptr_t,intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3],gp[4])); break;
+        case 6: SUB_SYM_CALL(r, intptr_t, (intptr_t,intptr_t,intptr_t,intptr_t,intptr_t,intptr_t), (gp[0],gp[1],gp[2],gp[3],gp[4],gp[5])); break;
         }
         if (ret_t == FFI_VOID) return make_null_v();
         if (ret_t == FFI_STR)  return make_str_v((const char *)r);
@@ -1044,23 +1062,23 @@ static SubVal invoke_c_symbol(void *sym, ForeignCAbiType ret_t,
         if (ret_t == FFI_F64) {
             double r = 0.0;
             switch (argc) {
-            case 1: r = ((double (*)(double))sym)(fp[0]); break;
-            case 2: r = ((double (*)(double,double))sym)(fp[0],fp[1]); break;
-            case 3: r = ((double (*)(double,double,double))sym)(fp[0],fp[1],fp[2]); break;
-            case 4: r = ((double (*)(double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3]); break;
-            case 5: r = ((double (*)(double,double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3],fp[4]); break;
-            case 6: r = ((double (*)(double,double,double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3],fp[4],fp[5]); break;
+            case 1: SUB_SYM_CALL(r, double, (double), (fp[0])); break;
+            case 2: SUB_SYM_CALL(r, double, (double,double), (fp[0],fp[1])); break;
+            case 3: SUB_SYM_CALL(r, double, (double,double,double), (fp[0],fp[1],fp[2])); break;
+            case 4: SUB_SYM_CALL(r, double, (double,double,double,double), (fp[0],fp[1],fp[2],fp[3])); break;
+            case 5: SUB_SYM_CALL(r, double, (double,double,double,double,double), (fp[0],fp[1],fp[2],fp[3],fp[4])); break;
+            case 6: SUB_SYM_CALL(r, double, (double,double,double,double,double,double), (fp[0],fp[1],fp[2],fp[3],fp[4],fp[5])); break;
             }
             return make_float_v(r);
         }
         intptr_t r = 0;
         switch (argc) {
-        case 1: r = ((intptr_t (*)(double))sym)(fp[0]); break;
-        case 2: r = ((intptr_t (*)(double,double))sym)(fp[0],fp[1]); break;
-        case 3: r = ((intptr_t (*)(double,double,double))sym)(fp[0],fp[1],fp[2]); break;
-        case 4: r = ((intptr_t (*)(double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3]); break;
-        case 5: r = ((intptr_t (*)(double,double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3],fp[4]); break;
-        case 6: r = ((intptr_t (*)(double,double,double,double,double,double))sym)(fp[0],fp[1],fp[2],fp[3],fp[4],fp[5]); break;
+        case 1: SUB_SYM_CALL(r, intptr_t, (double), (fp[0])); break;
+        case 2: SUB_SYM_CALL(r, intptr_t, (double,double), (fp[0],fp[1])); break;
+        case 3: SUB_SYM_CALL(r, intptr_t, (double,double,double), (fp[0],fp[1],fp[2])); break;
+        case 4: SUB_SYM_CALL(r, intptr_t, (double,double,double,double), (fp[0],fp[1],fp[2],fp[3])); break;
+        case 5: SUB_SYM_CALL(r, intptr_t, (double,double,double,double,double), (fp[0],fp[1],fp[2],fp[3],fp[4])); break;
+        case 6: SUB_SYM_CALL(r, intptr_t, (double,double,double,double,double,double), (fp[0],fp[1],fp[2],fp[3],fp[4],fp[5])); break;
         }
         if (ret_t == FFI_VOID) return make_null_v();
         if (ret_t == FFI_STR)  return make_str_v((const char *)r);
@@ -1069,15 +1087,16 @@ static SubVal invoke_c_symbol(void *sym, ForeignCAbiType ret_t,
 
     /* Mixed gp + fp (common 2-arg patterns: (gp, fp) and (fp, gp)) */
     if (argc == 2 && arg_ts[0] != FFI_F64 && arg_ts[1] == FFI_F64) {
-        if (ret_t == FFI_F64) return make_float_v(((double (*)(intptr_t,double))sym)(gp[0], fp[1]));
-        intptr_t r = ((intptr_t (*)(intptr_t,double))sym)(gp[0], fp[1]);
+        if (ret_t == FFI_F64) { double r = 0.0; SUB_SYM_CALL(r, double, (intptr_t,double), (gp[0], fp[1])); return make_float_v(r); }
+        intptr_t r = 0; SUB_SYM_CALL(r, intptr_t, (intptr_t,double), (gp[0], fp[1]));
         return ret_t == FFI_VOID ? make_null_v() : (ret_t == FFI_STR ? make_str_v((const char *)r) : make_int_v((long long)r));
     }
     if (argc == 2 && arg_ts[0] == FFI_F64 && arg_ts[1] != FFI_F64) {
-        if (ret_t == FFI_F64) return make_float_v(((double (*)(double,intptr_t))sym)(fp[0], gp[1]));
-        intptr_t r = ((intptr_t (*)(double,intptr_t))sym)(fp[0], gp[1]);
+        if (ret_t == FFI_F64) { double r = 0.0; SUB_SYM_CALL(r, double, (double,intptr_t), (fp[0], gp[1])); return make_float_v(r); }
+        intptr_t r = 0; SUB_SYM_CALL(r, intptr_t, (double,intptr_t), (fp[0], gp[1]));
         return ret_t == FFI_VOID ? make_null_v() : (ret_t == FFI_STR ? make_str_v((const char *)r) : make_int_v((long long)r));
     }
+#undef SUB_SYM_CALL
 
     interp_foreign_error("unsupported mixed integer/float C-ABI signature (use sub_bridge_call JSON ABI for complex native signatures)");
     return make_null_v();
@@ -1101,7 +1120,7 @@ static void *native_open_lib(const char *path, char *err_buf, size_t err_sz) {
 static void *native_get_sym(void *dl, const char *sym) {
     if (!dl || !sym) return NULL;
 #ifdef _WIN32
-    return (void *)GetProcAddress((HMODULE)dl, sym);
+    return (void *)(intptr_t)GetProcAddress((HMODULE)dl, sym);
 #else
     return dlsym(dl, sym);
 #endif
@@ -1181,7 +1200,8 @@ static SubVal invoke_native_bridge_json(SubForeign *f, const char *method, SubVa
 
     typedef char *(*BridgeCallFn)(const char *);
     typedef void  (*BridgeFreeFn)(char *);
-    BridgeCallFn call_fn = (BridgeCallFn)f->bridge_sym;
+    BridgeCallFn call_fn = NULL;
+    memcpy(&call_fn, &f->bridge_sym, sizeof(call_fn));
     char *resp = call_fn(req.data);
     free(req.data);
     if (!resp) {
@@ -1190,8 +1210,13 @@ static SubVal invoke_native_bridge_json(SubForeign *f, const char *method, SubVa
     }
 
     SubVal parsed = json_to_subval(resp, f->lang);
-    if (f->free_sym) ((BridgeFreeFn)f->free_sym)(resp);
-    else             free(resp);
+    if (f->free_sym) {
+        BridgeFreeFn free_fn = NULL;
+        memcpy(&free_fn, &f->free_sym, sizeof(free_fn));
+        free_fn(resp);
+    } else {
+        free(resp);
+    }
 
     if (parsed.type == VAL_OBJECT && parsed.obj) {
         int has_ok = 0, ok = 0;

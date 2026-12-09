@@ -3326,7 +3326,7 @@ static char* generate_c_code(ASTNode *ast) {
             sb_append(sb, "#include <netinet/in.h>\n#include <netdb.h>\n#include <arpa/inet.h>\n");
             sb_append(sb, "extern int close(int);\n");
         } else {
-            sb_append(sb, "#include <netinet/in.h>\n");
+            sb_append(sb, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
         }
         sb_append(sb, "#include <signal.h>\n");
         sb_append(sb, "static void sub_sigpipe_ign(void) { static int d = 0; if (!d) { d = 1; signal(SIGPIPE, SIG_IGN); } }\n");

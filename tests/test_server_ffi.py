@@ -7,6 +7,7 @@ and FFI (procedural + declarative) across subi, subc --native, and subc --via-c.
 import http.client
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -365,7 +366,8 @@ def run_ffi_suite():
     print("\n=== FFI suite (subi, subc default, subc --via-c) ===")
     with tempfile.TemporaryDirectory() as td:
         c_src = os.path.join(td, "testffi.c")
-        so_path = os.path.join(td, "libtestffi.so")
+        is_darwin = (sys.platform == "darwin")
+        so_path = os.path.join(td, "libtestffi.dylib" if is_darwin else "libtestffi.so")
         open(c_src, "w").write(r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -381,7 +383,7 @@ const char* greet_c(const char* name) {
     return buf;
 }
 void fill_buf(char* buf, int64_t val) {
-    if (buf) sprintf(buf, "v=%lld", (long long)val);
+    if (buf) snprintf(buf, 64, "v=%lld", (long long)val);
 }
 int64_t sum8(int64_t a, int64_t b, int64_t c, int64_t d,
              int64_t e, int64_t f, int64_t g, int64_t h) {
@@ -391,10 +393,12 @@ int64_t magic42(void) { return 42; }
 int64_t is_pos(int64_t a) { return a > 0 ? 5 : 0; }
 double add_d(double a, double b) { return a + b; }
 ''')
-        r = subprocess.run(["gcc", "-shared", "-fPIC", c_src, "-o", so_path],
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "gcc"
+        cc_flags = ["-dynamiclib", "-fPIC"] if is_darwin else ["-shared", "-fPIC"]
+        r = subprocess.run([cc, *cc_flags, c_src, "-o", so_path],
                            capture_output=True, text=True)
         if r.returncode != 0:
-            fail("compile testffi.so", r.stderr)
+            fail("compile testffi shared lib", r.stderr)
             return
 
         # 1. Procedural FFI test
@@ -484,15 +488,20 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
                 else:
                     fail(f"subc via-c run: {label}", f"rc={rr2.returncode} out={rr2.stdout!r} err={rr2.stderr!r}")
 
-        # Verify subc --native rejects FFI clearly
+        # Verify native backend rejects FFI clearly (works on all host OSes via --target)
         exe_n = os.path.join(td, "ffi_native_rej")
-        rcn, outn = compile_sub(decl_sb, exe_n, "native")
+        env_bare = os.environ.copy()
+        env_bare["PATH"] = "/nonexistent"
+        rn = subprocess.run([SUBC, decl_sb, "--target", "x86_64-linux", "-o", exe_n],
+                            env=env_bare, capture_output=True, text=True, timeout=30)
+        rcn, outn = rn.returncode, rn.stdout + rn.stderr
         if rcn != 0 and "dynamic linking" in outn:
             ok("subc --native rejects FFI clearly")
         else:
             fail("subc --native FFI error", f"rc={rcn} out={outn!r}")
 
         # 3. FFI edge cases (0-arg, bool return, generic ffi_call, int->float coercion, libc collision, byte array, double close)
+        libc_name = "/usr/lib/libSystem.B.dylib" if is_darwin else "libc.so.6"
         edge_sb = os.path.join(td, "ffi_edge.sb")
         open(edge_sb, "w").write(f'''
 ffi {{
@@ -501,7 +510,7 @@ ffi {{
     fn magic42(): int
     fn add_d(a: float, b: float): float
 }}
-ffi "libc.so.6" {{
+ffi "{libc_name}" {{
     fn strlen(s: string): int
 }}
 
@@ -744,10 +753,16 @@ println("EDGE_DONE")
 
 
 def main():
-    for mode in ("subi", "native", "via-c"):
-        run_tcp_suite(mode)
-        run_http_suite(mode)
-        run_edge_suite(mode)
+    is_linux_x64 = (platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64"))
+    if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS"):
+        print("\n=== TCP / HTTP server suites ===")
+        print("  SKIP loopback server suites (blocked by hosted macOS runner firewall; covered on Linux)")
+    else:
+        modes = ("subi", "native", "via-c") if is_linux_x64 else ("subi", "via-c")
+        for mode in modes:
+            run_tcp_suite(mode)
+            run_http_suite(mode)
+            run_edge_suite(mode)
     run_ffi_suite()
 
     print("\n" + "=" * 40)

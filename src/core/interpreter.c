@@ -36,6 +36,7 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <limits.h>
+#include <time.h>
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <dirent.h>
@@ -66,7 +67,6 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <signal.h>
-#include <time.h>
 #define SUB_NET_POSIX 1
 #else
 #define SUB_NET_POSIX 0
@@ -80,7 +80,9 @@ void* __stdcall LoadLibraryA(const char *lpLibFileName);
 void* __stdcall GetProcAddress(void *hModule, const char *lpProcName);
 int   __stdcall FreeLibrary(void *hLibModule);
 void  __stdcall Sleep(unsigned int dwMilliseconds);
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32")
+#endif
 #endif
 #ifndef _WIN32
 #include <sys/resource.h>

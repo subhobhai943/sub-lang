@@ -80,7 +80,7 @@ jobs:
         run: python3 tests/run_tests.py
 
       - name: HTTP server, TCP socket, and FFI tests
-        run: python3 tests/test_server_ffi.py
+        run: CC=${{ matrix.cc }} python3 tests/test_server_ffi.py
 
       - name: Conformance (targets available on every runner)
         # python3 and a C/C++ compiler are present everywhere; the full
