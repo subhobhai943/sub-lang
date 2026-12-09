@@ -1,0 +1,157 @@
+// End-to-end test suite for SUB's Universal Polyglot Bridge
+// Exercises live Python, Node.js/JS, and Native C/Rust FFI in one program.
+
+let passed = 0
+let failed = 0
+
+fn assert_eq(name, actual, expected) {
+    if actual == expected {
+        passed = passed + 1
+    } else {
+        println("FAIL:", name, "expected=", expected, "actual=", actual)
+        failed = failed + 1
+    }
+}
+
+fn assert_true(name, cond) {
+    if cond {
+        passed = passed + 1
+    } else {
+        println("FAIL:", name)
+        failed = failed + 1
+    }
+}
+
+// ============================================================
+// 1. Python Ecosystem Bridge (PyTorch/TensorFlow/NumPy/stdlib)
+// ============================================================
+import "python:math" as pymath
+import "python:json"
+import "python:builtins" as py
+
+assert_eq("py.sqrt", pymath.sqrt(144), 12.0)
+assert_eq("py.factorial", pymath.factorial(6), 720)
+assert_true("py.pi", pymath.pi > 3.1415 && pymath.pi < 3.1416)
+assert_eq("py.auto_alias_json", json.dumps({a: 1, b: "ok"}, kw({sort_keys: true})), "{\"a\": 1, \"b\": \"ok\"}")
+
+let sorted_desc = py.sorted([3, 1, 4, 2], kw({reverse: true}))
+assert_eq("py.kwargs_len", len(sorted_desc), 4)
+assert_eq("py.kwargs_first", sorted_desc[0], 4)
+assert_eq("py.kwargs_last", sorted_desc[3], 1)
+
+// Live stateful Python object handle (same handle protocol used for torch.Tensor / tf.Tensor)
+let MiniTensor = foreign_eval("python", "type('MiniTensor', (), {'__init__': lambda self, data: (setattr(self, 'data', list(data)), setattr(self, 'label', 'init'))[0] and None, 'scale': lambda self, k: [x * k for x in self.data], '__len__': lambda self: len(self.data), '__getitem__': lambda self, i: self.data[i], '__setitem__': lambda self, i, v: self.data.__setitem__(i, v)})")
+
+let t = MiniTensor([2, 4, 6])
+assert_eq("py.handle_type_name", type(t), "foreign")
+assert_true("py.foreign_type", contains(foreign_type(t), "python:"))
+assert_eq("py.handle_len", len(t), 3)
+assert_eq("py.handle_getitem", t[1], 4)
+t[1] = 40
+assert_eq("py.handle_setitem", t[1], 40)
+t.label = "weights_v2"
+assert_eq("py.handle_setattr", t.label, "weights_v2")
+let scaled = t.scale(2)
+assert_eq("py.handle_method", scaled[1], 80)
+
+// Python exceptions propagate cleanly into SUB try/catch and roll back tx()
+let tx_state = {step: 1, ok: true}
+let caught_py = false
+try {
+    tx(tx_state) {
+        tx_state.step = 99
+        let bad = pymath.sqrt(-1)
+        tx_state.ok = false
+    }
+} catch (err) {
+    caught_py = true
+}
+assert_true("py.try_catch", caught_py)
+assert_eq("py.tx_rollback", tx_state.step, 1)
+
+// ============================================================
+// 2. Node.js / JavaScript Ecosystem Bridge
+// ============================================================
+import "js:path" as node_path
+import "js:crypto" as node_crypto
+import "js:url" as node_url
+
+// Tests parser-rewritten .join() passthrough onto foreign handles
+let joined = node_path.join("/models", "llama", "weights.safetensors")
+assert_eq("js.path_join", joined, "/models/llama/weights.safetensors")
+
+// Chained live JS handles: createHash -> update -> digest
+let js_digest = node_crypto.createHash("sha256").update("sub-polyglot").digest("hex")
+let sub_digest = sha256("sub-polyglot")
+assert_eq("js.crypto_matches_sub_sha256", js_digest, sub_digest)
+
+// JS constructor via foreign_new() + property reads
+let u = foreign_new(node_url.URL, "https://sub-lang.dev/bridge?lang=rust")
+assert_eq("js.url_host", u.hostname, "sub-lang.dev")
+assert_eq("js.url_path", u.pathname, "/bridge")
+
+// Async JS Promise is transparently awaited by the bridge
+let async_val = foreign_eval("js", "Promise.resolve(21 * 2)")
+assert_eq("js.async_promise", async_val, 42)
+
+// Live JS handle mutation + error catch
+let js_obj = foreign_eval("js", "new Map([['a', 10], ['b', 20]])")
+assert_eq("js.map_get", js_obj.get("a"), 10)
+js_obj.set("c", 30)
+assert_eq("js.map_size", js_obj.size, 3)
+
+let caught_js = false
+try {
+    let boom = foreign_eval("js", "(() => { throw new Error('js boom'); })()")
+} catch (e) {
+    caught_js = true
+}
+assert_true("js.try_catch", caught_js)
+
+// ============================================================
+// 3. Native C / C++ / Rust Shared Library FFI (in-process dlopen)
+// ============================================================
+let c_src = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\nint64_t add_i64(int64_t a, int64_t b) { return a + b; }\ndouble fma_f64(double a, double b, double c) { return a * b + c; }\nstatic char g_buf[128];\nconst char* greet_str(const char* s) { snprintf(g_buf, sizeof(g_buf), \"hello:%s\", s ? s : \"\"); return g_buf; }\nchar* sub_bridge_call(const char* req) {\n  if (req && strstr(req, \"\\\"fn\\\":\\\"dot\\\"\")) {\n    char* out = (char*)malloc(64);\n    strcpy(out, \"{\\\"ok\\\":true,\\\"val\\\":32}\");\n    return out;\n  }\n  char* out = (char*)malloc(64);\n  strcpy(out, \"{\\\"ok\\\":false,\\\"err\\\":\\\"unknown method\\\"}\");\n  return out;\n}\nvoid sub_bridge_free(char* p) { free(p); }\n"
+
+write_file("_sub_ffi_test.c", c_src)
+let cc_res = exec("gcc -shared -fPIC -O2 _sub_ffi_test.c -o _sub_ffi_test.so")
+assert_eq("ffi.build_shared_lib", cc_res.code, 0)
+
+import "c:./_sub_ffi_test.so" as nativelib
+assert_eq("ffi.handle_type", type(nativelib), "foreign")
+
+let ok1 = foreign_bind(nativelib, "add_i64", "i64", ["i64", "i64"])
+let ok2 = foreign_bind(nativelib, "fma_f64", "f64", ["f64", "f64", "f64"])
+assert_true("ffi.bind_add", ok1)
+assert_true("ffi.bind_fma", ok2)
+
+assert_eq("ffi.call_add_i64", nativelib.add_i64(100, 234), 334)
+assert_eq("ffi.call_fma_f64", nativelib.fma_f64(2.5, 4.0, 1.5), 11.5)
+assert_eq("ffi.oneshot_str", foreign_call_c(nativelib, "greet_str", "str", ["str"], ["SUB"]), "hello:SUB")
+
+// Universal Rust/C++ cdylib JSON-RPC ABI (exact same ABI as Rust Candle crates)
+assert_eq("ffi.rust_bridge_abi", nativelib.dot([1, 2, 3], [4, 5, 6]), 32)
+
+// Clean up temporary shared library artifacts
+remove("_sub_ffi_test.c")
+remove("_sub_ffi_test.so")
+
+// ============================================================
+// 4. Cross-Ecosystem Polyglot Pipeline + SUB Fingerprint
+// ============================================================
+let py_hyp = pymath.hypot(3, 4)
+let js_tag = node_crypto.createHash("sha256").update(str(py_hyp)).digest("hex")
+let pipeline = {
+    python_hypot: py_hyp,
+    node_sha256: js_tag,
+    sub_sha256: sha256(str(py_hyp))
+}
+assert_eq("polyglot.cross_verify", pipeline.node_sha256, pipeline.sub_sha256)
+assert_true("polyglot.fingerprint", len(fingerprint(pipeline)) == 64)
+
+if failed == 0 {
+    println("POLYGLOT_BRIDGE_OK:", passed, "checks passed")
+} else {
+    println("POLYGLOT_BRIDGE_FAILED:", failed, "failed,", passed, "passed")
+    exit(1)
+}

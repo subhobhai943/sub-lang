@@ -26,6 +26,7 @@
 #include "vm.h"
 #include "module.h"
 #include "sub_fast.h"
+#include "foreign.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -363,6 +364,10 @@ static void raise_state_error(const char *fmt, ...) {
         return;
     }
     runtime_error("%s", msg);
+}
+
+void interp_foreign_error(const char *msg) {
+    raise_state_error("%s", msg ? msg : "foreign bridge error");
 }
 
 /* ================================================================
@@ -725,6 +730,9 @@ static void val_free(SubVal v) {
             free(v.obj);
         }
         break;
+    case VAL_FOREIGN:
+        foreign_release(v.foreign);
+        break;
     default:
         break;
     }
@@ -750,6 +758,11 @@ static SubVal val_copy(SubVal v) {
     if (v.type == VAL_OBJECT && v.obj) {
         v.obj->refcount++;
         r.obj = v.obj;
+        return r;
+    }
+    if (v.type == VAL_FOREIGN && v.foreign) {
+        foreign_retain(v.foreign);
+        r.foreign = v.foreign;
         return r;
     }
     return r;
@@ -991,6 +1004,7 @@ static const char *type_name(ValType t) {
     case VAL_FUNC:   return "function";
     case VAL_ARRAY:  return "array";
     case VAL_OBJECT: return "object";
+    case VAL_FOREIGN: return "foreign";
     default:         return "unknown";
     }
 }
@@ -1010,6 +1024,7 @@ static int values_equal(SubVal a, SubVal b) {
     case VAL_BOOL:   return a.bv == b.bv;
     case VAL_STRING: return a.sv && b.sv && strcmp(a.sv, b.sv) == 0;
     case VAL_NULL:   return 1;
+    case VAL_FOREIGN: return a.foreign == b.foreign;
     default:         return 0;
     }
 }
@@ -1022,6 +1037,7 @@ static int is_truthy(SubVal v) {
     case VAL_STRING: return v.sv && v.sv[0];
     case VAL_ARRAY:  return v.arr != NULL && v.arr->count > 0;
     case VAL_OBJECT: return v.obj != NULL && v.obj->count > 0;
+    case VAL_FOREIGN: return v.foreign != NULL;
     default:         return 0;
     }
 }
@@ -1115,6 +1131,8 @@ static SubVal val_to_str(SubVal v) {
         SubVal r = {VAL_STRING, .sv = str};
         return r;
     }
+    case VAL_FOREIGN:
+        return make_str((v.foreign && v.foreign->repr_str) ? v.foreign->repr_str : "<foreign>");
     default:
         return make_str("null");
     }
@@ -1485,6 +1503,18 @@ static void fp_encode_rec(SubVal v, FpBuf *b, PtrList *seen) {
         snprintf(tmp, sizeof(tmp), "Fn:%zu:", strlen(nm));
         fp_append_str(b, tmp);
         fp_append_str(b, nm);
+        fp_append_str(b, ";");
+        break;
+    }
+    case VAL_FOREIGN: {
+        const char *td = (v.foreign && v.foreign->type_desc) ? v.foreign->type_desc : "foreign";
+        const char *rp = (v.foreign && v.foreign->repr_str) ? v.foreign->repr_str : "";
+        snprintf(tmp, sizeof(tmp), "Fg:%zu:", strlen(td));
+        fp_append_str(b, tmp);
+        fp_append_str(b, td);
+        snprintf(tmp, sizeof(tmp), ":%lld:%zu:", v.foreign ? v.foreign->handle_id : 0LL, strlen(rp));
+        fp_append_str(b, tmp);
+        fp_append_str(b, rp);
         fp_append_str(b, ";");
         break;
     }
@@ -1907,6 +1937,9 @@ static void print_val(SubVal v) {
         if (v.obj) v.obj->gc.visiting = 0;
         break;
     }
+    case VAL_FOREIGN:
+        printf("%s", (v.foreign && v.foreign->repr_str) ? v.foreign->repr_str : "<foreign>");
+        break;
     }
 }
 
@@ -2672,6 +2705,43 @@ static void     *sub_ffi_lookup_decl(ASTNode *fn_decl);
 static void      sub_ffi_bind_decl(ASTNode *ffi_node, Env *env);
 static SubVal    sub_ffi_invoke(void *fn, DataType ret_type, SubVal *args, int argc);
 
+static SubVal eval_foreign_method_args(SubForeign *f, const char *method,
+                                       ASTNode *node, int start_idx, Env *env) {
+    int argc = (node->child_count > start_idx) ? (node->child_count - start_idx) : 0;
+    SubVal *argv = argc > 0 ? malloc((size_t)argc * sizeof(SubVal)) : NULL;
+    int evaluated = 0;
+    for (int i = 0; i < argc; i++) {
+        argv[i] = eval(node->children[start_idx + i], env);
+        evaluated++;
+        if (g_runtime_aborted || g_exception_thrown) break;
+    }
+    SubVal res = NULL_VAL;
+    if (!g_runtime_aborted && !g_exception_thrown) {
+        res = foreign_call_method(f, method, argv, argc);
+    }
+    for (int i = 0; i < evaluated; i++) val_free(argv[i]);
+    free(argv);
+    return res;
+}
+
+static SubVal eval_foreign_direct_args(SubForeign *f, ASTNode *node, int start_idx, Env *env) {
+    int argc = (node->child_count > start_idx) ? (node->child_count - start_idx) : 0;
+    SubVal *argv = argc > 0 ? malloc((size_t)argc * sizeof(SubVal)) : NULL;
+    int evaluated = 0;
+    for (int i = 0; i < argc; i++) {
+        argv[i] = eval(node->children[start_idx + i], env);
+        evaluated++;
+        if (g_runtime_aborted || g_exception_thrown) break;
+    }
+    SubVal res = NULL_VAL;
+    if (!g_runtime_aborted && !g_exception_thrown) {
+        res = foreign_call_direct(f, argv, argc);
+    }
+    for (int i = 0; i < evaluated; i++) val_free(argv[i]);
+    free(argv);
+    return res;
+}
+
 static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
 
@@ -2690,6 +2760,12 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
             if (obj.type == VAL_ARRAY && obj.arr) {
                 res = eval_array_method(obj.arr, method, node, env);
+                val_free(obj);
+                return res;
+            }
+
+            if (obj.type == VAL_FOREIGN && obj.foreign) {
+                res = eval_foreign_method_args(obj.foreign, method, node, 0, env);
                 val_free(obj);
                 return res;
             }
@@ -2782,7 +2858,7 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return make_float(0.0);
         }
 
-        /* len: length of string or array */
+        /* len: length of string, array, object, or foreign container */
         if (fn && strcmp(fn, "len") == 0) {
             if (node->child_count > 0) {
                 SubVal v = eval(node->children[0], env);
@@ -2790,6 +2866,7 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
                 if (v.type == VAL_STRING) result = (long long)strlen(v.sv ? v.sv : "");
                 else if (v.type == VAL_ARRAY  && v.arr) result = (long long)v.arr->count;
                 else if (v.type == VAL_OBJECT && v.obj) result = (long long)v.obj->count;
+                else if (v.type == VAL_FOREIGN && v.foreign) result = foreign_len(v.foreign);
                 val_free(v);
                 return make_int(result);
             }
@@ -2912,7 +2989,9 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
         if (fn && strcmp(fn, "split") == 0 && node->child_count > 0) {
             SubVal sv = eval(node->children[0], env);
             SubVal result;
-            if (sv.type == VAL_STRING) {
+            if (sv.type == VAL_FOREIGN && sv.foreign) {
+                result = eval_foreign_method_args(sv.foreign, "split", node, 1, env);
+            } else if (sv.type == VAL_STRING) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = node->child_count > 1 ? &node->children[1] : NULL;
@@ -2924,11 +3003,13 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return result;
         }
 
-        /* join: join array elements with separator */
+        /* join: join array elements with separator (or forward to foreign .join()) */
         if (fn && strcmp(fn, "join") == 0 && node->child_count >= 1) {
             SubVal arr = eval(node->children[0], env);
             SubVal result;
-            if (arr.type == VAL_ARRAY && arr.arr) {
+            if (arr.type == VAL_FOREIGN && arr.foreign) {
+                result = eval_foreign_method_args(arr.foreign, "join", node, 1, env);
+            } else if (arr.type == VAL_ARRAY && arr.arr) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = node->child_count > 1 ? &node->children[1] : NULL;
@@ -2941,10 +3022,12 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
         }
 
         /* substring(s, start[, end]) */
-        if (fn && strcmp(fn, "substring") == 0 && node->child_count >= 2) {
+        if (fn && strcmp(fn, "substring") == 0 && node->child_count >= 1) {
             SubVal sv = eval(node->children[0], env);
             SubVal result;
-            if (sv.type == VAL_STRING) {
+            if (sv.type == VAL_FOREIGN && sv.foreign) {
+                result = eval_foreign_method_args(sv.foreign, "substring", node, 1, env);
+            } else if (sv.type == VAL_STRING && node->child_count >= 2) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = &node->children[1];
@@ -2957,10 +3040,12 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
         }
 
         /* contains(s, sub) */
-        if (fn && strcmp(fn, "contains") == 0 && node->child_count >= 2) {
+        if (fn && strcmp(fn, "contains") == 0 && node->child_count >= 1) {
             SubVal sv = eval(node->children[0], env);
             SubVal result;
-            if (sv.type == VAL_STRING) {
+            if (sv.type == VAL_FOREIGN && sv.foreign) {
+                result = eval_foreign_method_args(sv.foreign, "contains", node, 1, env);
+            } else if (sv.type == VAL_STRING && node->child_count >= 2) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = &node->children[1];
@@ -2973,10 +3058,12 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
         }
 
         /* replace(s, old, new) */
-        if (fn && strcmp(fn, "replace") == 0 && node->child_count >= 3) {
+        if (fn && strcmp(fn, "replace") == 0 && node->child_count >= 1) {
             SubVal sv = eval(node->children[0], env);
             SubVal result;
-            if (sv.type == VAL_STRING) {
+            if (sv.type == VAL_FOREIGN && sv.foreign) {
+                result = eval_foreign_method_args(sv.foreign, "replace", node, 1, env);
+            } else if (sv.type == VAL_STRING && node->child_count >= 3) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = &node->children[1];
@@ -3002,10 +3089,12 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
         }
 
         /* char_at(s, i) */
-        if (fn && strcmp(fn, "char_at") == 0 && node->child_count >= 2) {
+        if (fn && strcmp(fn, "char_at") == 0 && node->child_count >= 1) {
             SubVal sv = eval(node->children[0], env);
             SubVal result;
-            if (sv.type == VAL_STRING) {
+            if (sv.type == VAL_FOREIGN && sv.foreign) {
+                result = eval_foreign_method_args(sv.foreign, "char_at", node, 1, env);
+            } else if (sv.type == VAL_STRING && node->child_count >= 2) {
                 ASTNode temp = *node;
                 temp.child_count = node->child_count - 1;
                 temp.children    = &node->children[1];
@@ -4155,9 +4244,233 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return res;
         }
 
-        /* ==== User-defined function call ==== */
+        /* ---- Universal Polyglot Bridge Builtins ---- */
+
+        if (fn && strcmp(fn, "foreign_import") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("foreign_import needs (lang, spec)");
+                return NULL_VAL;
+            }
+            SubVal lv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal ls = val_to_str(lv);
+            SubVal ss = val_to_str(sv);
+            val_free(lv);
+            val_free(sv);
+            SubVal res = foreign_import(ls.sv ? ls.sv : "", ss.sv ? ss.sv : "");
+            val_free(ls);
+            val_free(ss);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_install") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("foreign_install needs (lang, package)");
+                return NULL_VAL;
+            }
+            SubVal lv = eval(node->children[0], env);
+            SubVal pv = eval(node->children[1], env);
+            SubVal ls = val_to_str(lv);
+            SubVal ps = val_to_str(pv);
+            val_free(lv);
+            val_free(pv);
+            int ok = foreign_install_pkg(ls.sv ? ls.sv : "", ps.sv ? ps.sv : "");
+            val_free(ls);
+            val_free(ps);
+            return make_bool(ok);
+        }
+
+        if (fn && strcmp(fn, "foreign_eval") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("foreign_eval needs (lang, code)");
+                return NULL_VAL;
+            }
+            SubVal lv = eval(node->children[0], env);
+            SubVal cv = eval(node->children[1], env);
+            SubVal ls = val_to_str(lv);
+            SubVal cs = val_to_str(cv);
+            val_free(lv);
+            val_free(cv);
+            SubVal res = foreign_eval_code(ls.sv ? ls.sv : "", cs.sv ? cs.sv : "");
+            val_free(ls);
+            val_free(cs);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_call") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("foreign_call needs (handle[, args_array])");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            if (hv.type != VAL_FOREIGN || !hv.foreign) {
+                val_free(hv);
+                raise_state_error("foreign_call: first argument must be a foreign handle");
+                return NULL_VAL;
+            }
+            SubVal res = NULL_VAL;
+            if (node->child_count >= 2) {
+                SubVal av = eval(node->children[1], env);
+                if (av.type == VAL_ARRAY && av.arr) {
+                    res = foreign_call_direct(hv.foreign, av.arr->items, av.arr->count);
+                } else {
+                    res = foreign_call_direct(hv.foreign, &av, 1);
+                }
+                val_free(av);
+            } else {
+                res = foreign_call_direct(hv.foreign, NULL, 0);
+            }
+            val_free(hv);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_new") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("foreign_new needs (constructor_handle, ...args)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            if (hv.type != VAL_FOREIGN || !hv.foreign) {
+                val_free(hv);
+                raise_state_error("foreign_new: first argument must be a foreign constructor handle");
+                return NULL_VAL;
+            }
+            int argc = node->child_count - 1;
+            SubVal *argv = argc > 0 ? malloc((size_t)argc * sizeof(SubVal)) : NULL;
+            int evaluated = 0;
+            for (int i = 0; i < argc; i++) {
+                argv[i] = eval(node->children[i + 1], env);
+                evaluated++;
+                if (g_runtime_aborted || g_exception_thrown) break;
+            }
+            SubVal res = NULL_VAL;
+            if (!g_runtime_aborted && !g_exception_thrown) {
+                res = foreign_new_instance(hv.foreign, argv, argc);
+            }
+            for (int i = 0; i < evaluated; i++) val_free(argv[i]);
+            free(argv);
+            val_free(hv);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_bind") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("foreign_bind needs (lib, symbol, ret_type, arg_types_array)");
+                return NULL_VAL;
+            }
+            SubVal lv  = eval(node->children[0], env);
+            SubVal sv  = eval(node->children[1], env);
+            SubVal rtv = eval(node->children[2], env);
+            SubVal atv = eval(node->children[3], env);
+            if (lv.type != VAL_FOREIGN || !lv.foreign) {
+                val_free(lv); val_free(sv); val_free(rtv); val_free(atv);
+                raise_state_error("foreign_bind: first argument must be a native library handle");
+                return make_bool(0);
+            }
+            SubVal ss  = val_to_str(sv);
+            SubVal rts = val_to_str(rtv);
+            val_free(sv); val_free(rtv);
+            const char *arg_ts[6] = {NULL};
+            int argc = 0;
+            if (atv.type == VAL_ARRAY && atv.arr) {
+                argc = atv.arr->count;
+                if (argc > 6) argc = 6;
+                for (int i = 0; i < argc; i++) {
+                    arg_ts[i] = (atv.arr->items[i].type == VAL_STRING && atv.arr->items[i].sv)
+                                ? atv.arr->items[i].sv : "i64";
+                }
+            }
+            int ok = foreign_bind_c(lv.foreign, ss.sv ? ss.sv : "",
+                                    rts.sv ? rts.sv : "void", arg_ts, argc);
+            val_free(ss); val_free(rts); val_free(atv); val_free(lv);
+            return make_bool(ok);
+        }
+
+        if (fn && strcmp(fn, "foreign_call_c") == 0) {
+            if (node->child_count < 5) {
+                runtime_error("foreign_call_c needs (lib, symbol, ret_type, arg_types, args)");
+                return NULL_VAL;
+            }
+            SubVal lv   = eval(node->children[0], env);
+            SubVal sv   = eval(node->children[1], env);
+            SubVal rtv  = eval(node->children[2], env);
+            SubVal atv  = eval(node->children[3], env);
+            SubVal argv = eval(node->children[4], env);
+            if (lv.type != VAL_FOREIGN || !lv.foreign) {
+                val_free(lv); val_free(sv); val_free(rtv); val_free(atv); val_free(argv);
+                raise_state_error("foreign_call_c: first argument must be a native library handle");
+                return NULL_VAL;
+            }
+            SubVal ss  = val_to_str(sv);
+            SubVal rts = val_to_str(rtv);
+            val_free(sv); val_free(rtv);
+            const char *arg_ts[6] = {NULL};
+            int argc = 0;
+            if (atv.type == VAL_ARRAY && atv.arr) {
+                argc = atv.arr->count;
+                if (argc > 6) argc = 6;
+                for (int i = 0; i < argc; i++) {
+                    arg_ts[i] = (atv.arr->items[i].type == VAL_STRING && atv.arr->items[i].sv)
+                                ? atv.arr->items[i].sv : "i64";
+                }
+            }
+            SubVal *args_ptr = (argv.type == VAL_ARRAY && argv.arr) ? argv.arr->items : NULL;
+            int args_n = (argv.type == VAL_ARRAY && argv.arr) ? argv.arr->count : 0;
+            if (args_n < argc) argc = args_n;
+            SubVal res = foreign_call_c_oneshot(lv.foreign, ss.sv ? ss.sv : "",
+                                                rts.sv ? rts.sv : "void",
+                                                arg_ts, args_ptr, argc);
+            val_free(ss); val_free(rts); val_free(atv); val_free(argv); val_free(lv);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_rust_crate") == 0) {
+            if (node->child_count < 3) {
+                runtime_error("foreign_rust_crate needs (name, deps_obj, rust_src)");
+                return NULL_VAL;
+            }
+            SubVal nv = eval(node->children[0], env);
+            SubVal dv = eval(node->children[1], env);
+            SubVal sv = eval(node->children[2], env);
+            SubVal ns = val_to_str(nv);
+            SubVal ss = val_to_str(sv);
+            val_free(nv); val_free(sv);
+            SubVal res = foreign_build_rust_crate(ns.sv ? ns.sv : "sub_crate",
+                                                  dv, ss.sv ? ss.sv : "");
+            val_free(ns); val_free(dv); val_free(ss);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "foreign_type") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("foreign_type needs a value");
+                return make_str("");
+            }
+            SubVal v = eval(node->children[0], env);
+            SubVal res = (v.type == VAL_FOREIGN && v.foreign && v.foreign->type_desc)
+                       ? make_str(v.foreign->type_desc)
+                       : make_str(type_name(v.type));
+            val_free(v);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "kw") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("kw needs an object");
+                return NULL_VAL;
+            }
+            SubVal ov = eval(node->children[0], env);
+            SubVal res = foreign_make_kwargs(ov);
+            val_free(ov);
+            return res;
+        }
+
+        /* ==== User-defined function or callable foreign handle ==== */
         if (fn) {
             SubVal fv = env_get_node(node, env, fn);
+            if (fv.type == VAL_FOREIGN && fv.foreign) {
+                return eval_foreign_direct_args(fv.foreign, node, 0, env);
+            }
             if (fv.type == VAL_FUNC && fv.fn) {
                 ASTNode *fn_decl = fv.fn;
                 if (fn_decl->body == NULL) {
@@ -4237,6 +4550,37 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             }
             runtime_error("'%s' is not a function (type: %s)",
                     fn, type_name(fv.type));
+        } else if (node->left) {
+            /* Chained call on an expression: e.g. torch.nn.Linear(4, 2)(x) */
+            SubVal fv = eval(node->left, env);
+            if (fv.type == VAL_FOREIGN && fv.foreign) {
+                SubVal res = eval_foreign_direct_args(fv.foreign, node, 0, env);
+                val_free(fv);
+                return res;
+            }
+            if (fv.type == VAL_FUNC && fv.fn) {
+                ASTNode *fn_decl = fv.fn;
+                interp_check_stack();
+                Env *fn_env = env_new(env);
+                if (fn_decl->children) {
+                    for (int i = 0; i < fn_decl->child_count && i < node->child_count; i++) {
+                        SubVal arg = eval(node->children[i], env);
+                        env_define(fn_env, fn_decl->children[i]->value, arg);
+                        val_free(arg);
+                    }
+                }
+                Env *prev_active = g_active_env;
+                g_active_env = fn_env;
+                SubVal body_res = eval(fn_decl->body, fn_env);
+                g_active_env = prev_active;
+                val_free(body_res);
+                SubVal ret = fn_env->returning ? fn_env->ret_val : NULL_VAL;
+                env_free(fn_env);
+                val_free(fv);
+                return ret;
+            }
+            runtime_error("expression of type %s is not callable", type_name(fv.type));
+            val_free(fv);
         } else {
             runtime_error("call to unnamed expression");
         }
@@ -4464,25 +4808,61 @@ SubVal eval(ASTNode *node, Env *env) {
                 if (node->left->left->type != AST_IDENTIFIER) val_free(target);
                 return rhs;
             }
+            if (target.type == VAL_FOREIGN && target.foreign) {
+                SubVal key_val = eval(node->left->right, env);
+                if (op && strcmp(op, "=") != 0) {
+                    SubVal cur = foreign_getitem(target.foreign, key_val);
+                    SubVal result = NULL_VAL;
+                    if (!g_runtime_aborted && !g_exception_thrown) APPLY_COMPOUND(cur, result);
+                    val_free(cur);
+                    val_free(rhs);
+                    if (!g_runtime_aborted && !g_exception_thrown)
+                        foreign_setitem(target.foreign, key_val, result);
+                    val_free(key_val);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    return result;
+                }
+                foreign_setitem(target.foreign, key_val, rhs);
+                val_free(key_val);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                return rhs;
+            }
             val_free(rhs);
             if (node->left->left->type != AST_IDENTIFIER) val_free(target);
             runtime_error("cannot index-assign into %s", type_name(target.type));
             return NULL_VAL;
         }
 
-        /* Member assignment: obj.field = value or compound (writes objects/classes) */
+        /* Member assignment: obj.field = value or compound (writes objects/classes/foreign) */
         if (node->left && node->left->type == AST_MEMBER_ACCESS) {
             const char *member = node->left->value;
-            if (member && strcmp(member, "length") == 0) {
-                val_free(rhs);
-                runtime_error("cannot assign to read-only property 'length'");
-                return NULL_VAL;
-            }
             SubVal target;
             if (node->left->left->type == AST_IDENTIFIER) {
                 target = env_get_node(node->left->left, env, node->left->left->value);
             } else {
                 target = eval(node->left->left, env);
+            }
+            if (target.type == VAL_FOREIGN && target.foreign) {
+                if (op && strcmp(op, "=") != 0) {
+                    SubVal cur = foreign_getattr(target.foreign, member);
+                    SubVal result = NULL_VAL;
+                    if (!g_runtime_aborted && !g_exception_thrown) APPLY_COMPOUND(cur, result);
+                    val_free(cur);
+                    val_free(rhs);
+                    if (!g_runtime_aborted && !g_exception_thrown)
+                        foreign_setattr(target.foreign, member, result);
+                    if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                    return result;
+                }
+                foreign_setattr(target.foreign, member, rhs);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                return rhs;
+            }
+            if (member && strcmp(member, "length") == 0) {
+                val_free(rhs);
+                if (node->left->left->type != AST_IDENTIFIER) val_free(target);
+                runtime_error("cannot assign to read-only property 'length'");
+                return NULL_VAL;
             }
             if (target.type != VAL_OBJECT || !target.obj) {
                 val_free(rhs);
@@ -5125,6 +5505,13 @@ SubVal eval(ASTNode *node, Env *env) {
             return inst;
         }
 
+        /* Foreign object/module attribute access (e.g. tensor.shape, math.pi) */
+        if (obj.type == VAL_FOREIGN && obj.foreign) {
+            SubVal result = foreign_getattr(obj.foreign, member);
+            val_free(obj);
+            return result;
+        }
+
         val_free(obj);
         runtime_error("cannot access property '%s' on %s",
                 member, type_name(obj.type));
@@ -5179,6 +5566,14 @@ SubVal eval(ASTNode *node, Env *env) {
             SubVal key_val = val_to_str(idx);
             SubVal result = val_copy(object_get(container.obj, key_val.sv));
             val_free(key_val);
+            val_free(container);
+            val_free(idx);
+            return result;
+        }
+
+        /* Foreign container indexing: tensor[0], pydict["k"], js_arr[i] */
+        if (container.type == VAL_FOREIGN && container.foreign) {
+            SubVal result = foreign_getitem(container.foreign, idx);
             val_free(container);
             val_free(idx);
             return result;
@@ -6485,8 +6880,10 @@ int interpret_file(const char *path) {
         }
     }
 
-    /* Reclaim any remaining cyclic container graphs cleanly before exit. */
+    /* Reclaim any remaining cyclic container graphs cleanly before exit,
+       and shut down any persistent polyglot worker processes. */
     gc_collect_internal();
+    foreign_shutdown();
 
     parser_free_ast(ast);
     lexer_free_tokens(toks, ntok);

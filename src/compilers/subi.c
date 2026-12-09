@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "sub_compiler.h"
 #include "interpreter.h"
+#include "foreign.h"
 
 /* interpreter.c: run f(arg) on a thread with a large stack. */
 int interp_run_on_big_stack(void *(*fn)(void *), void *arg);
@@ -20,14 +21,15 @@ int interp_run_on_big_stack(void *(*fn)(void *), void *arg);
 
 static void repl_print_val(SubVal v) {
     switch (v.type) {
-        case VAL_INT:    printf("%lld\n", v.iv); break;
-        case VAL_FLOAT:  printf("%g\n", v.fv);   break;
-        case VAL_BOOL:   printf("%s\n", v.bv ? "true" : "false"); break;
-        case VAL_STRING: printf("\"%s\"\n", v.sv ? v.sv : ""); break;
-        case VAL_NULL:   printf("null\n"); break;
-        case VAL_FUNC:   printf("<function>\n"); break;
-        case VAL_ARRAY:  printf("<array>\n"); break;
-        case VAL_OBJECT: printf("<object>\n"); break;
+        case VAL_INT:     printf("%lld\n", v.iv); break;
+        case VAL_FLOAT:   printf("%g\n", v.fv);   break;
+        case VAL_BOOL:    printf("%s\n", v.bv ? "true" : "false"); break;
+        case VAL_STRING:  printf("\"%s\"\n", v.sv ? v.sv : ""); break;
+        case VAL_NULL:    printf("null\n"); break;
+        case VAL_FUNC:    printf("<function>\n"); break;
+        case VAL_ARRAY:   printf("<array>\n"); break;
+        case VAL_OBJECT:  printf("<object>\n"); break;
+        case VAL_FOREIGN: printf("%s\n", (v.foreign && v.foreign->repr_str) ? v.foreign->repr_str : "<foreign>"); break;
     }
 }
 

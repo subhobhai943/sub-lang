@@ -10,6 +10,7 @@
 #include "codegen_cpp.h"
 #include "codegen_infer.h"
 #include "native.h"
+#include "foreign.h"
 #include "logo.h"
 #include "windows_compat.h"
 
@@ -245,12 +246,18 @@ static void print_help(const char *prog) {
     printf("    ruby / rb        Ruby\n");
     printf("    assembly / asm   x86-64 Assembly\n");
     printf("    css              CSS Stylesheet\n\n");
+    printf("  Polyglot package manager (install libraries from ANY ecosystem):\n");
+    printf("    %s install python:<pkg>  # Install PyTorch, TensorFlow, NumPy, etc.\n", prog);
+    printf("    %s install js:<pkg>      # Install npm packages (lodash, express, ...)\n", prog);
+    printf("    %s install rust:<crate>  # Build & link Rust crate (candle-core, ...)\n", prog);
+    printf("    %s install list          # Show installed polyglot packages\n\n", prog);
     printf("Examples:\n");
     printf("  %s hello.sb              # Compile for Linux (hello.c)\n", prog);
     printf("  %s hello.sb android      # Compile for Android (SubProgram.java)\n", prog);
     printf("  %s hello.sb python       # Transpile to Python (hello.py)\n", prog);
     printf("  %s hello.sb rust         # Transpile to Rust (hello.rs)\n", prog);
     printf("  %s hello.sb js           # Transpile to JavaScript (hello.js)\n", prog);
+    printf("  %s install python:torch  # Install PyTorch for `import \"python:torch\"`\n", prog);
     printf("  %s hello.sb --help       # Show this help message\n\n", prog);
 }
 
@@ -276,7 +283,40 @@ int main(int argc, char *argv[]) {
         print_help(argv[0]);
         return 1;
     }
-    
+
+    // Polyglot package manager:
+    //   sub install python:torch
+    //   sub install js:lodash
+    //   sub install rust:candle-core
+    //   sub install list
+    if (strcmp(argv[1], "install") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s install <lang>:<package> | list\n", argv[0]);
+            fprintf(stderr, "  e.g. %s install python:torch\n", argv[0]);
+            fprintf(stderr, "       %s install js:lodash\n", argv[0]);
+            fprintf(stderr, "       %s install rust:candle-core\n", argv[0]);
+            return 1;
+        }
+        if (strcmp(argv[2], "list") == 0) {
+            return foreign_list_pkgs() ? 0 : 1;
+        }
+        if (argc >= 4 && strchr(argv[2], ':') == NULL) {
+            /* sub install python torch */
+            return foreign_install_pkg(argv[2], argv[3]) ? 0 : 1;
+        }
+        const char *colon = strchr(argv[2], ':');
+        if (!colon || colon == argv[2] || !colon[1]) {
+            fprintf(stderr, "Error: expected '<lang>:<package>' (e.g. python:torch, js:lodash, rust:candle-core)\n");
+            return 1;
+        }
+        char lang[32];
+        size_t llen = (size_t)(colon - argv[2]);
+        if (llen >= sizeof(lang)) llen = sizeof(lang) - 1;
+        memcpy(lang, argv[2], llen);
+        lang[llen] = '\0';
+        return foreign_install_pkg(lang, colon + 1) ? 0 : 1;
+    }
+
     const char *input_file = argv[1];
     const char *target_str = argc > 2 ? argv[2] : "linux";
 

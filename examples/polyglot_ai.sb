@@ -1,0 +1,41 @@
+// SUB Universal Polyglot Bridge Showcase
+// Run directly with: ./subi examples/polyglot_ai.sb
+//
+// Install any third-party ecosystem library with one command:
+//   ./sub install python:torch         -> import "python:torch" as torch
+//   ./sub install python:tensorflow    -> import "python:tensorflow" as tf
+//   ./sub install js:lodash            -> import "js:lodash" as _
+//   ./sub install rust:candle-core     -> import "rust:candle_core" as candle
+
+import "python:math" as pymath
+import "python:statistics" as pystats
+import "js:crypto" as node_crypto
+import "js:path" as node_path
+
+println("=== SUB Universal Polyglot Bridge ===")
+
+// 1. Call Python's math & statistics modules directly
+let scores = [0.82, 0.91, 0.87, 0.95, 0.89]
+let avg = pystats.mean(scores)
+let stdev = pystats.stdev(scores)
+println("Python mean:", avg, "stdev:", pymath.floor(stdev * 10000) / 10000.0)
+
+// 2. Call Node.js built-ins (including chained live JS handles)
+let model_path = node_path.join("checkpoints", "v1", "model.safetensors")
+let digest = node_crypto.createHash("sha256").update(model_path).digest("hex")
+println("Node path:", model_path)
+println("Node SHA-256:", digest)
+
+// 3. Verify Node's crypto output against SUB's built-in SHA-256
+println("Matches SUB SHA-256:", digest == sha256(model_path))
+
+// 4. Live stateful Python object handle + SUB transactional safety
+let state = {epoch: 0, loss: 1.0}
+let model = foreign_eval("python", "type('LinearModel', (), {'__init__': lambda self, w: setattr(self, 'w', w), 'predict': lambda self, x: round(self.w * x, 4)})(2.5)")
+
+tx(state) {
+    state.epoch = 1
+    state.loss = pymath.fabs(10.0 - model.predict(4.0))
+}
+println("Model predict(4.0):", model.predict(4.0), "| state:", state)
+println("State fingerprint:", fingerprint(state))

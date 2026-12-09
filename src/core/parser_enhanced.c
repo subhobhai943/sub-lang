@@ -1659,6 +1659,71 @@ static ASTNode* parse_switch(ParserState *state) {
     return switch_node;
 }
 
+static int is_foreign_import_prefix(const char *s, char *lang_out, size_t lang_sz,
+                                    const char **spec_out) {
+    if (!s) return 0;
+    const char *colon = strchr(s, ':');
+    if (!colon || colon == s) return 0;
+    size_t plen = (size_t)(colon - s);
+    if (plen >= lang_sz) return 0;
+    static const char *const prefixes[] = {
+        "python", "py", "js", "node", "javascript",
+        "rust", "rs", "c", "cpp", "native", NULL
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        if (strlen(prefixes[i]) == plen && strncmp(s, prefixes[i], plen) == 0) {
+            memcpy(lang_out, s, plen);
+            lang_out[plen] = '\0';
+            *spec_out = colon + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void derive_foreign_alias(const char *spec, char *out, size_t out_sz) {
+    if (!spec || !spec[0] || out_sz < 2) {
+        snprintf(out, out_sz, "foreign_mod");
+        return;
+    }
+    /* Take the last path/module component */
+    const char *seg = spec;
+    for (const char *p = spec; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':') seg = p + 1;
+    }
+    /* For dotted module paths like "torch.nn", use last segment unless it is a shared-lib ext */
+    const char *last_dot = strrchr(seg, '.');
+    int is_lib_ext = last_dot &&
+                     (strcmp(last_dot, ".so") == 0 || strcmp(last_dot, ".dylib") == 0 ||
+                      strcmp(last_dot, ".dll") == 0 || strcmp(last_dot, ".mjs") == 0 ||
+                      strcmp(last_dot, ".cjs") == 0 || strcmp(last_dot, ".js") == 0 ||
+                      strcmp(last_dot, ".py") == 0 || strstr(seg, ".so.") != NULL);
+    const char *start = seg;
+    const char *end = spec + strlen(spec);
+    if (is_lib_ext) {
+        const char *dot = strchr(seg, '.');
+        if (dot && dot > seg) end = dot;
+    } else if (last_dot && last_dot[1] != '\0') {
+        start = last_dot + 1;
+    }
+
+    size_t j = 0;
+    for (const char *p = start; p < end && j + 1 < out_sz; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '_') {
+            if (j == 0 && isdigit(c) && j + 2 < out_sz) out[j++] = '_';
+            out[j++] = (char)c;
+        } else if (c == '-') {
+            out[j++] = '_';
+        }
+    }
+    if (j == 0) {
+        snprintf(out, out_sz, "foreign_mod");
+    } else {
+        out[j] = '\0';
+    }
+}
+
 static ASTNode* parse_import(ParserState *state) {
     Token *start = current_token(state);
     advance(state); /* consume 'import' */
@@ -1670,8 +1735,10 @@ static ASTNode* parse_import(ParserState *state) {
     }
 
     const char *module_name = NULL;
+    int is_string_lit = 0;
     if (module_tok->type == TOKEN_STRING_LITERAL) {
         module_name = module_tok->value;
+        is_string_lit = 1;
         advance(state);
     } else if (module_tok->type == TOKEN_IDENTIFIER) {
         module_name = module_tok->value;
@@ -1679,6 +1746,52 @@ static ASTNode* parse_import(ParserState *state) {
     } else {
         parser_error(state, "Expected string literal or identifier as module name");
         return NULL;
+    }
+
+    /* Universal Polyglot Bridge import:
+         import "python:torch" as torch
+         import "js:crypto" as crypto
+         import "rust:candle_core" as candle
+         import "c:libm.so.6" as libm
+       Desugars directly into `let <alias> = foreign_import("<lang>", "<spec>")`
+       so zero new reserved keywords are needed ('as' is parsed contextually). */
+    char flang[32];
+    const char *fspec = NULL;
+    if (is_string_lit && is_foreign_import_prefix(module_name, flang, sizeof(flang), &fspec)) {
+        char alias_buf[128];
+        Token *next_tok = current_token(state);
+        if (next_tok && next_tok->type == TOKEN_IDENTIFIER &&
+            next_tok->value && strcmp(next_tok->value, "as") == 0) {
+            advance(state); /* consume contextual 'as' */
+            Token *alias_tok = expect(state, TOKEN_IDENTIFIER,
+                                      "Expected alias identifier after 'as'");
+            if (!alias_tok || !alias_tok->value) return NULL;
+            snprintf(alias_buf, sizeof(alias_buf), "%s", alias_tok->value);
+        } else {
+            derive_foreign_alias(fspec, alias_buf, sizeof(alias_buf));
+        }
+
+        ASTNode *call = create_node(AST_CALL_EXPR, start, "foreign_import");
+        ASTNode *arg_lang = create_node(AST_LITERAL, module_tok, flang);
+        ASTNode *arg_spec = create_node(AST_LITERAL, module_tok, fspec);
+        ASTNode *decl = create_node(AST_VAR_DECL, start, alias_buf);
+        if (!call || !arg_lang || !arg_spec || !decl) {
+            parser_free_ast(call);
+            parser_free_ast(arg_lang);
+            parser_free_ast(arg_spec);
+            parser_free_ast(decl);
+            return NULL;
+        }
+        arg_lang->data_type = TYPE_STRING;
+        arg_spec->data_type = TYPE_STRING;
+        if (!add_child(call, arg_lang) || !add_child(call, arg_spec)) {
+            parser_free_ast(call);
+            parser_free_ast(decl);
+            return NULL;
+        }
+        decl->data_type = TYPE_AUTO;
+        decl->right = call;
+        return decl;
     }
 
     /* Resolve and splice. The module's statements are returned inside an

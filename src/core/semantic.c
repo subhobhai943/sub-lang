@@ -610,7 +610,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 if (fn_name && (strcmp(fn_name, "sha256") == 0 ||
                                 strcmp(fn_name, "fast_backend") == 0 ||
-                                strcmp(fn_name, "fingerprint") == 0)) {
+                                strcmp(fn_name, "fingerprint") == 0 ||
+                                strcmp(fn_name, "foreign_type") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_STRING;
@@ -627,7 +628,9 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "undo") == 0 ||
                                 strcmp(fn_name, "redo") == 0 ||
                                 strcmp(fn_name, "tcp_close") == 0 ||
-                                strcmp(fn_name, "ffi_close") == 0)) {
+                                strcmp(fn_name, "ffi_close") == 0 ||
+                                strcmp(fn_name, "foreign_install") == 0 ||
+                                strcmp(fn_name, "foreign_bind") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_BOOL;
@@ -649,7 +652,14 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "guard") == 0 ||
                                 strcmp(fn_name, "freeze") == 0 ||
                                 strcmp(fn_name, "timeline") == 0 ||
-                                strcmp(fn_name, "ffi_call") == 0)) {
+                                strcmp(fn_name, "ffi_call") == 0 ||
+                                strcmp(fn_name, "foreign_import") == 0 ||
+                                strcmp(fn_name, "foreign_eval") == 0 ||
+                                strcmp(fn_name, "foreign_call") == 0 ||
+                                strcmp(fn_name, "foreign_new") == 0 ||
+                                strcmp(fn_name, "foreign_call_c") == 0 ||
+                                strcmp(fn_name, "foreign_rust_crate") == 0 ||
+                                strcmp(fn_name, "kw") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_AUTO;
@@ -785,6 +795,13 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 
                 LocalSymbolEntry *entry = lookup_symbol(table, fn_name);
+                if (entry && !entry->is_function &&
+                    (entry->data_type == TYPE_AUTO || entry->data_type == TYPE_FUNCTION)) {
+                    for (int i = 0; i < node->child_count; i++)
+                        check_expression_type(node->children[i], table);
+                    node->data_type = TYPE_AUTO;
+                    return TYPE_AUTO;
+                }
                 if (!entry || !entry->is_function) {
                     char error_msg[256];
                     snprintf(error_msg, sizeof(error_msg),

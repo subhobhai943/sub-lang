@@ -478,6 +478,16 @@ def main():
     else:
         fail("subi: unique reversible state features", f"exit {rc}: {out}")
 
+    polyglot_file = os.path.join(SCRIPT_DIR, "test_polyglot_bridge.sb")
+    if tool_available("python3") and tool_available("node") and tool_available("gcc") and os.name != "nt":
+        rc, out = run([SUBI, polyglot_file], cwd=ROOT_DIR)
+        if rc == 0 and "POLYGLOT_BRIDGE_OK:" in out:
+            print("  OK   subi: universal polyglot bridge (Python + Node.js + Native C/Rust FFI)")
+        else:
+            fail("subi: universal polyglot bridge", f"exit {rc}: {out}")
+    else:
+        print("  SKIP subi: universal polyglot bridge (requires python3, node, gcc on POSIX)")
+
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
     # concatenation.

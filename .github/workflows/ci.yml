@@ -79,6 +79,9 @@ jobs:
       - name: Regression tests
         run: python3 tests/run_tests.py
 
+      - name: HTTP server, TCP socket, and FFI tests
+        run: python3 tests/test_server_ffi.py
+
       - name: Conformance (targets available on every runner)
         # python3 and a C/C++ compiler are present everywhere; the full
         # multi-language sweep runs once, in the `conformance` job.
@@ -299,9 +302,9 @@ jobs:
           status=0
           for f in examples/*.sb tests/conformance/*.sb calculator.sb test_hello.sb; do
             [ -e "$f" ] || continue
-            if ./subi "$f" 2>&1 >/dev/null </dev/null | grep -q "is deprecated"; then
+            if timeout 5 ./subi "$f" 2>&1 >/dev/null </dev/null | grep -q "is deprecated"; then
               echo "::error file=$f::uses deprecated syntax"
-              ./subi "$f" 2>&1 >/dev/null </dev/null | grep "is deprecated"
+              timeout 5 ./subi "$f" 2>&1 >/dev/null </dev/null | grep "is deprecated"
               status=1
             fi
           done

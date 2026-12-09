@@ -531,8 +531,11 @@ static int vm_ast_supported(ASTNode *node, int depth) {
     case AST_FFI_DECL:
         return 0;
     case AST_CALL_EXPR:
-        /* guard() can attach SUB predicate closures that run inside the tree-walker env */
-        if (node->value && strcmp(node->value, "guard") == 0) return 0;
+        /* guard() can attach SUB predicate closures that run inside the tree-walker env.
+           Polyglot bridge builtins produce VAL_FOREIGN handles handled by the tree-walker. */
+        if (node->value && (strcmp(node->value, "guard") == 0 ||
+                            strcmp(node->value, "kw") == 0 ||
+                            strncmp(node->value, "foreign_", 8) == 0)) return 0;
         break;
     case AST_FUNCTION_DECL:
         /* Nested functions capturing enclosing locals use tree-walker */
@@ -752,6 +755,9 @@ static int is_known_builtin(const char *name) {
         "snapshot", "restore", "diff", "fingerprint",
         "guard", "guards", "freeze", "is_frozen",
         "timeline", "undo", "redo", "history",
+        "foreign_import", "foreign_install", "foreign_eval",
+        "foreign_call", "foreign_new", "foreign_bind",
+        "foreign_call_c", "foreign_rust_crate", "foreign_type", "kw",
         NULL
     };
     for (int i = 0; builtins[i]; i++)

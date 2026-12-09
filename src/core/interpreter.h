@@ -18,6 +18,7 @@ typedef struct SubProvenance SubProvenance;
 struct SubFastMap;
 struct SubGuard;
 struct SubTimeline;
+struct SubForeign;
 
 /* ---------- Cycle-Collecting GC Header ---------- */
 
@@ -71,19 +72,21 @@ typedef enum {
     VAL_NULL,
     VAL_FUNC,
     VAL_ARRAY,
-    VAL_OBJECT
+    VAL_OBJECT,
+    VAL_FOREIGN
 } ValType;
 
 struct SubVal {
     ValType type;
     union {
-        long long   iv;
-        double      fv;
-        char       *sv;
-        int         bv;
-        ASTNode    *fn;     /* function declaration AST node   */
-        SubArray   *arr;
-        SubObject  *obj;
+        long long          iv;
+        double             fv;
+        char              *sv;
+        int                bv;
+        ASTNode           *fn;      /* function declaration AST node   */
+        SubArray          *arr;
+        SubObject         *obj;
+        struct SubForeign *foreign; /* live foreign runtime/FFI handle */
     };
     SubProvenance *provenance;
 };
