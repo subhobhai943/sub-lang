@@ -585,6 +585,13 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "tcp_port") == 0 ||
                                 strcmp(fn_name, "http_send_response") == 0 ||
                                 strcmp(fn_name, "http_respond") == 0 ||
+                                strcmp(fn_name, "tls_listen") == 0 ||
+                                strcmp(fn_name, "tls_accept") == 0 ||
+                                strcmp(fn_name, "tls_connect") == 0 ||
+                                strcmp(fn_name, "tls_write") == 0 ||
+                                strcmp(fn_name, "tls_port") == 0 ||
+                                strcmp(fn_name, "https_send_response") == 0 ||
+                                strcmp(fn_name, "https_respond") == 0 ||
                                 strcmp(fn_name, "time_ms") == 0 ||
                                 strcmp(fn_name, "ffi_open") == 0 ||
                                 strcmp(fn_name, "ffi_sym") == 0 ||
@@ -617,6 +624,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "fast_hex_decode") == 0 ||
                                 strcmp(fn_name, "fast_url_encode") == 0 ||
                                 strcmp(fn_name, "fast_url_decode") == 0 ||
+                                strcmp(fn_name, "tls_version") == 0 ||
+                                strcmp(fn_name, "tls_last_error") == 0 ||
+                                strcmp(fn_name, "tls_read") == 0 ||
+                                strcmp(fn_name, "tls_peer") == 0 ||
                                 strcmp(fn_name, "fingerprint") == 0 ||
                                 strcmp(fn_name, "foreign_type") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
@@ -635,6 +646,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "undo") == 0 ||
                                 strcmp(fn_name, "redo") == 0 ||
                                 strcmp(fn_name, "tcp_close") == 0 ||
+                                strcmp(fn_name, "tls_available") == 0 ||
+                                strcmp(fn_name, "tls_close") == 0 ||
                                 strcmp(fn_name, "ffi_close") == 0 ||
                                 strcmp(fn_name, "foreign_install") == 0 ||
                                 strcmp(fn_name, "foreign_bind") == 0 ||
@@ -708,7 +721,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                 }
                 if (fn_name && (strcmp(fn_name, "exec") == 0 ||
                                 strcmp(fn_name, "gc_stats") == 0 ||
-                                strcmp(fn_name, "http_read_request") == 0)) {
+                                strcmp(fn_name, "http_read_request") == 0 ||
+                                strcmp(fn_name, "tls_info") == 0 ||
+                                strcmp(fn_name, "https_read_request") == 0 ||
+                                strcmp(fn_name, "https_request") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_OBJECT;

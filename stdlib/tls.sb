@@ -1,0 +1,48 @@
+# ============================================================
+# SUB Standard Library - tls
+#
+#   import "tls"
+#
+# TLS 1.2 / 1.3 server and client helpers built on the runtime
+# tls_* primitives (dynamically loaded OpenSSL 1.1+ / 3.x).
+# Compatible with both the interpreter (subi) and compiled C backend (subc).
+#
+# Security defaults:
+#   - Minimum TLS 1.2 enforced (TLS 1.3 negotiated when supported).
+#   - Server verifies PEM certificate chain matches private key on bind.
+#   - Client enforces CA certificate + SNI + hostname/IP verification
+#     by default (tls_client_connect / tls_client_connect_ca).
+# ============================================================
+
+fn tls_is_ready(): bool {
+    return tls_available()
+}
+
+fn tls_server_start(host: string, port: int, cert_path: string, key_path: string): int {
+    return tls_listen(host, port, cert_path, key_path)
+}
+
+fn tls_mtls_server_start(host: string, port: int, cert_path: string, key_path: string, client_ca_path: string): int {
+    return tls_listen(host, port, cert_path, key_path, client_ca_path)
+}
+
+fn tls_client_connect(host: string, port: int): int {
+    return tls_connect(host, port, true)
+}
+
+fn tls_client_connect_ca(host: string, port: int, ca_path: string): int {
+    return tls_connect(host, port, true, ca_path)
+}
+
+# Explicit opt-in for local development with untrusted self-signed certificates.
+fn tls_client_connect_insecure(host: string, port: int): int {
+    return tls_connect(host, port, false)
+}
+
+fn tls_send(conn: int, data: string): int {
+    return tls_write(conn, data)
+}
+
+fn tls_recv(conn: int, max_bytes: int): string {
+    return tls_read(conn, max_bytes)
+}

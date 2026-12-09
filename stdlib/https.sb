@@ -1,0 +1,282 @@
+# ============================================================
+# SUB Standard Library - https
+#
+#   import "https"
+#
+# Production-ready HTTPS/1.1 backend server & client helpers
+# built on TLS 1.2 / 1.3 (tls_* and https_* runtime primitives).
+# Compatible with both the interpreter (subi) and compiled C backend (subc).
+# ============================================================
+
+import "strings"
+import "url"
+import "tls"
+
+# ---- Server lifecycle ----
+
+fn https_listen(host: string, port: int, cert_path: string, key_path: string): int {
+    return tls_listen(host, port, cert_path, key_path)
+}
+
+fn https_listen_mtls(host: string, port: int, cert_path: string, key_path: string, client_ca_path: string): int {
+    return tls_listen(host, port, cert_path, key_path, client_ca_path)
+}
+
+fn https_accept(server_handle: int): int {
+    return tls_accept(server_handle)
+}
+
+fn https_close(handle: int): bool {
+    return tls_close(handle)
+}
+
+fn https_port(server_handle: int): int {
+    return tls_port(server_handle)
+}
+
+# ---- Status text ----
+
+fn https_status_text(code: int): string {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 202 { return "Accepted" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 307 { return "Temporary Redirect" }
+    if code == 308 { return "Permanent Redirect" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 413 { return "Payload Too Large" }
+    if code == 422 { return "Unprocessable Entity" }
+    if code == 429 { return "Too Many Requests" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    if code >= 200 && code < 300 { return "OK" }
+    return "Error"
+}
+
+# ---- Response helpers (with security headers by default) ----
+
+fn https_respond_secure(conn: int, status: int, content_type: string, body: string): int {
+    let hdrs = {
+        "Content-Type": content_type,
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer"
+    }
+    return https_respond(conn, status, hdrs, body)
+}
+
+fn https_ok(conn: int, body: string): int {
+    return https_respond_secure(conn, 200, "text/plain; charset=utf-8", body)
+}
+
+fn https_text(conn: int, status: int, body: string): int {
+    return https_respond_secure(conn, status, "text/plain; charset=utf-8", body)
+}
+
+fn https_html(conn: int, status: int, html: string): int {
+    return https_respond_secure(conn, status, "text/html; charset=utf-8", html)
+}
+
+fn https_json(conn: int, status: int, json_body: string): int {
+    return https_respond_secure(conn, status, "application/json; charset=utf-8", json_body)
+}
+
+fn https_created(conn: int, json_body: string): int {
+    return https_json(conn, 201, json_body)
+}
+
+fn https_no_content(conn: int): int {
+    return https_respond_secure(conn, 204, "text/plain; charset=utf-8", "")
+}
+
+fn https_redirect(conn: int, location: string, permanent: bool): int {
+    let code = permanent ? 301 : 302
+    let hdrs = {
+        "Location": location,
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff"
+    }
+    return https_respond(conn, code, hdrs, "")
+}
+
+fn https_bad_request(conn: int, message: string): int {
+    return https_json(conn, 400, "{\"error\":\"" + https_escape_json(message) + "\"}")
+}
+
+fn https_unauthorized(conn: int, message: string): int {
+    let hdrs = {
+        "Content-Type": "application/json; charset=utf-8",
+        "WWW-Authenticate": "Bearer",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff"
+    }
+    return https_respond(conn, 401, hdrs, "{\"error\":\"" + https_escape_json(message) + "\"}")
+}
+
+fn https_forbidden(conn: int, message: string): int {
+    return https_json(conn, 403, "{\"error\":\"" + https_escape_json(message) + "\"}")
+}
+
+fn https_not_found(conn: int, message: string): int {
+    return https_json(conn, 404, "{\"error\":\"" + https_escape_json(message) + "\"}")
+}
+
+fn https_method_not_allowed(conn: int, allowed: string): int {
+    let hdrs = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Allow": allowed,
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff"
+    }
+    return https_respond(conn, 405, hdrs, "{\"error\":\"Method Not Allowed\"}")
+}
+
+fn https_error(conn: int, message: string): int {
+    return https_json(conn, 500, "{\"error\":\"" + https_escape_json(message) + "\"}")
+}
+
+# ---- Safe output escaping ----
+
+fn https_escape_html(s: string): string {
+    return escape_html(s)
+}
+
+fn https_escape_json(s: string): string {
+    let out = ""
+    let i = 0
+    let n = len(s)
+    while i < n {
+        let ch = char_at(s, i)
+        if ch == "\\" {
+            out = out + "\\\\"
+        } elif ch == "\"" {
+            out = out + "\\\""
+        } elif ch == "\n" {
+            out = out + "\\n"
+        } elif ch == "\r" {
+            out = out + "\\r"
+        } elif ch == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+# ---- Request, query, auth & Express-style routing helpers ----
+
+fn https_query_get(query: string, key: string, default_val: string): string {
+    if !query_has(query, key) {
+        return default_val
+    }
+    return query_get(query, key)
+}
+
+fn https_bearer_from_header(auth_header: string): string {
+    let trimmed = trim(auth_header)
+    if len(trimmed) < 7 {
+        return ""
+    }
+    let prefix = lower(substring(trimmed, 0, 7))
+    if prefix == "bearer " {
+        return trim(substring(trimmed, 7, len(trimmed)))
+    }
+    return ""
+}
+
+# Constant-time string equality for verifying API tokens and webhook secrets
+fn https_ct_equal(a: string, b: string): bool {
+    let la = len(a)
+    let lb = len(b)
+    let diff = la == lb ? 0 : 1
+    let max_len = la > lb ? la : lb
+    let i = 0
+    while i < max_len {
+        let ca = i < la ? ord(char_at(a, i)) : 0
+        let cb = i < lb ? ord(char_at(b, i)) : 0
+        if ca != cb {
+            diff = diff + 1
+        }
+        i = i + 1
+    }
+    return diff == 0
+}
+
+fn https_route_prefix(path: string, prefix: string): bool {
+    return starts_with(path, prefix)
+}
+
+# Matches Express-style route patterns such as "/api/users/:id/posts/:post_id"
+fn https_route_matches(pattern: string, path: string): bool {
+    let p_parts = split(pattern, "/")
+    let u_parts = split(path, "/")
+    if len(p_parts) != len(u_parts) {
+        return false
+    }
+    let i = 0
+    while i < len(p_parts) {
+        let seg = p_parts[i]
+        let actual = u_parts[i]
+        if len(seg) > 0 && char_at(seg, 0) == ":" {
+            if len(actual) == 0 {
+                return false
+            }
+        } else {
+            if seg != actual {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+# Extracts a named :param from an Express-style route pattern, or "" if not found
+fn https_route_param(pattern: string, path: string, param_name: string): string {
+    let p_parts = split(pattern, "/")
+    let u_parts = split(path, "/")
+    if len(p_parts) != len(u_parts) {
+        return ""
+    }
+    let target = ":" + param_name
+    let i = 0
+    while i < len(p_parts) {
+        if p_parts[i] == target {
+            return u_parts[i]
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+# ---- Verified HTTPS client convenience wrappers ----
+
+fn https_get(url: string) {
+    return https_request("GET", url, null, "", true)
+}
+
+fn https_get_ca(url: string, ca_path: string) {
+    return https_request("GET", url, null, "", true, ca_path)
+}
+
+fn https_post_json(url: string, json_body: string) {
+    let hdrs = { "Content-Type": "application/json" }
+    return https_request("POST", url, hdrs, json_body, true)
+}
+
+fn https_post_json_ca(url: string, json_body: string, ca_path: string) {
+    let hdrs = { "Content-Type": "application/json" }
+    return https_request("POST", url, hdrs, json_body, true, ca_path)
+}

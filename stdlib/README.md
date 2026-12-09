@@ -66,6 +66,47 @@ Archive extraction is not yet exposed as a builtin: the current runtime does
 not include a safe, cross-platform tar/gzip library, and this implementation
 does not shell out to `tar` on untrusted archive paths.
 
+## tls
+
+```coffee
+import "tls"
+```
+
+TLS 1.2 / 1.3 server and client transport built on dynamically loaded OpenSSL
+(`libssl.so.3` / `libssl.so.1.1` / `libssl.3.dylib`). Minimum TLS 1.2 is
+enforced on both servers and clients, and client connections verify peer
+certificates, SNI, and hostnames by default.
+
+| | |
+|---|---|
+| `tls_is_ready()`, `tls_version()`, `tls_last_error()` | runtime availability and diagnostics |
+| `tls_server_start(host, port, cert, key)` | bind a TLS 1.2+ server socket |
+| `tls_mtls_server_start(host, port, cert, key, client_ca)` | bind a mutual-TLS (mTLS) server |
+| `tls_accept(srv)`, `tls_port(srv)`, `tls_info(conn)` | accept handshakes and inspect protocol/cipher |
+| `tls_client_connect(host, port)` | verified TLS client (system CA store) |
+| `tls_client_connect_ca(host, port, ca_path)` | verified TLS client (custom PEM CA) |
+| `tls_send(conn, data)`, `tls_recv(conn, max)`, `tls_close(h)` | encrypted stream I/O and graceful shutdown |
+
+## https
+
+```coffee
+import "https"
+```
+
+HTTPS/1.1 backend server, Express-style routing, security headers, and verified
+HTTPS client helpers built on `tls`. Works in both `subi` and `subc`.
+
+| | |
+|---|---|
+| `https_listen(host, port, cert, key)` / `https_listen_mtls(...)` | start an HTTPS (or mTLS) server |
+| `https_accept(srv)`, `https_read_request(conn)`, `https_close(h)` | accept and parse encrypted HTTP/1.1 requests |
+| `https_ok`, `https_json`, `https_html`, `https_text`, `https_created` | responses with HSTS + nosniff + X-Frame-Options |
+| `https_respond(conn, status, headers, body)` | custom headers with CRLF injection sanitization |
+| `https_bad_request`, `https_unauthorized`, `https_forbidden`, `https_not_found` | JSON error responses |
+| `https_route_matches(pattern, path)`, `https_route_param(pattern, path, name)` | `:param` route matching |
+| `https_query_get`, `https_bearer_from_header`, `https_escape_html`, `https_escape_json` | request/auth/escaping helpers |
+| `https_get`, `https_get_ca`, `https_post_json`, `https_post_json_ca`, `https_request` | verified HTTPS/1.1 client |
+
 Run `examples/stdlib_tour.sb` to see the whole library working:
 
 ```console

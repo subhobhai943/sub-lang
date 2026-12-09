@@ -1730,6 +1730,135 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
                         sb_append(sb, "))");
                     }
+                } else if (strcmp(fn, "tls_available") == 0) {
+                    sb_append(sb, "(sub_tls_available() != 0)");
+                } else if (strcmp(fn, "tls_version") == 0) {
+                    sb_append(sb, "sub_strdup(sub_tls_version())");
+                } else if (strcmp(fn, "tls_last_error") == 0) {
+                    sb_append(sb, "sub_strdup(sub_tls_last_error())");
+                } else if (strcmp(fn, "tls_listen") == 0) {
+                    sb_append(sb, "sub_tls_listen((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"0.0.0.0\"");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "443");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 4 && !expr_is_null_literal(node->children[4])) {
+                        sb_append(sb, "(const char*)(");
+                        generate_expression(sb, node->children[4]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "tls_accept") == 0) {
+                    sb_append(sb, "sub_tls_accept((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tls_connect") == 0) {
+                    sb_append(sb, "sub_tls_connect((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "443");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) generate_expression(sb, node->children[2]); else sb_append(sb, "1");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 3 && !expr_is_null_literal(node->children[3])) {
+                        sb_append(sb, "(const char*)(");
+                        generate_expression(sb, node->children[3]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "tls_read") == 0) {
+                    sb_append(sb, "sub_tls_read_str((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "65536");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tls_write") == 0) {
+                    sb_append(sb, "sub_tls_write_str((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tls_close") == 0) {
+                    sb_append(sb, "(sub_tls_close((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, ")) != 0)");
+                } else if (strcmp(fn, "tls_port") == 0) {
+                    sb_append(sb, "(long long)sub_tls_port((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tls_peer") == 0) {
+                    sb_append(sb, "sub_tls_peer_str((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "tls_info") == 0) {
+                    sb_append(sb, "sub_tls_info_obj((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "https_read_request") == 0) {
+                    sb_append(sb, "sub_https_read_request((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "https_send_response") == 0) {
+                    sb_append(sb, "sub_https_send_response((int)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "\"text/plain; charset=utf-8\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "https_respond") == 0) {
+                    int is_str = (node->child_count > 2 && infer_expr_type(node->children[2]) == TYPE_STRING);
+                    if (is_str) {
+                        sb_append(sb, "sub_https_send_response((int)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), (int)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                        sb_append(sb, "), (const char*)(");
+                        generate_expression(sb, node->children[2]);
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                        sb_append(sb, "))");
+                    } else {
+                        sb_append(sb, "sub_https_respond((int)(");
+                        if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "-1");
+                        sb_append(sb, "), (int)(");
+                        if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "200");
+                        sb_append(sb, "), (SubObject*)(");
+                        if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) generate_expression(sb, node->children[2]); else sb_append(sb, "NULL");
+                        sb_append(sb, "), (const char*)(");
+                        if (node->child_count > 3) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                        sb_append(sb, "))");
+                    }
+                } else if (strcmp(fn, "https_request") == 0) {
+                    sb_append(sb, "sub_https_request((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"GET\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (SubObject*)(");
+                    if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) generate_expression(sb, node->children[2]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 3 && !expr_is_null_literal(node->children[3])) generate_expression(sb, node->children[3]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 4 && !expr_is_null_literal(node->children[4])) generate_expression(sb, node->children[4]); else sb_append(sb, "1");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 5 && !expr_is_null_literal(node->children[5])) {
+                        sb_append(sb, "(const char*)(");
+                        generate_expression(sb, node->children[5]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
                 } else if (strcmp(fn, "time_ms") == 0) {
                     sb_append(sb, "sub_time_ms()");
                 } else if (strcmp(fn, "sleep_ms") == 0) {
@@ -2550,6 +2679,33 @@ static bool ast_uses_tcp_http_builtin(ASTNode *n) {
     } else if (n->body) {
         for (ASTNode *s = n->body; s; s = s->next)
             if (ast_uses_tcp_http_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool ast_uses_tls_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "tls_available") || !strcmp(n->value, "tls_version") ||
+         !strcmp(n->value, "tls_last_error") || !strcmp(n->value, "tls_listen") ||
+         !strcmp(n->value, "tls_accept") || !strcmp(n->value, "tls_connect") ||
+         !strcmp(n->value, "tls_read") || !strcmp(n->value, "tls_write") ||
+         !strcmp(n->value, "tls_close") || !strcmp(n->value, "tls_port") ||
+         !strcmp(n->value, "tls_peer") || !strcmp(n->value, "tls_info") ||
+         !strcmp(n->value, "https_read_request") || !strcmp(n->value, "https_send_response") ||
+         !strcmp(n->value, "https_respond") || !strcmp(n->value, "https_request")))
+        return true;
+    if (ast_uses_tls_builtin(n->left) || ast_uses_tls_builtin(n->right) ||
+        ast_uses_tls_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_tls_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_tls_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_tls_builtin(s)) return true;
     }
     return false;
 }
@@ -3470,6 +3626,269 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "static inline SubObject* sub_http_read_request(int fd) { (void)fd; sub_die(\"http_read_request not supported on Windows\"); return NULL; }\n");
         sb_append(sb, "static inline long long sub_http_send_response(int fd, int s, const char* c, const char* b) { (void)fd; (void)s; (void)c; (void)b; sub_die(\"http_send_response not supported on Windows\"); return -1; }\n");
         sb_append(sb, "static inline long long sub_http_respond(int fd, int s, SubObject* h, const char* b) { (void)fd; (void)s; (void)h; (void)b; sub_die(\"http_respond not supported on Windows\"); return -1; }\n");
+        sb_append(sb, "#endif\n\n");
+    }
+
+    if (ast_uses_tls_builtin(ast)) {
+        sb_append(sb, "static char g_tls_err[512] = \"\";\n");
+        sb_append(sb, "static void sub_tls_set_err(const char* m) { snprintf(g_tls_err, sizeof g_tls_err, \"%%s\", m ? m : \"\"); }\n");
+        sb_append(sb, "static size_t sub_tls_san(const char* s, char* d, size_t cap) {\n");
+        sb_append(sb, "    if (!d || cap == 0) return 0; if (!s) { d[0] = 0; return 0; }\n");
+        sb_append(sb, "    size_t j = 0; for (size_t i = 0; s[i] && j + 1 < cap; i++) {\n");
+        sb_append(sb, "        unsigned char c = (unsigned char)s[i]; if (c == '\\r' || c == '\\n' || (c < 0x20 && c != '\\t') || c == 0x7f) continue; d[j++] = (char)c;\n");
+        sb_append(sb, "    } d[j] = 0; return j;\n}\n");
+        sb_append(sb, "static const char* sub_https_reason(int st) {\n");
+        sb_append(sb, "    switch (st) { case 200: return \"OK\"; case 201: return \"Created\"; case 204: return \"No Content\";\n");
+        sb_append(sb, "    case 301: return \"Moved Permanently\"; case 302: return \"Found\"; case 400: return \"Bad Request\";\n");
+        sb_append(sb, "    case 401: return \"Unauthorized\"; case 403: return \"Forbidden\"; case 404: return \"Not Found\";\n");
+        sb_append(sb, "    case 405: return \"Method Not Allowed\"; case 500: return \"Internal Server Error\";\n");
+        sb_append(sb, "    default: return (st >= 200 && st < 300) ? \"OK\" : \"Error\"; }\n}\n");
+        sb_append(sb, "#ifndef _WIN32\n");
+        if (!ast_uses_tcp_http_builtin(ast) && !ast_uses_net_builtin(ast)) {
+            sb_append(sb, "#include <sys/types.h>\n#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netdb.h>\n#include <arpa/inet.h>\nextern int close(int);\n");
+        }
+        sb_append(sb, "#include <sys/time.h>\n#include <signal.h>\n#include <dlfcn.h>\n");
+        sb_append(sb, "typedef struct { int loaded, tried; void *hs, *hc; char ver[128];\n");
+        sb_append(sb, "    const void*(*srv_m)(void); const void*(*cli_m)(void); void*(*ctx_new)(const void*); void(*ctx_free)(void*);\n");
+        sb_append(sb, "    int(*use_chain)(void*,const char*); int(*use_key)(void*,const char*,int); int(*chk_key)(void*);\n");
+        sb_append(sb, "    int(*def_ca)(void*); int(*load_ca)(void*,const char*,const char*); void(*set_ver)(void*,int,void*);\n");
+        sb_append(sb, "    long(*ctx_ctrl)(void*,int,long,void*); void*(*ssl_new)(void*); void(*ssl_free)(void*); int(*set_fd)(void*,int);\n");
+        sb_append(sb, "    int(*ssl_acc)(void*); int(*ssl_con)(void*); int(*ssl_rd)(void*,void*,int); int(*ssl_wr)(void*,const void*,int);\n");
+        sb_append(sb, "    int(*ssl_sd)(void*); int(*ssl_err)(const void*,int); long(*ssl_ctrl)(void*,int,long,void*);\n");
+        sb_append(sb, "    const char*(*ssl_ver)(const void*); const void*(*cur_ciph)(const void*); const char*(*ciph_name)(const void*);\n");
+        sb_append(sb, "    long(*ver_res)(const void*); void*(*get_param)(void*); int(*set1_host)(void*,const char*);\n");
+        sb_append(sb, "    unsigned long(*err_get)(void); void(*err_str)(unsigned long,char*,size_t);\n");
+        sb_append(sb, "    int(*vp_host)(void*,const char*,size_t); int(*vp_ip)(void*,const char*); const char*(*ossl_ver)(int);\n");
+        sb_append(sb, "} SubOssl; static SubOssl g_ssl;\n");
+        sb_append(sb, "typedef struct { int kind, fd, owns; void *ctx, *ssl; } SubTlsSlot; static SubTlsSlot g_tls[1024];\n");
+        sb_append(sb, "static void sub_tls_ossl_err(const char* p) {\n");
+        sb_append(sb, "    unsigned long e = g_ssl.err_get ? g_ssl.err_get() : 0;\n");
+        sb_append(sb, "    if (e && g_ssl.err_str) { char b[256]=\"\"; g_ssl.err_str(e,b,sizeof b); snprintf(g_tls_err,sizeof g_tls_err,\"%%s: %%s\",p,b); }\n");
+        sb_append(sb, "    else sub_tls_set_err(p); if (g_ssl.err_get) while (g_ssl.err_get()) {}\n}\n");
+        sb_append(sb, "static int sub_tls_load(void) {\n");
+        sb_append(sb, "    if (g_ssl.loaded) return 1; if (g_ssl.tried) return 0; g_ssl.tried = 1;\n");
+        sb_append(sb, "    static const char* sn[] = { \"libssl.so.3\",\"libssl.so.1.1\",\"libssl.so\",\"libssl.3.dylib\",\"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib\",\"libssl.dylib\",NULL };\n");
+        sb_append(sb, "    static const char* cn[] = { \"libcrypto.so.3\",\"libcrypto.so.1.1\",\"libcrypto.so\",\"libcrypto.3.dylib\",\"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib\",\"libcrypto.dylib\",NULL };\n");
+        sb_append(sb, "    for (int i=0; cn[i] && !g_ssl.hc; i++) g_ssl.hc = dlopen(cn[i], RTLD_NOW|RTLD_LOCAL);\n");
+        sb_append(sb, "    for (int i=0; sn[i] && !g_ssl.hs; i++) g_ssl.hs = dlopen(sn[i], RTLD_NOW|RTLD_LOCAL);\n");
+        sb_append(sb, "    if (!g_ssl.hs) { sub_tls_set_err(\"libssl not found\"); return 0; } if (!g_ssl.hc) g_ssl.hc = g_ssl.hs;\n");
+        sb_append(sb, "#define SL(f,s) do{ void*_p=dlsym(g_ssl.hs,s); memcpy(&g_ssl.f,&_p,sizeof _p); }while(0)\n");
+        sb_append(sb, "#define SC(f,s) do{ void*_p=dlsym(g_ssl.hc,s); if(!_p)_p=dlsym(g_ssl.hs,s); memcpy(&g_ssl.f,&_p,sizeof _p); }while(0)\n");
+        sb_append(sb, "    SL(srv_m,\"TLS_server_method\"); SL(cli_m,\"TLS_client_method\"); SL(ctx_new,\"SSL_CTX_new\"); SL(ctx_free,\"SSL_CTX_free\");\n");
+        sb_append(sb, "    SL(use_chain,\"SSL_CTX_use_certificate_chain_file\"); SL(use_key,\"SSL_CTX_use_PrivateKey_file\"); SL(chk_key,\"SSL_CTX_check_private_key\");\n");
+        sb_append(sb, "    SL(def_ca,\"SSL_CTX_set_default_verify_paths\"); SL(load_ca,\"SSL_CTX_load_verify_locations\"); SL(set_ver,\"SSL_CTX_set_verify\"); SL(ctx_ctrl,\"SSL_CTX_ctrl\");\n");
+        sb_append(sb, "    SL(ssl_new,\"SSL_new\"); SL(ssl_free,\"SSL_free\"); SL(set_fd,\"SSL_set_fd\"); SL(ssl_acc,\"SSL_accept\"); SL(ssl_con,\"SSL_connect\");\n");
+        sb_append(sb, "    SL(ssl_rd,\"SSL_read\"); SL(ssl_wr,\"SSL_write\"); SL(ssl_sd,\"SSL_shutdown\"); SL(ssl_err,\"SSL_get_error\"); SL(ssl_ctrl,\"SSL_ctrl\");\n");
+        sb_append(sb, "    SL(ssl_ver,\"SSL_get_version\"); SL(cur_ciph,\"SSL_get_current_cipher\"); SL(ciph_name,\"SSL_CIPHER_get_name\");\n");
+        sb_append(sb, "    SL(ver_res,\"SSL_get_verify_result\"); SL(get_param,\"SSL_get0_param\"); SL(set1_host,\"SSL_set1_host\");\n");
+        sb_append(sb, "    SC(err_get,\"ERR_get_error\"); SC(err_str,\"ERR_error_string_n\"); SC(vp_host,\"X509_VERIFY_PARAM_set1_host\"); SC(vp_ip,\"X509_VERIFY_PARAM_set1_ip_asc\"); SC(ossl_ver,\"OpenSSL_version\");\n");
+        sb_append(sb, "#undef SL\n#undef SC\n");
+        sb_append(sb, "    if (!g_ssl.srv_m||!g_ssl.cli_m||!g_ssl.ctx_new||!g_ssl.ssl_new||!g_ssl.ssl_acc||!g_ssl.ssl_con||!g_ssl.ssl_rd||!g_ssl.ssl_wr) return 0;\n");
+        sb_append(sb, "    if (g_ssl.ossl_ver) { const char* v = g_ssl.ossl_ver(0); if (v) snprintf(g_ssl.ver, sizeof g_ssl.ver, \"%%s\", v); }\n");
+        sb_append(sb, "    if (!g_ssl.ver[0]) snprintf(g_ssl.ver, sizeof g_ssl.ver, \"OpenSSL\"); g_ssl.loaded = 1; return 1;\n}\n");
+        sb_append(sb, "static int sub_tls_available(void) { return sub_tls_load(); }\n");
+        sb_append(sb, "static const char* sub_tls_version(void) { return sub_tls_load() ? g_ssl.ver : \"\"; }\n");
+        sb_append(sb, "static const char* sub_tls_last_error(void) { return g_tls_err; }\n");
+        sb_append(sb, "static int sub_tls_resv(const char* h, int p, struct sockaddr_in* o, int any) {\n");
+        sb_append(sb, "    memset(o,0,sizeof *o); o->sin_family=AF_INET; o->sin_port=htons((uint16_t)p);\n");
+        sb_append(sb, "    if (!h||!h[0]||(any && strcmp(h,\"0.0.0.0\")==0)) { o->sin_addr.s_addr=htonl(INADDR_ANY); return 0; }\n");
+        sb_append(sb, "    if (inet_pton(AF_INET,h,&o->sin_addr)==1) return 0;\n");
+        sb_append(sb, "    struct addrinfo hi,*re=NULL; memset(&hi,0,sizeof hi); hi.ai_family=AF_INET; hi.ai_socktype=SOCK_STREAM;\n");
+        sb_append(sb, "    if (getaddrinfo(h,NULL,&hi,&re)!=0||!re) return -1; o->sin_addr=((struct sockaddr_in*)re->ai_addr)->sin_addr; freeaddrinfo(re); return 0;\n}\n");
+        sb_append(sb, "static int sub_tls_slot(void) { for (int i=1;i<1024;i++) if (!g_tls[i].kind) return i; return -1; }\n");
+        sb_append(sb, "static void sub_tls_sigp(void) { static int d=0; if(!d){d=1; signal(SIGPIPE,SIG_IGN);} }\n");
+        sb_append(sb, "static void sub_tls_tmo(int fd) { struct timeval tv={30,0}; setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv); setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv); }\n");
+        sb_append(sb, "static long long sub_tls_listen(const char* h, int p, const char* cert, const char* key, const char* ca) {\n");
+        sb_append(sb, "    if (!sub_tls_load()||p<0||p>65535||!cert||!*cert||!key||!*key) return -1; sub_tls_sigp();\n");
+        sb_append(sb, "    int id=sub_tls_slot(); if (id<0) return -1; void* ctx=g_ssl.ctx_new(g_ssl.srv_m()); if (!ctx) return -1;\n");
+        sb_append(sb, "    if (g_ssl.ctx_ctrl) g_ssl.ctx_ctrl(ctx,123,0x0303,NULL);\n");
+        sb_append(sb, "    if (g_ssl.use_chain(ctx,cert)!=1||g_ssl.use_key(ctx,key,1)!=1||g_ssl.chk_key(ctx)!=1) { sub_tls_ossl_err(\"tls_listen cert/key\"); g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    if (ca&&*ca) { if (!g_ssl.load_ca||g_ssl.load_ca(ctx,ca,NULL)!=1) { sub_tls_ossl_err(\"tls_listen ca\"); g_ssl.ctx_free(ctx); return -1; } if (g_ssl.set_ver) g_ssl.set_ver(ctx,3,NULL); }\n");
+        sb_append(sb, "    struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,1)!=0) { g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    int fd=socket(AF_INET,SOCK_STREAM,0); if (fd<0) { g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    int y=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&y,sizeof y);\n");
+        sb_append(sb, "    if (bind(fd,(struct sockaddr*)&sa,sizeof sa)!=0||listen(fd,128)!=0) { close(fd); g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "    g_tls[id]=(SubTlsSlot){1,fd,1,ctx,NULL}; return id;\n}\n");
+        sb_append(sb, "static long long sub_tls_accept(int sid) {\n");
+        sb_append(sb, "    if (!sub_tls_load()||sid<1||sid>=1024||g_tls[sid].kind!=1) return -1;\n");
+        sb_append(sb, "    int cfd; for(;;){ cfd=accept(g_tls[sid].fd,NULL,NULL); if(cfd>=0)break; if(errno==EINTR)continue; return -1; }\n");
+        sb_append(sb, "    sub_tls_tmo(cfd); int id=sub_tls_slot(); if (id<0){ close(cfd); return -1; }\n");
+        sb_append(sb, "    void* s=g_ssl.ssl_new(g_tls[sid].ctx); if(!s||g_ssl.set_fd(s,cfd)!=1||g_ssl.ssl_acc(s)!=1){ sub_tls_ossl_err(\"tls_accept\"); if(s)g_ssl.ssl_free(s); close(cfd); return -1; }\n");
+        sb_append(sb, "    g_tls[id]=(SubTlsSlot){2,cfd,0,g_tls[sid].ctx,s}; return id;\n}\n");
+        sb_append(sb, "static long long sub_tls_connect(const char* h, int p, int ver, const char* ca) {\n");
+        sb_append(sb, "    if (!sub_tls_load()||!h||!*h||p<=0||p>65535) return -1; sub_tls_sigp();\n");
+        sb_append(sb, "    int id=sub_tls_slot(); if (id<0) return -1; struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,0)!=0) return -1;\n");
+        sb_append(sb, "    int fd=socket(AF_INET,SOCK_STREAM,0); if (fd<0) return -1; sub_tls_tmo(fd);\n");
+        sb_append(sb, "    for(;;){ if(connect(fd,(struct sockaddr*)&sa,sizeof sa)==0)break; if(errno==EINTR)continue; close(fd); return -1; }\n");
+        sb_append(sb, "    void* ctx=g_ssl.ctx_new(g_ssl.cli_m()); if(!ctx){ close(fd); return -1; }\n");
+        sb_append(sb, "    if (g_ssl.ctx_ctrl) g_ssl.ctx_ctrl(ctx,123,0x0303,NULL);\n");
+        sb_append(sb, "    if (ver) { if (ca&&*ca) { if(!g_ssl.load_ca||g_ssl.load_ca(ctx,ca,NULL)!=1){ g_ssl.ctx_free(ctx); close(fd); return -1; } } else if(g_ssl.def_ca) g_ssl.def_ca(ctx); if(g_ssl.set_ver) g_ssl.set_ver(ctx,1,NULL); }\n");
+        sb_append(sb, "    else if (g_ssl.set_ver) g_ssl.set_ver(ctx,0,NULL);\n");
+        sb_append(sb, "    void* s=g_ssl.ssl_new(ctx); if(!s){ g_ssl.ctx_free(ctx); close(fd); return -1; }\n");
+        sb_append(sb, "    struct in_addr a4; struct in6_addr a6; int is_ip=(inet_pton(AF_INET,h,&a4)==1||inet_pton(AF_INET6,h,&a6)==1);\n");
+        sb_append(sb, "    if (!is_ip && g_ssl.ssl_ctrl) g_ssl.ssl_ctrl(s,55,0,(void*)h);\n");
+        sb_append(sb, "    if (ver) { if(is_ip && g_ssl.get_param && g_ssl.vp_ip) { void* pm=g_ssl.get_param(s); if(pm) g_ssl.vp_ip(pm,h); }\n");
+        sb_append(sb, "               else if(!is_ip && g_ssl.set1_host) g_ssl.set1_host(s,h); }\n");
+        sb_append(sb, "    if (g_ssl.set_fd(s,fd)!=1||g_ssl.ssl_con(s)!=1||(ver && g_ssl.ver_res && g_ssl.ver_res(s)!=0)) { sub_tls_ossl_err(\"tls_connect\"); g_ssl.ssl_free(s); g_ssl.ctx_free(ctx); close(fd); return -1; }\n");
+        sb_append(sb, "    g_tls[id]=(SubTlsSlot){2,fd,1,ctx,s}; return id;\n}\n");
+        sb_append(sb, "static long long sub_tls_read_raw(int id, char* b, size_t m) {\n");
+        sb_append(sb, "    if (id<1||id>=1024||g_tls[id].kind!=2||!g_tls[id].ssl||!b||!m) return -1;\n");
+        sb_append(sb, "    int tr=(m>0x7fffffffULL)?0x7fffffff:(int)m;\n");
+        sb_append(sb, "    for(;;){ int n=g_ssl.ssl_rd(g_tls[id].ssl,b,tr); if(n>0)return n; int e=g_ssl.ssl_err?g_ssl.ssl_err(g_tls[id].ssl,n):5; if(e==2||e==3||(e==5&&errno==EINTR))continue; if(e==6||n==0)return 0; return -1; }\n}\n");
+        sb_append(sb, "static char* sub_tls_read_str(int id, long long m) {\n");
+        sb_append(sb, "    if (m<=0) return sub_strdup(\"\"); if (m>16*1024*1024) m=16*1024*1024;\n");
+        sb_append(sb, "    char* b=(char*)malloc((size_t)m+1); if(!b) return sub_strdup(\"\");\n");
+        sb_append(sb, "    long long n=sub_tls_read_raw(id,b,(size_t)m); if(n<=0){ free(b); return sub_strdup(\"\"); } b[n]=0; return b;\n}\n");
+        sb_append(sb, "static long long sub_tls_write_raw(int id, const char* d, size_t l) {\n");
+        sb_append(sb, "    if (id<1||id>=1024||g_tls[id].kind!=2||!g_tls[id].ssl) return -1; if(!d||!l)return 0; sub_tls_sigp(); size_t s=0;\n");
+        sb_append(sb, "    while(s<l){ int ch=(l-s>16384)?16384:(int)(l-s); int n=g_ssl.ssl_wr(g_tls[id].ssl,d+s,ch); if(n>0){s+=(size_t)n;continue;} int e=g_ssl.ssl_err?g_ssl.ssl_err(g_tls[id].ssl,n):5; if(e==2||e==3||(e==5&&errno==EINTR))continue; return -1; }\n    return (long long)s;\n}\n");
+        sb_append(sb, "static long long sub_tls_write_str(int id, const char* d) { return sub_tls_write_raw(id, d, d ? strlen(d) : 0); }\n");
+        sb_append(sb, "static int sub_tls_close(int id) {\n");
+        sb_append(sb, "    if (id<1||id>=1024||!g_tls[id].kind) return 0;\n");
+        sb_append(sb, "    if (g_tls[id].ssl){ g_ssl.ssl_sd(g_tls[id].ssl); g_ssl.ssl_free(g_tls[id].ssl); }\n");
+        sb_append(sb, "    if (g_tls[id].owns && g_tls[id].ctx) g_ssl.ctx_free(g_tls[id].ctx);\n");
+        sb_append(sb, "    if (g_tls[id].fd>=0) close(g_tls[id].fd); memset(&g_tls[id],0,sizeof g_tls[id]); return 1;\n}\n");
+        sb_append(sb, "static int sub_tls_port(int id) {\n");
+        sb_append(sb, "    if (id<1||id>=1024||!g_tls[id].kind) return -1; struct sockaddr_in sa; socklen_t al=sizeof sa;\n");
+        sb_append(sb, "    return getsockname(g_tls[id].fd,(struct sockaddr*)&sa,&al)==0 ? (int)ntohs(sa.sin_port) : -1;\n}\n");
+        sb_append(sb, "static char* sub_tls_peer_str(int id) {\n");
+        sb_append(sb, "    if (id<1||id>=1024||!g_tls[id].kind) return sub_strdup(\"\"); struct sockaddr_in sa; socklen_t al=sizeof sa;\n");
+        sb_append(sb, "    if (getpeername(g_tls[id].fd,(struct sockaddr*)&sa,&al)!=0) return sub_strdup(\"\");\n");
+        sb_append(sb, "    char ip[64]=\"\", out[96]; if(!inet_ntop(AF_INET,&sa.sin_addr,ip,sizeof ip)) return sub_strdup(\"\");\n");
+        sb_append(sb, "    snprintf(out,sizeof out,\"%%s:%%d\",ip,(int)ntohs(sa.sin_port)); return sub_strdup(out);\n}\n");
+        sb_append(sb, "static SubObject* sub_tls_info_obj(int id) {\n");
+        sb_append(sb, "    SubObject* o = sub_object_new(); const char *p=\"\", *c=\"\";\n");
+        sb_append(sb, "    if (id>=1&&id<1024&&g_tls[id].kind==2&&g_tls[id].ssl) {\n");
+        sb_append(sb, "        if (g_ssl.ssl_ver) { const char* t=g_ssl.ssl_ver(g_tls[id].ssl); if(t) p=t; }\n");
+        sb_append(sb, "        if (g_ssl.cur_ciph && g_ssl.ciph_name) { const void* ci=g_ssl.cur_ciph(g_tls[id].ssl); if(ci){ const char* t=g_ssl.ciph_name(ci); if(t) c=t; } }\n");
+        sb_append(sb, "    }\n");
+        sb_append(sb, "    sub_obj_set(o,\"protocol\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(p));\n");
+        sb_append(sb, "    sub_obj_set(o,\"cipher\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(c));\n");
+        sb_append(sb, "    sub_obj_set(o,\"peer\",GEN_VK_STRING,(long long)(intptr_t)sub_tls_peer_str(id));\n    return o;\n}\n");
+        sb_append(sb, "static SubObject* sub_https_read_request(int id) {\n");
+        sb_append(sb, "    if (id<1) return NULL; size_t cap=8192, len=0; char* buf=(char*)malloc(cap+1); if(!buf)return NULL;\n");
+        sb_append(sb, "    size_t he=0, sep=0; int found=0;\n");
+        sb_append(sb, "    while (!found) {\n");
+        sb_append(sb, "        if (len+2048>cap){ if(cap>=65536){free(buf);return NULL;} cap*=2; char* nb=(char*)realloc(buf,cap+1); if(!nb){free(buf);return NULL;} buf=nb; }\n");
+        sb_append(sb, "        long long n=sub_tls_read_raw(id,buf+len,cap-len); if(n<=0)break; len+=(size_t)n; buf[len]=0;\n");
+        sb_append(sb, "        char* p=strstr(buf,\"\\r\\n\\r\\n\"); if(p){he=(size_t)(p-buf);sep=4;found=1;}\n");
+        sb_append(sb, "        else { char* p2=strstr(buf,\"\\n\\n\"); if(p2){he=(size_t)(p2-buf);sep=2;found=1;} }\n");
+        sb_append(sb, "    }\n    if (!found||!len){free(buf);return NULL;}\n");
+        sb_append(sb, "    size_t bo=he+sep; buf[he]=0;\n");
+        sb_append(sb, "    char* le=strchr(buf,'\\n'); char* hs=le?(le+1):(buf+he); if(le){if(le>buf&&le[-1]=='\\r')le[-1]=0;*le=0;}\n");
+        sb_append(sb, "    char* sp1=strchr(buf,' '); if(!sp1){free(buf);return NULL;} *sp1=0;\n");
+        sb_append(sb, "    const char* m=buf; char* tgt=sp1+1; while(*tgt==' ')tgt++;\n");
+        sb_append(sb, "    char* sp2=strchr(tgt,' '); const char* ver=\"HTTP/1.1\"; if(sp2){*sp2=0; ver=sp2+1; while(*ver==' ')ver++;}\n");
+        sb_append(sb, "    char* rp=sub_strdup(tgt); char* qm=strchr(tgt,'?'); const char* q=\"\"; if(qm){*qm=0; q=qm+1;}\n");
+        sb_append(sb, "    SubObject* hdrs=sub_object_new(); long long clen=0; int scl=0; char* cur=hs;\n");
+        sb_append(sb, "    while (cur<buf+he&&*cur) {\n");
+        sb_append(sb, "        char* nl=strchr(cur,'\\n'); char* nc=nl?(nl+1):(buf+he); if(nl){if(nl>cur&&nl[-1]=='\\r')nl[-1]=0;*nl=0;}\n");
+        sb_append(sb, "        char* col=strchr(cur,':');\n");
+        sb_append(sb, "        if (col) {\n");
+        sb_append(sb, "            *col=0; char* k=cur; while(*k==' '||*k=='\\t')k++; size_t kl=strlen(k); while(kl>0&&(k[kl-1]==' '||k[kl-1]=='\\t'))k[--kl]=0;\n");
+        sb_append(sb, "            for(size_t i=0;i<kl;i++) k[i]=(char)tolower((unsigned char)k[i]);\n");
+        sb_append(sb, "            char* v=col+1; while(*v==' '||*v=='\\t')v++; size_t vl=strlen(v); while(vl>0&&(v[vl-1]==' '||v[vl-1]=='\\t'||v[vl-1]=='\\r'))v[--vl]=0;\n");
+        sb_append(sb, "            if (strcmp(k,\"content-length\")==0) { char* ep=NULL; long long pcl=strtoll(v,&ep,10); if(!ep||*ep||pcl<0||pcl>16*1024*1024||(scl&&pcl!=clen)){free(rp);free(buf);return NULL;} scl=1; clen=pcl; }\n");
+        sb_append(sb, "            sub_obj_set(hdrs,k,GEN_VK_STRING,(long long)(intptr_t)sub_strdup(v));\n");
+        sb_append(sb, "        }\n        if(!nl)break; cur=nc;\n    }\n");
+        sb_append(sb, "    char* ms=sub_strdup(m); char* ps=sub_strdup(tgt); char* qs=sub_strdup(q); char* vs=sub_strdup(ver);\n");
+        sb_append(sb, "    size_t need=bo+(size_t)clen; if(need>cap){char* nb=(char*)realloc(buf,need+1); if(!nb){free(ms);free(ps);free(qs);free(vs);free(rp);free(buf);return NULL;} buf=nb; cap=need;}\n");
+        sb_append(sb, "    while(len<need){ long long n=sub_tls_read_raw(id,buf+len,need-len); if(n<=0)break; len+=(size_t)n; }\n");
+        sb_append(sb, "    size_t hb=(len>bo)?(len-bo):0; if(hb>(size_t)clen)hb=(size_t)clen;\n");
+        sb_append(sb, "    char* body=(char*)malloc(hb+1); if(hb>0)memcpy(body,buf+bo,hb); body[hb]=0;\n");
+        sb_append(sb, "    const char *pr=\"\", *ci=\"\";\n");
+        sb_append(sb, "    if (id>=1&&id<1024&&g_tls[id].ssl){ if(g_ssl.ssl_ver){const char* t=g_ssl.ssl_ver(g_tls[id].ssl); if(t)pr=t;} if(g_ssl.cur_ciph&&g_ssl.ciph_name){const void* x=g_ssl.cur_ciph(g_tls[id].ssl); if(x){const char* t=g_ssl.ciph_name(x); if(t)ci=t;}} }\n");
+        sb_append(sb, "    SubObject* req=sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(req,\"method\",GEN_VK_STRING,(long long)(intptr_t)ms);\n");
+        sb_append(sb, "    sub_obj_set(req,\"path\",GEN_VK_STRING,(long long)(intptr_t)ps);\n");
+        sb_append(sb, "    sub_obj_set(req,\"raw_path\",GEN_VK_STRING,(long long)(intptr_t)rp);\n");
+        sb_append(sb, "    sub_obj_set(req,\"query\",GEN_VK_STRING,(long long)(intptr_t)qs);\n");
+        sb_append(sb, "    sub_obj_set(req,\"version\",GEN_VK_STRING,(long long)(intptr_t)vs);\n");
+        sb_append(sb, "    sub_obj_set(req,\"headers\",GEN_VK_OBJECT,(long long)(intptr_t)hdrs);\n");
+        sb_append(sb, "    sub_obj_set(req,\"body\",GEN_VK_STRING,(long long)(intptr_t)body);\n");
+        sb_append(sb, "    sub_obj_set(req,\"tls_protocol\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(pr));\n");
+        sb_append(sb, "    sub_obj_set(req,\"tls_cipher\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(ci));\n");
+        sb_append(sb, "    sub_obj_set(req,\"peer\",GEN_VK_STRING,(long long)(intptr_t)sub_tls_peer_str(id));\n");
+        sb_append(sb, "    free(buf); return req;\n}\n");
+        sb_append(sb, "static long long sub_https_send_response(int id, int st, const char* ct, const char* body) {\n");
+        sb_append(sb, "    if (id<1) return -1; if(!ct||!*ct) ct=\"text/plain; charset=utf-8\"; if(!body) body=\"\";\n");
+        sb_append(sb, "    char sct[512]; sub_tls_san(ct,sct,sizeof sct); if(!sct[0]) snprintf(sct,sizeof sct,\"text/plain; charset=utf-8\");\n");
+        sb_append(sb, "    size_t bl=strlen(body); char hdr[1024];\n");
+        sb_append(sb, "    int hl=snprintf(hdr,sizeof hdr,\"HTTP/1.1 %%d %%s\\r\\nContent-Type: %%s\\r\\nContent-Length: %%zu\\r\\nConnection: close\\r\\n\\r\\n\",st,sub_https_reason(st),sct,bl);\n");
+        sb_append(sb, "    if (hl<0||(size_t)hl>=sizeof hdr) return -1;\n");
+        sb_append(sb, "    long long w1=sub_tls_write_raw(id,hdr,(size_t)hl); if(w1<0)return -1;\n");
+        sb_append(sb, "    long long w2=bl>0?sub_tls_write_raw(id,body,bl):0; return w2<0?-1:w1+w2;\n}\n");
+        sb_append(sb, "static long long sub_https_respond(int id, int st, SubObject* hdrs, const char* body) {\n");
+        sb_append(sb, "    if (id<1) return -1; if(!body) body=\"\"; size_t bl=strlen(body);\n");
+        sb_append(sb, "    size_t cap=1024, len=0; char* hdr=(char*)malloc(cap); if(!hdr)return -1;\n");
+        sb_append(sb, "    len=(size_t)snprintf(hdr,cap,\"HTTP/1.1 %%d %%s\\r\\n\",st,sub_https_reason(st));\n");
+        sb_append(sb, "    int hcl=0, hco=0;\n");
+        sb_append(sb, "    if (hdrs) { for (long long i=0;i<hdrs->count;i++) {\n");
+        sb_append(sb, "        const char* k=hdrs->slots[i].key; if(!k||!*k)continue; char sk[256]; sub_tls_san(k,sk,sizeof sk); if(!sk[0]||strchr(sk,':'))continue;\n");
+        sb_append(sb, "        if(strcasecmp(sk,\"Content-Length\")==0)hcl=1; if(strcasecmp(sk,\"Connection\")==0)hco=1;\n");
+        sb_append(sb, "        char* rv=sub_val_format(hdrs->slots[i].kind,hdrs->slots[i].val); size_t vl=strlen(rv); char* sv=(char*)malloc(vl+1); sub_tls_san(rv,sv,vl+1); free(rv);\n");
+        sb_append(sb, "        size_t nd=strlen(sk)+strlen(sv)+8; while(len+nd+128>cap){cap*=2; hdr=(char*)realloc(hdr,cap);}\n");
+        sb_append(sb, "        len+=(size_t)snprintf(hdr+len,cap-len,\"%%s: %%s\\r\\n\",sk,sv); free(sv);\n    } }\n");
+        sb_append(sb, "    if(len+128>cap){cap+=256; hdr=(char*)realloc(hdr,cap);}\n");
+        sb_append(sb, "    if(!hcl) len+=(size_t)snprintf(hdr+len,cap-len,\"Content-Length: %%zu\\r\\n\",bl);\n");
+        sb_append(sb, "    if(!hco) len+=(size_t)snprintf(hdr+len,cap-len,\"Connection: close\\r\\n\");\n");
+        sb_append(sb, "    len+=(size_t)snprintf(hdr+len,cap-len,\"\\r\\n\");\n");
+        sb_append(sb, "    long long w1=sub_tls_write_raw(id,hdr,len); free(hdr); if(w1<0)return -1;\n");
+        sb_append(sb, "    long long w2=bl>0?sub_tls_write_raw(id,body,bl):0; return w2<0?-1:w1+w2;\n}\n");
+        sb_append(sb, "static SubObject* sub_https_request(const char* method, const char* url, SubObject* hdrs, const char* body, int ver, const char* ca) {\n");
+        sb_append(sb, "    if (!method||!*method||!url||strncmp(url,\"https://\",8)!=0) return NULL;\n");
+        sb_append(sb, "    const char* rest=url+8; const char* sl=strchr(rest,'/'); size_t hpl=sl?(size_t)(sl-rest):strlen(rest);\n");
+        sb_append(sb, "    if (!hpl||hpl>=256) return NULL; char hp[256]; memcpy(hp,rest,hpl); hp[hpl]=0;\n");
+        sb_append(sb, "    int port=443; char* col=strrchr(hp,':'); if(col){*col=0; port=atoi(col+1);}\n");
+        sb_append(sb, "    char sm[32], sp[2048]; sub_tls_san(method,sm,sizeof sm); sub_tls_san(sl?sl:\"/\",sp,sizeof sp);\n");
+        sb_append(sb, "    int id=(int)sub_tls_connect(hp,port,ver,ca); if(id<1)return NULL;\n");
+        sb_append(sb, "    if(!body)body=\"\"; size_t bl=strlen(body), rcap=1024, rlen=0; char* rb=(char*)malloc(rcap);\n");
+        sb_append(sb, "    rlen=(size_t)snprintf(rb,rcap,port==443?\"%%s %%s HTTP/1.1\\r\\nHost: %%s\\r\\n\":\"%%s %%s HTTP/1.1\\r\\nHost: %%s:%%d\\r\\n\",sm,sp,hp,port);\n");
+        sb_append(sb, "    int hua=0, hco=0, hcl=0;\n");
+        sb_append(sb, "    if (hdrs) { for (long long i=0;i<hdrs->count;i++) {\n");
+        sb_append(sb, "        const char* k=hdrs->slots[i].key; if(!k||!*k)continue; char sk[256]; sub_tls_san(k,sk,sizeof sk); if(!sk[0]||strchr(sk,':')||strcasecmp(sk,\"Host\")==0)continue;\n");
+        sb_append(sb, "        if(strcasecmp(sk,\"User-Agent\")==0)hua=1; if(strcasecmp(sk,\"Connection\")==0)hco=1; if(strcasecmp(sk,\"Content-Length\")==0)hcl=1;\n");
+        sb_append(sb, "        char* rv=sub_val_format(hdrs->slots[i].kind,hdrs->slots[i].val); size_t vl=strlen(rv); char* sv=(char*)malloc(vl+1); sub_tls_san(rv,sv,vl+1); free(rv);\n");
+        sb_append(sb, "        while(rlen+strlen(sk)+strlen(sv)+128>rcap){rcap*=2; rb=(char*)realloc(rb,rcap);}\n");
+        sb_append(sb, "        rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"%%s: %%s\\r\\n\",sk,sv); free(sv);\n    } }\n");
+        sb_append(sb, "    if(!hua) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"User-Agent: SUB-HTTPS/1.0\\r\\n\");\n");
+        sb_append(sb, "    if(!hco) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Connection: close\\r\\n\");\n");
+        sb_append(sb, "    if(!hcl&&bl>0) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Content-Length: %%zu\\r\\n\",bl);\n");
+        sb_append(sb, "    rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"\\r\\n\");\n");
+        sb_append(sb, "    long long w1=sub_tls_write_raw(id,rb,rlen); free(rb); long long w2=(w1>=0&&bl>0)?sub_tls_write_raw(id,body,bl):0;\n");
+        sb_append(sb, "    if(w1<0||w2<0){sub_tls_close(id);return NULL;}\n");
+        sb_append(sb, "    const char *pr=\"\", *ci=\"\";\n");
+        sb_append(sb, "    if (g_tls[id].ssl){ if(g_ssl.ssl_ver){const char* t=g_ssl.ssl_ver(g_tls[id].ssl); if(t)pr=t;} if(g_ssl.cur_ciph&&g_ssl.ciph_name){const void* x=g_ssl.cur_ciph(g_tls[id].ssl); if(x){const char* t=g_ssl.ciph_name(x); if(t)ci=t;}} }\n");
+        sb_append(sb, "    size_t cap=8192, len=0; char* resp=(char*)malloc(cap+1);\n");
+        sb_append(sb, "    for(;;){ if(len+4096>cap){ if(cap>=16*1024*1024)break; cap*=2; resp=(char*)realloc(resp,cap+1); } long long n=sub_tls_read_raw(id,resp+len,cap-len); if(n<=0)break; len+=(size_t)n; }\n");
+        sb_append(sb, "    resp[len]=0; sub_tls_close(id);\n");
+        sb_append(sb, "    char* p=strstr(resp,\"\\r\\n\\r\\n\"); size_t he=0, sep=0; if(p){he=(size_t)(p-resp);sep=4;} else { char* p2=strstr(resp,\"\\n\\n\"); if(p2){he=(size_t)(p2-resp);sep=2;} else {free(resp);return NULL;} }\n");
+        sb_append(sb, "    size_t bo=he+sep; resp[he]=0; char* le=strchr(resp,'\\n'); char* hs=le?(le+1):(resp+he); if(le){if(le>resp&&le[-1]=='\\r')le[-1]=0;*le=0;}\n");
+        sb_append(sb, "    int status=0; char* spc=strchr(resp,' '); if(spc) status=atoi(spc+1);\n");
+        sb_append(sb, "    SubObject* rh=sub_object_new(); long long clen=-1; char* cur=hs;\n");
+        sb_append(sb, "    while(cur<resp+he&&*cur){ char* nl=strchr(cur,'\\n'); char* nc=nl?(nl+1):(resp+he); if(nl){if(nl>cur&&nl[-1]=='\\r')nl[-1]=0;*nl=0;}\n");
+        sb_append(sb, "        char* c=strchr(cur,':'); if(c){ *c=0; char* k=cur; while(*k==' '||*k=='\\t')k++; size_t kl=strlen(k); while(kl>0&&(k[kl-1]==' '||k[kl-1]=='\\t'))k[--kl]=0; for(size_t i=0;i<kl;i++)k[i]=(char)tolower((unsigned char)k[i]);\n");
+        sb_append(sb, "        char* v=c+1; while(*v==' '||*v=='\\t')v++; size_t vl=strlen(v); while(vl>0&&(v[vl-1]==' '||v[vl-1]=='\\t'||v[vl-1]=='\\r'))v[--vl]=0;\n");
+        sb_append(sb, "        sub_obj_set(rh,k,GEN_VK_STRING,(long long)(intptr_t)sub_strdup(v)); if(strcmp(k,\"content-length\")==0) clen=strtoll(v,NULL,10); }\n        if(!nl)break; cur=nc; }\n");
+        sb_append(sb, "    size_t rbl=(len>bo)?(len-bo):0; if(clen>=0&&(size_t)clen<rbl)rbl=(size_t)clen;\n");
+        sb_append(sb, "    char* rb2=(char*)malloc(rbl+1); if(rbl>0)memcpy(rb2,resp+bo,rbl); rb2[rbl]=0; free(resp);\n");
+        sb_append(sb, "    SubObject* out=sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(out,\"status\",GEN_VK_INT,(long long)status);\n");
+        sb_append(sb, "    sub_obj_set(out,\"ok\",GEN_VK_BOOL,(long long)(status>=200&&status<300));\n");
+        sb_append(sb, "    sub_obj_set(out,\"headers\",GEN_VK_OBJECT,(long long)(intptr_t)rh);\n");
+        sb_append(sb, "    sub_obj_set(out,\"body\",GEN_VK_STRING,(long long)(intptr_t)rb2);\n");
+        sb_append(sb, "    sub_obj_set(out,\"protocol\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(pr));\n");
+        sb_append(sb, "    sub_obj_set(out,\"cipher\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(ci));\n    return out;\n}\n");
+        sb_append(sb, "#else\n");
+        sb_append(sb, "static inline int sub_tls_available(void){return 0;} static inline const char* sub_tls_version(void){return \"\";} static inline const char* sub_tls_last_error(void){return \"TLS not supported on Windows\";}\n");
+        sb_append(sb, "static inline long long sub_tls_listen(const char* h,int p,const char* c,const char* k,const char* a){(void)h;(void)p;(void)c;(void)k;(void)a;return -1;}\n");
+        sb_append(sb, "static inline long long sub_tls_accept(int s){(void)s;return -1;} static inline long long sub_tls_connect(const char* h,int p,int v,const char* a){(void)h;(void)p;(void)v;(void)a;return -1;}\n");
+        sb_append(sb, "static inline char* sub_tls_read_str(int id,long long m){(void)id;(void)m;return sub_strdup(\"\");} static inline long long sub_tls_write_str(int id,const char* d){(void)id;(void)d;return -1;}\n");
+        sb_append(sb, "static inline int sub_tls_close(int id){(void)id;return 0;} static inline int sub_tls_port(int id){(void)id;return -1;} static inline char* sub_tls_peer_str(int id){(void)id;return sub_strdup(\"\");}\n");
+        sb_append(sb, "static inline SubObject* sub_tls_info_obj(int id){(void)id;return sub_object_new();} static inline SubObject* sub_https_read_request(int id){(void)id;return NULL;}\n");
+        sb_append(sb, "static inline long long sub_https_send_response(int id,int s,const char* c,const char* b){(void)id;(void)s;(void)c;(void)b;return -1;}\n");
+        sb_append(sb, "static inline long long sub_https_respond(int id,int s,SubObject* h,const char* b){(void)id;(void)s;(void)h;(void)b;return -1;}\n");
+        sb_append(sb, "static inline SubObject* sub_https_request(const char* m,const char* u,SubObject* h,const char* b,int v,const char* a){(void)m;(void)u;(void)h;(void)b;(void)v;(void)a;return NULL;}\n");
         sb_append(sb, "#endif\n\n");
     }
 

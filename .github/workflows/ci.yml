@@ -82,6 +82,10 @@ jobs:
       - name: HTTP server, TCP socket, and FFI tests
         run: CC=${{ matrix.cc }} python3 tests/test_server_ffi.py
 
+      - name: TLS 1.2/1.3 and HTTPS server/client tests
+        if: runner.os == 'Linux'
+        run: CC=${{ matrix.cc }} python3 tests/test_tls_https.py
+
       - name: Conformance (targets available on every runner)
         # python3 and a C/C++ compiler are present everywhere; the full
         # multi-language sweep runs once, in the `conformance` job.

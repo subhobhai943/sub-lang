@@ -1,0 +1,108 @@
+# ============================================================
+# SUB Example: Production-Style HTTPS/1.1 Backend Server
+#
+# Generate a local dev certificate (valid for localhost & 127.0.0.1):
+#   openssl req -x509 -newkey rsa:2048 -nodes \
+#     -keyout key.pem -out cert.pem -days 30 \
+#     -subj "/CN=localhost" \
+#     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+#
+# Run interpreted:
+#   ./subi examples/https_server.sb 8443 cert.pem key.pem
+#
+# Compile to a standalone binary:
+#   ./subc examples/https_server.sb -o https_server
+#   ./https_server 8443 cert.pem key.pem
+#
+# Optional protected route token (never hardcode secrets in source):
+#   API_TOKEN=my-secret ./subi examples/https_server.sb 8443 cert.pem key.pem
+# ============================================================
+
+import "https"
+
+if !tls_is_ready() {
+    println("TLS unavailable: " + tls_last_error())
+    exit(1)
+}
+
+let cli_args = args()
+let port = len(cli_args) > 0 ? int(cli_args[0]) : 8443
+let cert_path = len(cli_args) > 1 ? cli_args[1] : env("TLS_CERT")
+let key_path = len(cli_args) > 2 ? cli_args[2] : env("TLS_KEY")
+let api_token = env("API_TOKEN")
+
+if len(cert_path) == 0 || len(key_path) == 0 {
+    println("Usage: https_server.sb <port> <cert.pem> <key.pem>")
+    println("Or set TLS_CERT and TLS_KEY environment variables.")
+    exit(1)
+}
+
+let srv = https_listen("127.0.0.1", port, cert_path, key_path)
+if srv < 0 {
+    println("Failed to start HTTPS server: " + tls_last_error())
+    exit(1)
+}
+
+let actual_port = https_port(srv)
+println("SUB HTTPS server (" + tls_version() + ") listening on https://127.0.0.1:" + str(actual_port))
+
+let requests_served = 0
+let started_at = time_ms()
+let running = true
+
+while running {
+    let conn = https_accept(srv)
+    if conn < 0 {
+        continue
+    }
+
+    let req = https_read_request(conn)
+    if req == null {
+        https_close(conn)
+        continue
+    }
+
+    requests_served = requests_served + 1
+    let m = req.method
+    let p = req.path
+
+    if m == "GET" && p == "/" {
+        let name = https_query_get(req.query, "name", "Developer")
+        let html = "<!doctype html><html><body><h1>SUB HTTPS Server</h1><p>Hello, " + https_escape_html(name) + "!</p><p>Transport: " + https_escape_html(req.tls_protocol) + " (" + https_escape_html(req.tls_cipher) + ")</p></body></html>"
+        https_html(conn, 200, html)
+    } elif m == "GET" && p == "/health" {
+        let uptime = time_ms() - started_at
+        let payload = "{\"status\":\"ok\",\"protocol\":\"" + https_escape_json(req.tls_protocol) + "\",\"cipher\":\"" + https_escape_json(req.tls_cipher) + "\",\"requests\":" + str(requests_served) + ",\"uptime_ms\":" + str(uptime) + "}"
+        https_json(conn, 200, payload)
+    } elif m == "GET" && https_route_matches("/api/users/:id", p) {
+        let uid = https_route_param("/api/users/:id", p, "id")
+        let role = https_query_get(req.query, "role", "member")
+        let payload = "{\"id\":\"" + https_escape_json(uid) + "\",\"role\":\"" + https_escape_json(role) + "\"}"
+        https_json(conn, 200, payload)
+    } elif m == "POST" && p == "/api/echo" {
+        let payload = "{\"method\":\"POST\",\"bytes\":" + str(len(req.body)) + ",\"echo\":\"" + https_escape_json(req.body) + "\"}"
+        https_json(conn, 200, payload)
+    } elif m == "GET" && p == "/api/secret" {
+        if len(api_token) == 0 {
+            https_forbidden(conn, "API_TOKEN not configured on server")
+        } else {
+            let auth = has_key(req.headers, "authorization") ? req.headers["authorization"] : ""
+            let tok = https_bearer_from_header(auth)
+            if len(tok) > 0 && https_ct_equal(tok, api_token) {
+                https_json(conn, 200, "{\"access\":\"granted\",\"protocol\":\"" + https_escape_json(req.tls_protocol) + "\"}")
+            } else {
+                https_unauthorized(conn, "Invalid or missing Bearer token")
+            }
+        }
+    } elif m == "GET" && p == "/quit" {
+        https_ok(conn, "shutting down")
+        running = false
+    } else {
+        https_not_found(conn, "Route not found: " + m + " " + p)
+    }
+
+    https_close(conn)
+}
+
+https_close(srv)
+println("HTTPS server stopped after " + str(requests_served) + " requests.")

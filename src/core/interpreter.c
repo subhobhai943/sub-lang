@@ -26,6 +26,7 @@
 #include "vm.h"
 #include "module.h"
 #include "sub_fast.h"
+#include "sub_tls.h"
 #include "foreign.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -2692,6 +2693,11 @@ static long long sub_tcp_port(int fd);
 static SubVal    sub_http_read_request(int fd);
 static long long sub_http_send_response(int fd, int status, const char *ctype, const char *body);
 static long long sub_http_respond(int fd, int status, SubObject *headers, const char *body);
+static SubVal    sub_https_read_request(int handle);
+static long long sub_https_send_response(int handle, int status, const char *ctype, const char *body);
+static long long sub_https_respond(int handle, int status, SubObject *headers, const char *body);
+static SubVal    sub_https_request(const char *method, const char *url, SubObject *headers,
+                                   const char *body, int verify, const char *ca_path);
 static long long sub_time_ms(void);
 static void      sub_sleep_ms(long long ms);
 static long long sub_ffi_open(const char *path);
@@ -4187,6 +4193,243 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             }
             val_free(fv); val_free(sv); val_free(hv); val_free(bv);
             return make_int(wrote);
+        }
+
+        /* ---- TLS 1.2 / 1.3 & HTTPS Builtins ---- */
+
+        if (fn && strcmp(fn, "tls_available") == 0) {
+            return make_bool(sub_tls_available() != 0);
+        }
+
+        if (fn && strcmp(fn, "tls_version") == 0) {
+            return make_str(sub_tls_version());
+        }
+
+        if (fn && strcmp(fn, "tls_last_error") == 0) {
+            return make_str(sub_tls_last_error());
+        }
+
+        if (fn && strcmp(fn, "tls_listen") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("tls_listen needs (host, port, cert_path, key_path [, client_ca_path])");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal pv = eval(node->children[1], env);
+            SubVal cv = eval(node->children[2], env);
+            SubVal kv = eval(node->children[3], env);
+            SubVal cav = (node->child_count > 4) ? eval(node->children[4], env) : NULL_VAL;
+            const char *host = (hv.type == VAL_STRING && hv.sv) ? hv.sv : "0.0.0.0";
+            int port = (int)val_as_int(pv);
+            const char *cert_path = (cv.type == VAL_STRING && cv.sv) ? cv.sv : "";
+            const char *key_path = (kv.type == VAL_STRING && kv.sv) ? kv.sv : "";
+            const char *ca_path = (cav.type == VAL_STRING && cav.sv && cav.sv[0]) ? cav.sv : NULL;
+            int h = sub_tls_listen(host, port, cert_path, key_path, ca_path);
+            val_free(hv); val_free(pv); val_free(cv); val_free(kv); val_free(cav);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "tls_accept") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_accept needs (server_handle)");
+                return NULL_VAL;
+            }
+            SubVal sv = eval(node->children[0], env);
+            int h = sub_tls_accept((int)val_as_int(sv));
+            val_free(sv);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "tls_connect") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("tls_connect needs (host, port [, verify [, ca_path]])");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal pv = eval(node->children[1], env);
+            SubVal vv = (node->child_count > 2) ? eval(node->children[2], env) : make_bool(1);
+            SubVal cav = (node->child_count > 3) ? eval(node->children[3], env) : NULL_VAL;
+            const char *host = (hv.type == VAL_STRING && hv.sv) ? hv.sv : "";
+            int port = (int)val_as_int(pv);
+            int verify = (vv.type == VAL_NULL) ? 1 : (is_truthy(vv) ? 1 : 0);
+            const char *ca_path = (cav.type == VAL_STRING && cav.sv && cav.sv[0]) ? cav.sv : NULL;
+            int h = sub_tls_connect(host, port, verify, ca_path);
+            val_free(hv); val_free(pv); val_free(vv); val_free(cav);
+            return make_int(h);
+        }
+
+        if (fn && strcmp(fn, "tls_read") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_read needs (handle [, max_bytes])");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            long long maxb = 65536;
+            if (node->child_count > 1) {
+                SubVal mv = eval(node->children[1], env);
+                maxb = val_as_int(mv);
+                val_free(mv);
+            }
+            int handle = (int)val_as_int(hv);
+            val_free(hv);
+            if (maxb <= 0) return make_str("");
+            if (maxb > 16 * 1024 * 1024) maxb = 16 * 1024 * 1024;
+            char *buf = malloc((size_t)maxb + 1);
+            if (!buf) return make_str("");
+            long long n = sub_tls_read(handle, buf, (size_t)maxb);
+            if (n <= 0) {
+                free(buf);
+                return make_str("");
+            }
+            buf[n] = '\0';
+            return (SubVal){VAL_STRING, {.sv = buf}, NULL};
+        }
+
+        if (fn && strcmp(fn, "tls_write") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("tls_write needs (handle, data)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal dv = eval(node->children[1], env);
+            int handle = (int)val_as_int(hv);
+            long long wrote = -1;
+            if (dv.type == VAL_STRING) {
+                const char *s = dv.sv ? dv.sv : "";
+                wrote = sub_tls_write(handle, s, strlen(s));
+            } else {
+                SubVal sv = val_to_str(dv);
+                const char *s = sv.sv ? sv.sv : "";
+                wrote = sub_tls_write(handle, s, strlen(s));
+                val_free(sv);
+            }
+            val_free(hv); val_free(dv);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "tls_close") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_close needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int ok = sub_tls_close((int)val_as_int(hv));
+            val_free(hv);
+            return make_bool(ok != 0);
+        }
+
+        if (fn && strcmp(fn, "tls_port") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_port needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int port = sub_tls_port((int)val_as_int(hv));
+            val_free(hv);
+            return make_int(port);
+        }
+
+        if (fn && strcmp(fn, "tls_peer") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_peer needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            char peer[128] = "";
+            sub_tls_peer((int)val_as_int(hv), peer, sizeof(peer));
+            val_free(hv);
+            return make_str(peer);
+        }
+
+        if (fn && strcmp(fn, "tls_info") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("tls_info needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int handle = (int)val_as_int(hv);
+            val_free(hv);
+            char proto[64] = "", cipher[128] = "", peer[128] = "";
+            sub_tls_info(handle, proto, sizeof(proto), cipher, sizeof(cipher));
+            sub_tls_peer(handle, peer, sizeof(peer));
+            SubVal obj = make_object_val();
+            object_set(obj.obj, "protocol", make_str(proto));
+            object_set(obj.obj, "cipher", make_str(cipher));
+            object_set(obj.obj, "peer", make_str(peer));
+            return obj;
+        }
+
+        if (fn && strcmp(fn, "https_read_request") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("https_read_request needs (handle)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            int handle = (int)val_as_int(hv);
+            val_free(hv);
+            return sub_https_read_request(handle);
+        }
+
+        if (fn && strcmp(fn, "https_send_response") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("https_send_response needs (handle, status, content_type, body)");
+                return NULL_VAL;
+            }
+            SubVal hv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal cv = eval(node->children[2], env);
+            SubVal bv = eval(node->children[3], env);
+            int handle = (int)val_as_int(hv);
+            int status = (int)val_as_int(sv);
+            const char *ctype = (cv.type == VAL_STRING && cv.sv) ? cv.sv : "text/plain; charset=utf-8";
+            const char *body = (bv.type == VAL_STRING && bv.sv) ? bv.sv : "";
+            long long wrote = sub_https_send_response(handle, status, ctype, body);
+            val_free(hv); val_free(sv); val_free(cv); val_free(bv);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "https_respond") == 0) {
+            if (node->child_count < 4) {
+                runtime_error("https_respond needs (handle, status, headers, body)");
+                return NULL_VAL;
+            }
+            SubVal fv = eval(node->children[0], env);
+            SubVal sv = eval(node->children[1], env);
+            SubVal hv = eval(node->children[2], env);
+            SubVal bv = eval(node->children[3], env);
+            int handle = (int)val_as_int(fv);
+            int status = (int)val_as_int(sv);
+            const char *body = (bv.type == VAL_STRING && bv.sv) ? bv.sv : "";
+            long long wrote = -1;
+            if (hv.type == VAL_STRING) {
+                wrote = sub_https_send_response(handle, status, hv.sv ? hv.sv : "text/plain", body);
+            } else {
+                wrote = sub_https_respond(handle, status, hv.type == VAL_OBJECT ? hv.obj : NULL, body);
+            }
+            val_free(fv); val_free(sv); val_free(hv); val_free(bv);
+            return make_int(wrote);
+        }
+
+        if (fn && strcmp(fn, "https_request") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("https_request needs (method, url [, headers [, body [, verify [, ca_path]]]])");
+                return NULL_VAL;
+            }
+            SubVal mv = eval(node->children[0], env);
+            SubVal uv = eval(node->children[1], env);
+            SubVal hv = (node->child_count > 2) ? eval(node->children[2], env) : NULL_VAL;
+            SubVal bv = (node->child_count > 3) ? eval(node->children[3], env) : NULL_VAL;
+            SubVal vv = (node->child_count > 4) ? eval(node->children[4], env) : make_bool(1);
+            SubVal cav = (node->child_count > 5) ? eval(node->children[5], env) : NULL_VAL;
+            const char *method = (mv.type == VAL_STRING && mv.sv && mv.sv[0]) ? mv.sv : "GET";
+            const char *url = (uv.type == VAL_STRING && uv.sv) ? uv.sv : "";
+            SubObject *hdrs = (hv.type == VAL_OBJECT) ? hv.obj : NULL;
+            const char *body = (bv.type == VAL_STRING && bv.sv) ? bv.sv : "";
+            int verify = (vv.type == VAL_NULL) ? 1 : (is_truthy(vv) ? 1 : 0);
+            const char *ca_path = (cav.type == VAL_STRING && cav.sv && cav.sv[0]) ? cav.sv : NULL;
+            SubVal res = sub_https_request(method, url, hdrs, body, verify, ca_path);
+            val_free(mv); val_free(uv); val_free(hv); val_free(bv); val_free(vv); val_free(cav);
+            return res;
         }
 
         if (fn && strcmp(fn, "time_ms") == 0) {
@@ -6771,6 +7014,553 @@ static void sub_sleep_ms(long long ms) {
 }
 
 #endif
+
+/* ================================================================
+   HTTPS Server & Client Runtime over sub_tls (TLS 1.2 / 1.3)
+   ================================================================ */
+
+static const char *https_status_reason(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        default:  return (status >= 200 && status < 300) ? "OK" : "Error";
+    }
+}
+
+static SubVal sub_https_read_request(int handle) {
+    if (handle < 1) return NULL_VAL;
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) return NULL_VAL;
+
+    size_t hdr_end_off = 0, sep_len = 0;
+    int found_hdr = 0;
+    while (!found_hdr) {
+        if (len + 2048 > cap) {
+            if (cap >= 65536) { free(buf); return NULL_VAL; }
+            cap *= 2;
+            char *nb = realloc(buf, cap + 1);
+            if (!nb) { free(buf); return NULL_VAL; }
+            buf = nb;
+        }
+        long long n = sub_tls_read(handle, buf + len, cap - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        char *p = strstr(buf, "\r\n\r\n");
+        if (p) {
+            hdr_end_off = (size_t)(p - buf);
+            sep_len = 4;
+            found_hdr = 1;
+        } else {
+            char *p2 = strstr(buf, "\n\n");
+            if (p2) {
+                hdr_end_off = (size_t)(p2 - buf);
+                sep_len = 2;
+                found_hdr = 1;
+            }
+        }
+    }
+    if (!found_hdr || len == 0) {
+        free(buf);
+        return NULL_VAL;
+    }
+
+    size_t body_off = hdr_end_off + sep_len;
+    buf[hdr_end_off] = '\0';
+
+    char *line_end = strchr(buf, '\n');
+    char *hdrs_start = line_end ? (line_end + 1) : (buf + hdr_end_off);
+    if (line_end) {
+        if (line_end > buf && line_end[-1] == '\r') line_end[-1] = '\0';
+        *line_end = '\0';
+    }
+
+    char *sp1 = strchr(buf, ' ');
+    if (!sp1) { free(buf); return NULL_VAL; }
+    *sp1 = '\0';
+    const char *method = buf;
+    char *target = sp1 + 1;
+    while (*target == ' ') target++;
+    char *sp2 = strchr(target, ' ');
+    const char *version = "HTTP/1.1";
+    if (sp2) {
+        *sp2 = '\0';
+        version = sp2 + 1;
+        while (*version == ' ') version++;
+    }
+
+    char *raw_path = strdup(target);
+    char *qmark = strchr(target, '?');
+    const char *query = "";
+    if (qmark) {
+        *qmark = '\0';
+        query = qmark + 1;
+    }
+
+    SubVal headers_val = make_object_val();
+    long long content_len = 0;
+    int seen_cl = 0;
+    char *cur = hdrs_start;
+    while (cur < buf + hdr_end_off && *cur) {
+        char *nl = strchr(cur, '\n');
+        char *next_cur = nl ? (nl + 1) : (buf + hdr_end_off);
+        if (nl) {
+            if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
+            *nl = '\0';
+        }
+        char *colon = strchr(cur, ':');
+        if (colon) {
+            *colon = '\0';
+            char *k = cur;
+            while (*k == ' ' || *k == '\t') k++;
+            size_t kl = strlen(k);
+            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+            for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
+
+            char *v = colon + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r'))
+                v[--vl] = '\0';
+
+            if (strcmp(k, "content-length") == 0) {
+                char *ep = NULL;
+                long long parsed_cl = strtoll(v, &ep, 10);
+                if (!ep || *ep != '\0' || parsed_cl < 0 || parsed_cl > 16 * 1024 * 1024) {
+                    free(raw_path); free(buf); val_free(headers_val);
+                    return NULL_VAL;
+                }
+                /* Reject smuggled duplicate conflicting Content-Length headers */
+                if (seen_cl && parsed_cl != content_len) {
+                    free(raw_path); free(buf); val_free(headers_val);
+                    return NULL_VAL;
+                }
+                seen_cl = 1;
+                content_len = parsed_cl;
+            }
+            object_set(headers_val.obj, k, make_str(v));
+        }
+        if (!nl) break;
+        cur = next_cur;
+    }
+
+    char *method_s = strdup(method);
+    char *path_s = strdup(target);
+    char *query_s = strdup(query);
+    char *version_s = strdup(version);
+    if (!method_s || !path_s || !query_s || !version_s) {
+        free(method_s); free(path_s); free(query_s); free(version_s);
+        free(raw_path); free(buf); val_free(headers_val);
+        return NULL_VAL;
+    }
+
+    size_t need_total = body_off + (size_t)content_len;
+    if (need_total > cap) {
+        char *nb = realloc(buf, need_total + 1);
+        if (!nb) {
+            free(method_s); free(path_s); free(query_s); free(version_s);
+            free(raw_path); free(buf); val_free(headers_val);
+            return NULL_VAL;
+        }
+        buf = nb;
+        cap = need_total;
+    }
+    while (len < need_total) {
+        long long n = sub_tls_read(handle, buf + len, need_total - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    size_t have_body = (len > body_off) ? (len - body_off) : 0;
+    if (have_body > (size_t)content_len) have_body = (size_t)content_len;
+    char *body = malloc(have_body + 1);
+    if (!body) {
+        free(method_s); free(path_s); free(query_s); free(version_s);
+        free(raw_path); free(buf); val_free(headers_val);
+        return NULL_VAL;
+    }
+    if (have_body > 0) memcpy(body, buf + body_off, have_body);
+    body[have_body] = '\0';
+
+    char proto[64] = "", cipher[128] = "", peer[128] = "";
+    sub_tls_info(handle, proto, sizeof(proto), cipher, sizeof(cipher));
+    sub_tls_peer(handle, peer, sizeof(peer));
+
+    SubVal req = make_object_val();
+    object_set(req.obj, "method", (SubVal){VAL_STRING, {.sv = method_s}, NULL});
+    object_set(req.obj, "path", (SubVal){VAL_STRING, {.sv = path_s}, NULL});
+    object_set(req.obj, "raw_path", (SubVal){VAL_STRING, {.sv = raw_path}, NULL});
+    object_set(req.obj, "query", (SubVal){VAL_STRING, {.sv = query_s}, NULL});
+    object_set(req.obj, "version", (SubVal){VAL_STRING, {.sv = version_s}, NULL});
+    object_set(req.obj, "headers", headers_val);
+    object_set(req.obj, "body", (SubVal){VAL_STRING, {.sv = body}, NULL});
+    object_set(req.obj, "tls_protocol", make_str(proto));
+    object_set(req.obj, "tls_cipher", make_str(cipher));
+    object_set(req.obj, "peer", make_str(peer));
+
+    free(buf);
+    return req;
+}
+
+static long long sub_https_send_response(int handle, int status, const char *ctype, const char *body) {
+    if (handle < 1) return -1;
+    if (!ctype || !*ctype) ctype = "text/plain; charset=utf-8";
+    if (!body) body = "";
+    char safe_ctype[512];
+    sub_tls_sanitize_header_str(ctype, safe_ctype, sizeof(safe_ctype));
+    if (!safe_ctype[0]) snprintf(safe_ctype, sizeof(safe_ctype), "text/plain; charset=utf-8");
+
+    size_t blen = strlen(body);
+    const char *reason = https_status_reason(status);
+    char hdr[1024];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        status, reason, safe_ctype, blen);
+    if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) return -1;
+    long long w1 = sub_tls_write(handle, hdr, (size_t)hlen);
+    if (w1 < 0) return -1;
+    long long w2 = blen > 0 ? sub_tls_write(handle, body, blen) : 0;
+    if (w2 < 0) return -1;
+    return w1 + w2;
+}
+
+static long long sub_https_respond(int handle, int status, SubObject *headers, const char *body) {
+    if (handle < 1) return -1;
+    if (!body) body = "";
+    size_t blen = strlen(body);
+    const char *reason = https_status_reason(status);
+
+    size_t cap = 1024, len = 0;
+    char *hdr = malloc(cap);
+    if (!hdr) return -1;
+    int n = snprintf(hdr, cap, "HTTP/1.1 %d %s\r\n", status, reason);
+    if (n < 0) { free(hdr); return -1; }
+    len = (size_t)n;
+
+    int has_cl = 0, has_conn = 0;
+    if (headers) {
+        for (int i = 0; i < headers->count; i++) {
+            const char *k = headers->keys[i];
+            if (!k || !*k) continue;
+            char sk[256];
+            sub_tls_sanitize_header_str(k, sk, sizeof(sk));
+            if (!sk[0] || strchr(sk, ':')) continue;
+            if (strcasecmp(sk, "Content-Length") == 0) has_cl = 1;
+            if (strcasecmp(sk, "Connection") == 0) has_conn = 1;
+            SubVal vs = val_to_str(headers->values[i]);
+            const char *raw_v = vs.sv ? vs.sv : "";
+            size_t vlen = strlen(raw_v);
+            char *sv = malloc(vlen + 1);
+            if (!sv) { val_free(vs); free(hdr); return -1; }
+            sub_tls_sanitize_header_str(raw_v, sv, vlen + 1);
+            val_free(vs);
+
+            size_t need = strlen(sk) + strlen(sv) + 8;
+            while (len + need + 128 > cap) {
+                cap *= 2;
+                char *nb = realloc(hdr, cap);
+                if (!nb) { free(sv); free(hdr); return -1; }
+                hdr = nb;
+            }
+            len += (size_t)snprintf(hdr + len, cap - len, "%s: %s\r\n", sk, sv);
+            free(sv);
+        }
+    }
+    if (len + 128 > cap) {
+        cap += 256;
+        char *nb = realloc(hdr, cap);
+        if (!nb) { free(hdr); return -1; }
+        hdr = nb;
+    }
+    if (!has_cl) len += (size_t)snprintf(hdr + len, cap - len, "Content-Length: %zu\r\n", blen);
+    if (!has_conn) len += (size_t)snprintf(hdr + len, cap - len, "Connection: close\r\n");
+    len += (size_t)snprintf(hdr + len, cap - len, "\r\n");
+
+    long long w1 = sub_tls_write(handle, hdr, len);
+    free(hdr);
+    if (w1 < 0) return -1;
+    long long w2 = blen > 0 ? sub_tls_write(handle, body, blen) : 0;
+    if (w2 < 0) return -1;
+    return w1 + w2;
+}
+
+static char *https_decode_chunked(const char *src, size_t src_len, size_t *out_len) {
+    char *out = malloc(src_len + 1);
+    if (!out) { if (out_len) *out_len = 0; return strdup(""); }
+    size_t pos = 0, w = 0;
+    while (pos < src_len) {
+        const char *line_end = memchr(src + pos, '\n', src_len - pos);
+        if (!line_end) break;
+        size_t llen = (size_t)(line_end - (src + pos));
+        char size_buf[32];
+        size_t cl = llen < sizeof(size_buf) - 1 ? llen : sizeof(size_buf) - 1;
+        memcpy(size_buf, src + pos, cl);
+        size_buf[cl] = '\0';
+        char *semi = strchr(size_buf, ';');
+        if (semi) *semi = '\0';
+        unsigned long chunk_sz = strtoul(size_buf, NULL, 16);
+        pos += llen + 1;
+        if (chunk_sz == 0) break;
+        if (pos + chunk_sz > src_len) chunk_sz = (unsigned long)(src_len - pos);
+        memcpy(out + w, src + pos, chunk_sz);
+        w += chunk_sz;
+        pos += chunk_sz;
+        if (pos < src_len && src[pos] == '\r') pos++;
+        if (pos < src_len && src[pos] == '\n') pos++;
+    }
+    out[w] = '\0';
+    if (out_len) *out_len = w;
+    return out;
+}
+
+static SubVal sub_https_request(const char *method, const char *url, SubObject *headers,
+                                const char *body, int verify, const char *ca_path) {
+    if (!method || !*method || !url || !*url) return NULL_VAL;
+    int is_https = 0;
+    const char *rest = NULL;
+    if (strncmp(url, "https://", 8) == 0) {
+        is_https = 1;
+        rest = url + 8;
+    } else if (strncmp(url, "http://", 7) == 0) {
+        is_https = 0;
+        rest = url + 7;
+    } else {
+        return NULL_VAL;
+    }
+
+    const char *slash = strchr(rest, '/');
+    const char *hostport_end = slash ? slash : (rest + strlen(rest));
+    size_t hp_len = (size_t)(hostport_end - rest);
+    if (hp_len == 0 || hp_len >= 256) return NULL_VAL;
+
+    char hostport[256];
+    memcpy(hostport, rest, hp_len);
+    hostport[hp_len] = '\0';
+
+    char host[256];
+    int port = is_https ? 443 : 80;
+    char *colon = strrchr(hostport, ':');
+    if (colon) {
+        *colon = '\0';
+        port = atoi(colon + 1);
+    }
+    snprintf(host, sizeof(host), "%s", hostport);
+    if (!host[0] || port <= 0 || port > 65535) return NULL_VAL;
+
+    const char *path = slash ? slash : "/";
+    char safe_method[32];
+    sub_tls_sanitize_header_str(method, safe_method, sizeof(safe_method));
+    char safe_path[2048];
+    sub_tls_sanitize_header_str(path, safe_path, sizeof(safe_path));
+    if (!safe_method[0]) snprintf(safe_method, sizeof(safe_method), "GET");
+
+    int conn = is_https ? sub_tls_connect(host, port, verify, ca_path)
+                        : (int)sub_tcp_connect(host, port);
+    if (conn < (is_https ? 1 : 0)) return NULL_VAL;
+
+    if (!body) body = "";
+    size_t blen = strlen(body);
+
+    size_t rcap = 1024, rlen = 0;
+    char *req_buf = malloc(rcap);
+    if (!req_buf) {
+        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+        return NULL_VAL;
+    }
+    int default_port = is_https ? 443 : 80;
+    if (port == default_port) {
+        rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s\r\n", safe_method, safe_path, host);
+    } else {
+        rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\n", safe_method, safe_path, host, port);
+    }
+
+    int has_ua = 0, has_conn = 0, has_cl = 0;
+    if (headers) {
+        for (int i = 0; i < headers->count; i++) {
+            const char *k = headers->keys[i];
+            if (!k || !*k) continue;
+            char sk[256];
+            sub_tls_sanitize_header_str(k, sk, sizeof(sk));
+            if (!sk[0] || strchr(sk, ':') || strcasecmp(sk, "Host") == 0) continue;
+            if (strcasecmp(sk, "User-Agent") == 0) has_ua = 1;
+            if (strcasecmp(sk, "Connection") == 0) has_conn = 1;
+            if (strcasecmp(sk, "Content-Length") == 0) has_cl = 1;
+            SubVal vs = val_to_str(headers->values[i]);
+            const char *raw_v = vs.sv ? vs.sv : "";
+            size_t vl = strlen(raw_v);
+            char *sv = malloc(vl + 1);
+            if (!sv) { val_free(vs); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+            sub_tls_sanitize_header_str(raw_v, sv, vl + 1);
+            val_free(vs);
+            size_t need = strlen(sk) + strlen(sv) + 8;
+            while (rlen + need + 128 > rcap) {
+                rcap *= 2;
+                char *nb = realloc(req_buf, rcap);
+                if (!nb) { free(sv); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+                req_buf = nb;
+            }
+            rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "%s: %s\r\n", sk, sv);
+            free(sv);
+        }
+    }
+    if (rlen + 160 > rcap) {
+        rcap += 256;
+        char *nb = realloc(req_buf, rcap);
+        if (!nb) { free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+        req_buf = nb;
+    }
+    if (!has_ua) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "User-Agent: SUB-HTTPS/1.0\r\n");
+    if (!has_conn) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Connection: close\r\n");
+    if (!has_cl && blen > 0) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Content-Length: %zu\r\n", blen);
+    rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "\r\n");
+
+    long long w1 = is_https ? sub_tls_write(conn, req_buf, rlen) : sub_tcp_write(conn, req_buf, rlen);
+    free(req_buf);
+    long long w2 = (w1 >= 0 && blen > 0)
+        ? (is_https ? sub_tls_write(conn, body, blen) : sub_tcp_write(conn, body, blen))
+        : 0;
+    if (w1 < 0 || w2 < 0) {
+        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+        return NULL_VAL;
+    }
+
+    char proto[64] = "", cipher[128] = "";
+    if (is_https) sub_tls_info(conn, proto, sizeof(proto), cipher, sizeof(cipher));
+
+    size_t cap = 8192, len = 0;
+    char *resp = malloc(cap + 1);
+    if (!resp) {
+        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+        return NULL_VAL;
+    }
+    for (;;) {
+        if (len + 4096 > cap) {
+            if (cap >= 16 * 1024 * 1024) break;
+            cap *= 2;
+            char *nb = realloc(resp, cap + 1);
+            if (!nb) break;
+            resp = nb;
+        }
+        long long n = 0;
+        if (is_https) {
+            n = sub_tls_read(conn, resp + len, cap - len);
+        } else {
+            size_t got = 0;
+            char *chunk = sub_tcp_read(conn, (long long)(cap - len), &got);
+            if (got > 0) memcpy(resp + len, chunk, got);
+            free(chunk);
+            n = (long long)got;
+        }
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    resp[len] = '\0';
+
+    if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+
+    if (len == 0) { free(resp); return NULL_VAL; }
+
+    size_t hdr_end = 0, sep = 0;
+    char *p = strstr(resp, "\r\n\r\n");
+    if (p) { hdr_end = (size_t)(p - resp); sep = 4; }
+    else {
+        char *p2 = strstr(resp, "\n\n");
+        if (p2) { hdr_end = (size_t)(p2 - resp); sep = 2; }
+        else { free(resp); return NULL_VAL; }
+    }
+
+    size_t body_off = hdr_end + sep;
+    resp[hdr_end] = '\0';
+
+    char *line_end = strchr(resp, '\n');
+    char *hdrs_start = line_end ? (line_end + 1) : (resp + hdr_end);
+    if (line_end) {
+        if (line_end > resp && line_end[-1] == '\r') line_end[-1] = '\0';
+        *line_end = '\0';
+    }
+    int status = 0;
+    char *sp = strchr(resp, ' ');
+    if (sp) status = atoi(sp + 1);
+
+    SubVal resp_hdrs = make_object_val();
+    int is_chunked = 0;
+    long long clen = -1;
+    char *cur = hdrs_start;
+    while (cur < resp + hdr_end && *cur) {
+        char *nl = strchr(cur, '\n');
+        char *next_cur = nl ? (nl + 1) : (resp + hdr_end);
+        if (nl) {
+            if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
+            *nl = '\0';
+        }
+        char *col = strchr(cur, ':');
+        if (col) {
+            *col = '\0';
+            char *k = cur;
+            while (*k == ' ' || *k == '\t') k++;
+            size_t kl = strlen(k);
+            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+            for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
+            char *v = col + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r')) v[--vl] = '\0';
+            object_set(resp_hdrs.obj, k, make_str(v));
+            if (strcmp(k, "transfer-encoding") == 0 && strstr(v, "chunked")) is_chunked = 1;
+            if (strcmp(k, "content-length") == 0) clen = strtoll(v, NULL, 10);
+        }
+        if (!nl) break;
+        cur = next_cur;
+    }
+
+    size_t raw_blen = (len > body_off) ? (len - body_off) : 0;
+    char *resp_body = NULL;
+    if (is_chunked) {
+        resp_body = https_decode_chunked(resp + body_off, raw_blen, NULL);
+    } else {
+        if (clen >= 0 && (size_t)clen < raw_blen) raw_blen = (size_t)clen;
+        resp_body = malloc(raw_blen + 1);
+        if (resp_body) {
+            if (raw_blen > 0) memcpy(resp_body, resp + body_off, raw_blen);
+            resp_body[raw_blen] = '\0';
+        } else {
+            resp_body = strdup("");
+        }
+    }
+    free(resp);
+
+    SubVal out = make_object_val();
+    object_set(out.obj, "status", make_int(status));
+    object_set(out.obj, "ok", make_bool(status >= 200 && status < 300));
+    object_set(out.obj, "headers", resp_hdrs);
+    object_set(out.obj, "body", (SubVal){VAL_STRING, {.sv = resp_body}, NULL});
+    object_set(out.obj, "protocol", make_str(proto));
+    object_set(out.obj, "cipher", make_str(cipher));
+    return out;
+}
 
 /* ================================================================
    Foreign Function Interface (FFI) via dlopen / dlsym (or LoadLibraryA)

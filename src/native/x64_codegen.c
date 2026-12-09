@@ -2014,7 +2014,15 @@ static void gen_call(ASTNode *n) {
         !strcmp(fn, "ffi_call_float") || !strcmp(fn, "ffi_call_str") ||
         !strcmp(fn, "ffi_call_void") || !strcmp(fn, "ffi_alloc") ||
         !strcmp(fn, "ffi_free") || !strcmp(fn, "ffi_read_str") ||
-        !strcmp(fn, "ffi_write_bytes")) {
+        !strcmp(fn, "ffi_write_bytes") ||
+        !strcmp(fn, "tls_available") || !strcmp(fn, "tls_version") ||
+        !strcmp(fn, "tls_last_error") || !strcmp(fn, "tls_listen") ||
+        !strcmp(fn, "tls_accept") || !strcmp(fn, "tls_connect") ||
+        !strcmp(fn, "tls_read") || !strcmp(fn, "tls_write") ||
+        !strcmp(fn, "tls_close") || !strcmp(fn, "tls_port") ||
+        !strcmp(fn, "tls_peer") || !strcmp(fn, "tls_info") ||
+        !strcmp(fn, "https_read_request") || !strcmp(fn, "https_send_response") ||
+        !strcmp(fn, "https_respond") || !strcmp(fn, "https_request")) {
         nc_fail(C, "%s requires dynamic linking (C backend)", fn);
         return;
     }

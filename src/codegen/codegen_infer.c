@@ -196,6 +196,8 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"env",       TYPE_STRING}, {"sha256",    TYPE_STRING},
         {"net_fetch", TYPE_STRING}, {"net_post",  TYPE_STRING},
         {"tcp_read",  TYPE_STRING}, {"tcp_peer",  TYPE_STRING},
+        {"tls_version", TYPE_STRING}, {"tls_last_error", TYPE_STRING},
+        {"tls_read",  TYPE_STRING}, {"tls_peer",  TYPE_STRING},
         {"ffi_error", TYPE_STRING}, {"ffi_call_str", TYPE_STRING},
         {"ffi_read_str", TYPE_STRING},
 
@@ -208,6 +210,10 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"tcp_connect", TYPE_INT},  {"tcp_write", TYPE_INT},
         {"tcp_port", TYPE_INT},     {"http_send_response", TYPE_INT},
         {"http_respond", TYPE_INT}, {"time_ms", TYPE_INT},
+        {"tls_listen", TYPE_INT},   {"tls_accept", TYPE_INT},
+        {"tls_connect", TYPE_INT},  {"tls_write", TYPE_INT},
+        {"tls_port", TYPE_INT},     {"https_send_response", TYPE_INT},
+        {"https_respond", TYPE_INT},
         {"ffi_open", TYPE_INT},     {"ffi_sym", TYPE_INT},
         {"ffi_call_int", TYPE_INT}, {"ffi_alloc", TYPE_INT},
         {"ffi_write_bytes", TYPE_INT},
@@ -228,6 +234,7 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"mkdir",     TYPE_BOOL},   {"remove",    TYPE_BOOL},
         {"rename",    TYPE_BOOL},   {"chmod",     TYPE_BOOL},
         {"has_key",   TYPE_BOOL},   {"tcp_close", TYPE_BOOL},
+        {"tls_available", TYPE_BOOL}, {"tls_close", TYPE_BOOL},
         {"ffi_close", TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
@@ -236,6 +243,8 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"list_dir",  TYPE_ARRAY},  {"read_bytes", TYPE_ARRAY},
 
         {"exec",      TYPE_OBJECT}, {"http_read_request", TYPE_OBJECT},
+        {"tls_info",  TYPE_OBJECT}, {"https_read_request", TYPE_OBJECT},
+        {"https_request", TYPE_OBJECT},
 
         {"print",     TYPE_VOID},   {"println",   TYPE_VOID},
         {"show",      TYPE_VOID},   {"eprint",    TYPE_VOID},
@@ -1473,7 +1482,8 @@ static void record_props_at(ASTNode *node) {
         }
     }
     if (node->type == AST_CALL_EXPR && node->value &&
-        strcmp(node->value, "http_read_request") == 0) {
+        (strcmp(node->value, "http_read_request") == 0 ||
+         strcmp(node->value, "https_read_request") == 0)) {
         prop_record("headers", "*", TYPE_STRING);
         prop_record(NULL, "method", TYPE_STRING);
         prop_record(NULL, "path", TYPE_STRING);
@@ -1482,12 +1492,32 @@ static void record_props_at(ASTNode *node) {
         prop_record(NULL, "version", TYPE_STRING);
         prop_record(NULL, "body", TYPE_STRING);
         prop_record(NULL, "headers", TYPE_OBJECT);
+        prop_record(NULL, "tls_protocol", TYPE_STRING);
+        prop_record(NULL, "tls_cipher", TYPE_STRING);
+        prop_record(NULL, "peer", TYPE_STRING);
+    }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "https_request") == 0) {
+        prop_record("headers", "*", TYPE_STRING);
+        prop_record(NULL, "status", TYPE_INT);
+        prop_record(NULL, "ok", TYPE_BOOL);
+        prop_record(NULL, "headers", TYPE_OBJECT);
+        prop_record(NULL, "body", TYPE_STRING);
+        prop_record(NULL, "protocol", TYPE_STRING);
+        prop_record(NULL, "cipher", TYPE_STRING);
+    }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "tls_info") == 0) {
+        prop_record(NULL, "protocol", TYPE_STRING);
+        prop_record(NULL, "cipher", TYPE_STRING);
+        prop_record(NULL, "peer", TYPE_STRING);
     }
     if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
         node->value && node->right) {
         record_instance_props(node->value, node->right);
         if (node->right->type == AST_CALL_EXPR && node->right->value &&
-            strcmp(node->right->value, "http_read_request") == 0) {
+            (strcmp(node->right->value, "http_read_request") == 0 ||
+             strcmp(node->right->value, "https_read_request") == 0)) {
             prop_record(node->value, "method", TYPE_STRING);
             prop_record(node->value, "path", TYPE_STRING);
             prop_record(node->value, "raw_path", TYPE_STRING);
@@ -1495,6 +1525,9 @@ static void record_props_at(ASTNode *node) {
             prop_record(node->value, "version", TYPE_STRING);
             prop_record(node->value, "body", TYPE_STRING);
             prop_record(node->value, "headers", TYPE_OBJECT);
+            prop_record(node->value, "tls_protocol", TYPE_STRING);
+            prop_record(node->value, "tls_cipher", TYPE_STRING);
+            prop_record(node->value, "peer", TYPE_STRING);
             prop_record("headers", "*", TYPE_STRING);
             prop_record(NULL, "method", TYPE_STRING);
             prop_record(NULL, "path", TYPE_STRING);
@@ -1503,6 +1536,23 @@ static void record_props_at(ASTNode *node) {
             prop_record(NULL, "version", TYPE_STRING);
             prop_record(NULL, "body", TYPE_STRING);
             prop_record(NULL, "headers", TYPE_OBJECT);
+            prop_record(NULL, "tls_protocol", TYPE_STRING);
+            prop_record(NULL, "tls_cipher", TYPE_STRING);
+            prop_record(NULL, "peer", TYPE_STRING);
+        } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
+                   strcmp(node->right->value, "https_request") == 0) {
+            prop_record(node->value, "status", TYPE_INT);
+            prop_record(node->value, "ok", TYPE_BOOL);
+            prop_record(node->value, "headers", TYPE_OBJECT);
+            prop_record(node->value, "body", TYPE_STRING);
+            prop_record(node->value, "protocol", TYPE_STRING);
+            prop_record(node->value, "cipher", TYPE_STRING);
+            prop_record("headers", "*", TYPE_STRING);
+        } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
+                   strcmp(node->right->value, "tls_info") == 0) {
+            prop_record(node->value, "protocol", TYPE_STRING);
+            prop_record(node->value, "cipher", TYPE_STRING);
+            prop_record(node->value, "peer", TYPE_STRING);
         }
     }
     if (node->type == AST_ASSIGN_STMT && node->left && node->right) {
