@@ -133,12 +133,46 @@ int main(void) {
             f.write(c_src)
         cmd = [
             "gcc", "-Wall", "-Wextra", "-Werror", "-O2",
-            "-I.", harness, "src/native/native_asm.c", "-o", exe,
+            "-I.", "-Isrc/native", harness,
+            "src/native/native_asm.c", "src/native/native_asm_kernels.S",
+            "-o", exe,
         ]
         run(cmd)
         out = run([exe]).stdout.strip()
         assert out.startswith("ASM_KERNELS_OK"), f"Unexpected output: {out}"
-        print(f"  [PASS] C assembly kernel unit tests ({out})")
+        print(f"  [PASS] Standalone .S assembly kernel unit tests ({out})")
+
+
+def test_standalone_asm_files():
+    """Verify standalone .S assembly sources exist for all architectures and link cleanly."""
+    expected_files = [
+        "src/native/native_asm_kernels.S",
+        "src/native/asm/native_asm_common.inc",
+        "src/native/asm/native_asm_x86_64.S",
+        "src/native/asm/native_asm_aarch64.S",
+        "src/native/asm/native_asm_riscv64.S",
+        "src/native/asm/native_asm_arm32.S",
+        "src/native/asm/native_asm_x86.S",
+    ]
+    for rel in expected_files:
+        p = os.path.join(ROOT, rel)
+        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing assembly file: {rel}"
+
+    asm_obj = os.path.join(ROOT, "src/native/native_asm_kernels.o")
+    assert os.path.isfile(asm_obj), "Missing assembled object src/native/native_asm_kernels.o"
+    syms = run(["nm", "-g", "--defined-only", asm_obj]).stdout
+    for sym in (
+        "sub_asm_fnv1a_32",
+        "sub_asm_fnv1a_64",
+        "sub_asm_memcpy_fast",
+        "sub_asm_memeq_fast",
+        "sub_asm_skip_hws",
+        "sub_asm_scan_ident",
+        "sub_asm_scan_eol",
+        "sub_asm_scan_digits",
+    ):
+        assert sym in syms, f"Expected exported assembly symbol {sym} in {asm_obj}"
+    print(f"  [PASS] Standalone .S assembly files & exported symbols ({len(expected_files)} files, 8 kernels)")
 
 
 def test_codegen_semantics():
@@ -294,6 +328,7 @@ def test_baseline_x86_portability():
 
 def main():
     print("Running native assembly & optimization test suite...")
+    test_standalone_asm_files()
     test_c_asm_kernels()
     test_codegen_semantics()
     test_cross_targets()

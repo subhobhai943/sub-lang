@@ -140,6 +140,11 @@ else
     RUST_SYS_LIBS =
 endif
 
+# Standalone multi-architecture assembly kernels (src/native/native_asm_kernels.S
+# dispatches to src/native/asm/native_asm_{x86_64,aarch64,riscv64,arm32,x86}.S).
+NATIVE_ASM_OBJ = src/native/native_asm_kernels.o
+ASFLAGS = -Isrc/native -I. $(ARCH_CFLAGS)
+
 # Retargetable multi-architecture native backends (zero GCC/as/ld required):
 # Linux/Android static ELF (x86-64, AArch64, ARM32, RISC-V 64/32, x86-32)
 # and Windows x86-64 standalone PE32+ (.exe) emitter.
@@ -147,17 +152,17 @@ NATIVE_BACKEND_SRC = src/native/native_asm.c src/native/x64_emit.c src/native/x6
 
 # Source files for the main compiler/transpiler (sub)
 COMPILER_SRC = src/compilers/sub.c $(NATIVE_BACKEND_SRC) src/core/interpreter.c src/core/foreign.c src/core/sub_tls.c src/core/vm.c src/core/lexer.c src/core/module.c src/core/parser_enhanced.c src/core/semantic.c src/core/type_system.c src/codegen/codegen.c src/codegen/codegen_infer.c src/codegen/codegen_switch.c src/codegen/codegen_globals.c src/codegen/codegen_multilang.c src/codegen/codegen_rust.c src/codegen/codegen_cpp.c src/core/utils.c
-COMPILER_OBJ = $(COMPILER_SRC:.c=.o)
+COMPILER_OBJ = $(COMPILER_SRC:.c=.o) $(NATIVE_ASM_OBJ)
 COMPILER_TARGET = sub
 
 # Source files for the native compiler (subc).
 NATIVE_COMPILER_SRC = src/compilers/sub_native.c $(NATIVE_BACKEND_SRC) src/core/interpreter.c src/core/foreign.c src/core/sub_tls.c src/core/vm.c src/core/lexer.c src/core/module.c src/core/parser_enhanced.c src/core/semantic.c src/core/type_system.c src/codegen/codegen.c src/codegen/codegen_infer.c src/codegen/codegen_switch.c src/codegen/codegen_globals.c src/codegen/codegen_multilang.c src/codegen/codegen_rust.c src/codegen/codegen_cpp.c src/core/utils.c
-NATIVE_COMPILER_OBJ = $(NATIVE_COMPILER_SRC:.c=.o)
+NATIVE_COMPILER_OBJ = $(NATIVE_COMPILER_SRC:.c=.o) $(NATIVE_ASM_OBJ)
 NATIVE_COMPILER_TARGET = subc
 
 # Source files for the interpreter (subi)
 INTERP_SRC = src/compilers/subi.c src/native/native_asm.c src/core/interpreter.c src/core/foreign.c src/core/sub_tls.c src/core/vm.c src/core/lexer.c src/core/module.c src/core/parser_enhanced.c src/core/semantic.c src/core/type_system.c src/core/utils.c src/codegen/codegen.c src/codegen/codegen_infer.c src/codegen/codegen_switch.c src/codegen/codegen_globals.c src/codegen/codegen_multilang.c src/codegen/codegen_rust.c src/codegen/codegen_cpp.c
-INTERP_OBJ = $(INTERP_SRC:.c=.o)
+INTERP_OBJ = $(INTERP_SRC:.c=.o) $(NATIVE_ASM_OBJ)
 INTERP_TARGET = subi
 
 # Platform detection. Checks the compiler target first, not `uname`, so a
@@ -236,6 +241,9 @@ $(INTERP_TARGET): $(INTERP_OBJ) $(SUB_FAST_LINK)
 # halves of the program disagreed about what the values meant.
 %.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+%.o: %.S
+	$(CC) $(ASFLAGS) -MMD -MP -c $< -o $@
 
 DEPS = $(COMPILER_OBJ:.o=.d) $(NATIVE_COMPILER_OBJ:.o=.d) $(INTERP_OBJ:.o=.d) $(SUB_FAST_FALLBACK_OBJ:.o=.d)
 -include $(DEPS)

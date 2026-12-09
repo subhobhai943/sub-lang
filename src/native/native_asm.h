@@ -1,16 +1,18 @@
 /* ========================================
    SUB Language - Multi-Architecture Assembly Acceleration Kernels
    ----------------------------------------
-   Hand-written inline assembly kernels for the hot paths of the SUB native
-   compiler, lexer, literal interning table, and binary emitters across all
-   supported host CPU architectures:
-     - x86-64:   baseline x86-64 + SSE2 only (zero AVX/BMI/POPCNT; passes
-                 strict baseline portability audits)
-     - AArch64:  ARMv8-A baseline + Advanced SIMD (NEON)
-     - RISC-V64: RV64GC 64-bit integer / word-parallel kernels
-     - ARM32:    ARMv7 integer kernels
-     - x86-32:   i686 integer / string-instruction kernels
-     - Other:    portable C11 fallback (MSVC, Thumb, etc.)
+   Hand-written standalone assembly kernels (`src/native/native_asm_kernels.S`
+   and `src/native/asm/native_asm_<arch>.S`) for the hot paths of the SUB
+   native compiler, lexer, literal interning table, and binary emitters
+   across all supported host CPU architectures:
+     - x86-64:   src/native/asm/native_asm_x86_64.S (baseline + SSE2 only;
+                 SysV AMD64 & Win64 ABIs; zero AVX/BMI/POPCNT)
+     - AArch64:  src/native/asm/native_asm_aarch64.S (ARMv8-A + NEON;
+                 Linux ELF & macOS Apple Silicon Mach-O)
+     - RISC-V64: src/native/asm/native_asm_riscv64.S (RV64GC)
+     - ARM32:    src/native/asm/native_asm_arm32.S (ARMv7)
+     - x86-32:   src/native/asm/native_asm_x86.S (i686)
+     - Other:    portable C11 fallback in src/native/native_asm.c
 
    Every scanning kernel takes an explicit `rem` byte bound so it NEVER reads
    past the end of the caller's buffer (100% page-safe and ASan/UBSan clean).
