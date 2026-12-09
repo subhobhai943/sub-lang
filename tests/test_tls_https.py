@@ -25,6 +25,9 @@ SUBC = os.path.join(ROOT, "subc")
 failures = []
 
 
+ANNOTATE = bool(os.environ.get("GITHUB_ACTIONS"))
+
+
 def ok(name):
     print(f"  OK   {name}")
 
@@ -32,6 +35,9 @@ def ok(name):
 def fail(name, detail=""):
     print(f"  FAIL {name}: {detail}")
     failures.append(f"{name}: {detail}")
+    if ANNOTATE:
+        flat = " ".join(str(detail).split())[:800]
+        print(f"::error::{name}{': ' + flat if flat else ''}")
 
 
 def run_openssl(args):
@@ -478,6 +484,16 @@ def run_example_and_native_decline_check(pki):
             ok("subc --native clearly reports TLS requires dynamic linking (C backend)")
         else:
             fail("subc --native decline", f"rc={rc_nat} out={out_nat}")
+
+        r_a64 = subprocess.run(
+            [SUBC, ex, "--target", "aarch64-linux", "-o", os.path.join(td, "nat_a64")],
+            capture_output=True, text=True, timeout=30
+        )
+        out_a64 = r_a64.stdout + r_a64.stderr
+        if r_a64.returncode != 0 and "dynamic linking" in out_a64:
+            ok("subc --target aarch64-linux clearly reports TLS requires dynamic linking (C backend)")
+        else:
+            fail("subc --target aarch64-linux decline", f"rc={r_a64.returncode} out={out_a64}")
 
         # 2. Compile examples/https_server.sb with default `subc` (auto fallback to C) and run it!
         exe = os.path.join(td, "https_example_bin")

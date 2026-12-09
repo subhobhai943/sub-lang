@@ -951,6 +951,26 @@ static int try_gen_builtin(LowerCtx *L, ASTNode *n, DataType *out_t) {
         *out_t = TYPE_VOID; return 1;
     }
 
+    if (!strcmp(name, "ffi_open") || !strcmp(name, "ffi_sym") ||
+        !strcmp(name, "ffi_close") || !strcmp(name, "ffi_error") ||
+        !strcmp(name, "ffi_call") || !strcmp(name, "ffi_call_int") ||
+        !strcmp(name, "ffi_call_float") || !strcmp(name, "ffi_call_str") ||
+        !strcmp(name, "ffi_call_void") || !strcmp(name, "ffi_alloc") ||
+        !strcmp(name, "ffi_free") || !strcmp(name, "ffi_read_str") ||
+        !strcmp(name, "ffi_write_bytes") ||
+        !strcmp(name, "tls_available") || !strcmp(name, "tls_version") ||
+        !strcmp(name, "tls_last_error") || !strcmp(name, "tls_listen") ||
+        !strcmp(name, "tls_accept") || !strcmp(name, "tls_connect") ||
+        !strcmp(name, "tls_read") || !strcmp(name, "tls_write") ||
+        !strcmp(name, "tls_close") || !strcmp(name, "tls_port") ||
+        !strcmp(name, "tls_peer") || !strcmp(name, "tls_info") ||
+        !strcmp(name, "https_read_request") || !strcmp(name, "https_send_response") ||
+        !strcmp(name, "https_respond") || !strcmp(name, "https_request")) {
+        l_fail(L, "%s requires dynamic linking (C backend) (line %d)", name, n->line);
+        *out_t = TYPE_INT;
+        return 1;
+    }
+
     return 0;
 }
 
