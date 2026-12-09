@@ -609,7 +609,14 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_STRING;
                 }
                 if (fn_name && (strcmp(fn_name, "sha256") == 0 ||
+                                strcmp(fn_name, "hmac_sha256") == 0 ||
                                 strcmp(fn_name, "fast_backend") == 0 ||
+                                strcmp(fn_name, "fast_base64_encode") == 0 ||
+                                strcmp(fn_name, "fast_base64_decode") == 0 ||
+                                strcmp(fn_name, "fast_hex_encode") == 0 ||
+                                strcmp(fn_name, "fast_hex_decode") == 0 ||
+                                strcmp(fn_name, "fast_url_encode") == 0 ||
+                                strcmp(fn_name, "fast_url_decode") == 0 ||
                                 strcmp(fn_name, "fingerprint") == 0 ||
                                 strcmp(fn_name, "foreign_type") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
@@ -630,15 +637,28 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "tcp_close") == 0 ||
                                 strcmp(fn_name, "ffi_close") == 0 ||
                                 strcmp(fn_name, "foreign_install") == 0 ||
-                                strcmp(fn_name, "foreign_bind") == 0)) {
+                                strcmp(fn_name, "foreign_bind") == 0 ||
+                                strcmp(fn_name, "ct_equal") == 0 ||
+                                strcmp(fn_name, "json_valid") == 0 ||
+                                strcmp(fn_name, "regex_match") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);
                     node->data_type = TYPE_BOOL;
                     return TYPE_BOOL;
                 }
+                if (fn_name && (strcmp(fn_name, "vec_dot") == 0 ||
+                                strcmp(fn_name, "vec_norm") == 0 ||
+                                strcmp(fn_name, "vec_cosine") == 0)) {
+                    for (int i = 0; i < node->child_count; i++)
+                        check_expression_type(node->children[i], table);
+                    node->data_type = TYPE_FLOAT;
+                    return TYPE_FLOAT;
+                }
                 if (fn_name && (strcmp(fn_name, "list_dir") == 0 ||
                                 strcmp(fn_name, "read_bytes") == 0 ||
                                 strcmp(fn_name, "fast_sort") == 0 ||
+                                strcmp(fn_name, "vec_softmax") == 0 ||
+                                strcmp(fn_name, "matmul") == 0 ||
                                 strcmp(fn_name, "diff") == 0 ||
                                 strcmp(fn_name, "guards") == 0 ||
                                 strcmp(fn_name, "history") == 0)) {
@@ -659,6 +679,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                 strcmp(fn_name, "foreign_new") == 0 ||
                                 strcmp(fn_name, "foreign_call_c") == 0 ||
                                 strcmp(fn_name, "foreign_rust_crate") == 0 ||
+                                strcmp(fn_name, "fast_runtime_info") == 0 ||
+                                strcmp(fn_name, "fast_http_parse") == 0 ||
+                                strcmp(fn_name, "regex_find") == 0 ||
+                                strcmp(fn_name, "vec_stats") == 0 ||
                                 strcmp(fn_name, "kw") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);

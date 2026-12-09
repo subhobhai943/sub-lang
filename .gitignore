@@ -129,3 +129,10 @@ cal
 # must come after the blanket *.html / *.css / *.js rules above so that
 # git's last-match-wins evaluation lets web/ through.
 !web/**
+
+# Local preview dev server (never commit)
+/package.json
+/bun.lock
+/tools/dev-server.mjs
+*.mjs
+

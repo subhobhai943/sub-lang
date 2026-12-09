@@ -1,5 +1,5 @@
 # ============================================================
-# SUB Fast Native Kernels Test Suite (Rust staticlib / C11 ABI)
+# SUB Fast Native Runtime Test Suite (Rust src/runtime / C11 ABI v2)
 # ============================================================
 
 fn assert_true(cond, msg) {
@@ -9,9 +9,13 @@ fn assert_true(cond, msg) {
     }
 }
 
-# 1. Backend identification
+# 1. Backend & ABI v2 metadata
 let backend = fast_backend()
 assert_true(backend == "rust" || backend == "c", "unexpected fast_backend(): " + backend)
+let info = fast_runtime_info()
+assert_true(info.backend == backend, "fast_runtime_info backend mismatch")
+assert_true(info.abi_version == 2, "fast_runtime_info abi_version should be 2")
+assert_true(contains(info.modules, "regex") && contains(info.modules, "math") && contains(info.modules, "http"), "modules list missing engines")
 
 # 2. O(1) hash-indexed SubObject dictionary (>12 keys promotes to SubFastMap)
 let dict = {}
@@ -22,7 +26,6 @@ while i < 3000 {
     i = i + 1
 }
 
-# Verify updates & reads across 3,000 keys
 i = 0
 while i < 1000 {
     let k = "k_" + str(i)
@@ -38,17 +41,21 @@ assert_true(dict["k_2999"] == 8998, "original key k_2999 mismatch")
 assert_true(has_key(dict, "k_1500"), "has_key should find k_1500")
 assert_true(!has_key(dict, "k_99999"), "has_key should reject missing key")
 
-# Release indexed object and verify cycle GC cleans up SubFastMap safely
 dict = null
 gc_collect()
 
-# 3. Streaming zero-allocation SHA-256 vectors
+# 3. SHA-256, HMAC-SHA256 (RFC 4231), and constant-time equality
 assert_true(sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty string mismatch")
 assert_true(sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 'abc' mismatch")
 let multi_h = sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
 assert_true(multi_h == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 multi-block mismatch")
 
-# 4. fast_sort() on integers, floats, strings, and edge cases
+let mac = hmac_sha256("Jefe", "what do ya want for nothing?")
+assert_true(mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "hmac_sha256 RFC 4231 mismatch: " + mac)
+assert_true(ct_equal(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "ct_equal positive failed")
+assert_true(!ct_equal(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3844"), "ct_equal negative failed")
+
+# 4. fast_sort() on ints, floats, and O(N log N) strings + Boyer-Moore contains/replace
 let nums = [42, -7, 100, 0, 42, -999, 13]
 let sorted_nums = fast_sort(nums)
 assert_true(str(sorted_nums) == "[-999, -7, 0, 13, 42, 42, 100]", "fast_sort int mismatch: " + str(sorted_nums))
@@ -58,11 +65,75 @@ let flts = [3.5, -1.25, 0.0, 2.0, -1.25]
 let sorted_flts = fast_sort(flts)
 assert_true(sorted_flts[0] == -1.25 && sorted_flts[1] == -1.25 && sorted_flts[4] == 3.5, "fast_sort float mismatch")
 
-let words = ["zebra", "apple", "mango", "banana"]
+let words = ["zebra", "apple", "mango", "banana", "apricot", "cherry"]
 let sorted_words = fast_sort(words)
-assert_true(str(sorted_words) == "[apple, banana, mango, zebra]", "fast_sort string mismatch: " + str(sorted_words))
-
+assert_true(str(sorted_words) == "[apple, apricot, banana, cherry, mango, zebra]", "fast_sort string mismatch: " + str(sorted_words))
 assert_true(len(fast_sort([])) == 0, "fast_sort empty array mismatch")
 assert_true(str(fast_sort([7])) == "[7]", "fast_sort singleton mismatch")
+
+let big_str = "sub_runtime_rust_accelerated_string_search_and_replace_engine_rust_end"
+assert_true(contains(big_str, "accelerated_string_search"), "contains Boyer-Moore failed")
+assert_true(!contains(big_str, "not_in_haystack"), "contains negative failed")
+assert_true(replace("foo bar foo baz foo", "foo", "RUST") == "RUST bar RUST baz RUST", "replace fast kernel failed")
+
+# 5. Base64, Hex, and URL codecs
+let b64 = fast_base64_encode("SUB+Rust Runtime!")
+assert_true(b64 == "U1VCK1J1c3QgUnVudGltZSE=", "fast_base64_encode mismatch: " + b64)
+assert_true(fast_base64_decode(b64) == "SUB+Rust Runtime!", "fast_base64_decode mismatch")
+assert_true(fast_base64_decode("!!!") == null, "fast_base64_decode should reject invalid input")
+
+let hx = fast_hex_encode("SUB!")
+assert_true(hx == "53554221", "fast_hex_encode mismatch: " + hx)
+assert_true(fast_hex_decode("53554221") == "SUB!", "fast_hex_decode mismatch")
+assert_true(fast_hex_decode("xyz") == null, "fast_hex_decode should reject odd/bad hex")
+
+let ue = fast_url_encode("hello world/sub?a=1")
+assert_true(ue == "hello%20world%2Fsub%3Fa%3D1", "fast_url_encode mismatch: " + ue)
+assert_true(fast_url_decode(ue) == "hello world/sub?a=1", "fast_url_decode mismatch")
+
+# 6. RFC 8259 JSON validator & HTTP/1.1 zero-copy parser
+assert_true(json_valid("{\"lang\":\"sub\",\"fast\":true,\"v\":[1,-2.5e2,null]}"), "json_valid valid input failed")
+assert_true(!json_valid("{\"bad\": 01}"), "json_valid should reject leading zero")
+assert_true(!json_valid("[1, 2,]"), "json_valid should reject trailing comma")
+
+let raw_http = "POST /api/v2/run?mode=rust HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nX-Engine: Rust\r\n\r\n{\"ok\":1}"
+let parsed_http = fast_http_parse(raw_http)
+assert_true(parsed_http != null, "fast_http_parse returned null")
+assert_true(parsed_http.method == "POST", "http method mismatch")
+assert_true(parsed_http.path == "/api/v2/run", "http path mismatch")
+assert_true(parsed_http.query == "mode=rust", "http query mismatch")
+assert_true(parsed_http.content_length == 9, "http content_length mismatch")
+assert_true(parsed_http.headers["x-engine"] == "Rust", "http header mismatch")
+
+# Smuggled duplicate Content-Length must be rejected
+let bad_http = "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello"
+assert_true(fast_http_parse(bad_http) == null, "fast_http_parse must reject duplicate conflicting Content-Length")
+
+# 7. Linear-time Thompson NFA regex engine (ReDoS-proof)
+assert_true(regex_match("^[a-z_][a-z0-9_]*$", "sub_lang_2026"), "regex_match identifier failed")
+assert_true(!regex_match("^[a-z_][a-z0-9_]*$", "9invalid"), "regex_match negative failed")
+let rx = regex_find("(rust|sub)-[0-9]+", "engine rust-2026 ready")
+assert_true(rx != null && rx.match == "rust-2026" && rx.start == 7 && rx["end"] == 16, "regex_find span mismatch")
+assert_true(regex_find("[0-9]+", "no digits here") == null, "regex_find miss should be null")
+# Classic catastrophic-backtracking input completes instantly
+assert_true(!regex_match("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "Thompson NFA ReDoS test failed")
+
+# 8. Vector & Matrix math kernels
+assert_true(vec_dot([1, 2, 3, 4, 5], [5, 4, 3, 2, 1]) == 35.0, "vec_dot mismatch")
+assert_true(vec_norm([3, 4]) == 5.0, "vec_norm mismatch")
+let cos_same = vec_cosine([1, 2, 3], [2, 4, 6])
+assert_true(cos_same > 0.999999 && cos_same < 1.000001, "vec_cosine parallel mismatch")
+let cos_orth = vec_cosine([1, 0], [0, 1])
+assert_true(cos_orth > -0.000001 && cos_orth < 0.000001, "vec_cosine orthogonal mismatch")
+
+let sm = vec_softmax([1.0, 2.0, 3.0])
+let sm_sum = sm[0] + sm[1] + sm[2]
+assert_true(sm_sum > 0.999999 && sm_sum < 1.000001 && sm[2] > sm[1] && sm[1] > sm[0], "vec_softmax mismatch")
+
+let st = vec_stats([2, 4, 4, 4, 5, 5, 7, 9])
+assert_true(st.count == 8 && st.min == 2.0 && st.max == 9.0 && st.mean == 5.0 && st.std == 2.0, "vec_stats Welford mismatch")
+
+let prod = matmul([[1, 2, 3], [4, 5, 6]], [[7, 8], [9, 10], [11, 12]])
+assert_true(prod[0][0] == 58.0 && prod[0][1] == 64.0 && prod[1][0] == 139.0 && prod[1][1] == 154.0, "matmul mismatch")
 
 println("FAST_KERNELS_OK:" + backend)

@@ -124,7 +124,7 @@ else
     SUB_RUST_LIB = target/release/libsub_runtime.a
 endif
 
-SUB_RUST_SRC = Cargo.toml src/runtime/lib.rs src/runtime/map.rs src/runtime/sha256.rs src/runtime/bytes.rs
+SUB_RUST_SRC = Cargo.toml src/runtime/lib.rs src/runtime/map.rs src/runtime/sha256.rs src/runtime/bytes.rs src/runtime/codec.rs src/runtime/json.rs src/runtime/http.rs src/runtime/math.rs src/runtime/regex.rs src/runtime/intern.rs
 SUB_FAST_FALLBACK_OBJ = src/core/sub_fast_fallback.o
 
 ifeq ($(RUST_ENABLED),yes)

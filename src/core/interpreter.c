@@ -2535,8 +2535,10 @@ static SubVal eval_string_method(const char *str, const char *method,
         int found = 0;
         if (call_node && call_node->child_count > 0) {
             SubVal sv = eval(call_node->children[0], env);
-            if (sv.type == VAL_STRING && sv.sv)
-                found = strstr(str, sv.sv) != NULL;
+            if (sv.type == VAL_STRING && sv.sv) {
+                found = sub_fast_find_bytes((const uint8_t *)str, strlen(str),
+                                            (const uint8_t *)sv.sv, strlen(sv.sv)) >= 0;
+            }
             val_free(sv);
         }
         return make_bool(found);
@@ -2555,29 +2557,23 @@ static SubVal eval_string_method(const char *str, const char *method,
                 if (v1.type == VAL_STRING) new_s = v1.sv ? v1.sv : "";
             }
         }
+        size_t slen = strlen(str);
         size_t old_len = strlen(old_s);
-        if (old_len == 0) { val_free(v0); val_free(v1); return make_str(str); } /* empty pattern: no change */
+        size_t new_len = strlen(new_s);
+        if (old_len == 0) { val_free(v0); val_free(v1); return make_str(str); }
 
-        /* Count occurrences */
-        int count = 0;
-        const char *p = str;
-        while ((p = strstr(p, old_s))) { count++; p += old_len; }
-
-        size_t new_len  = strlen(new_s);
-        size_t result_sz = strlen(str) + (size_t)count * (new_len > old_len ? new_len - old_len : 0) + 1;
-        char *result = malloc(result_sz);
-        char *r = result;
-        p = str;
-        while (*p) {
-            if (strncmp(p, old_s, old_len) == 0) {
-                memcpy(r, new_s, new_len);
-                r += new_len;
-                p += old_len;
-            } else {
-                *r++ = *p++;
-            }
+        int64_t need = sub_fast_replace_bytes((const uint8_t *)str, slen,
+                                              (const uint8_t *)old_s, old_len,
+                                              (const uint8_t *)new_s, new_len,
+                                              NULL, 0);
+        char *result = malloc((need > 0 ? (size_t)need : 0) + 1);
+        if (need > 0) {
+            sub_fast_replace_bytes((const uint8_t *)str, slen,
+                                   (const uint8_t *)old_s, old_len,
+                                   (const uint8_t *)new_s, new_len,
+                                   (uint8_t *)result, (size_t)need);
         }
-        *r = '\0';
+        result[need > 0 ? (size_t)need : 0] = '\0';
         val_free(v0);
         val_free(v1);
         SubVal v = {VAL_STRING, .sv = result};
@@ -3369,6 +3365,311 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return make_str(sub_fast_backend_name());
         }
 
+        if (fn && strcmp(fn, "fast_runtime_info") == 0) {
+            SubVal obj = make_object_val();
+            if (obj.obj) {
+                object_set(obj.obj, "backend", make_str(sub_fast_backend_name()));
+                object_set(obj.obj, "abi_version", make_int((long long)sub_fast_abi_version()));
+                object_set(obj.obj, "modules", make_str(sub_fast_modules_list()));
+            }
+            return obj;
+        }
+
+        if (fn && strcmp(fn, "hmac_sha256") == 0 && node->child_count >= 2) {
+            SubVal kv = eval(node->children[0], env);
+            SubVal mv = eval(node->children[1], env);
+            SubVal ks = val_to_str(kv), ms = val_to_str(mv);
+            const char *k = ks.sv ? ks.sv : "";
+            const char *m = ms.sv ? ms.sv : "";
+            char hex[65];
+            hex[0] = '\0';
+            sub_fast_hmac_sha256_hex((const uint8_t *)k, strlen(k),
+                                     (const uint8_t *)m, strlen(m), hex);
+            val_free(kv); val_free(mv); val_free(ks); val_free(ms);
+            return make_str(hex);
+        }
+
+        if (fn && strcmp(fn, "ct_equal") == 0 && node->child_count >= 2) {
+            SubVal av = eval(node->children[0], env);
+            SubVal bv = eval(node->children[1], env);
+            SubVal as = val_to_str(av), bs = val_to_str(bv);
+            const char *sa = as.sv ? as.sv : "";
+            const char *sb = bs.sv ? bs.sv : "";
+            int eq = sub_fast_ct_eq((const uint8_t *)sa, strlen(sa),
+                                    (const uint8_t *)sb, strlen(sb));
+            val_free(av); val_free(bv); val_free(as); val_free(bs);
+            return make_bool(eq != 0);
+        }
+
+        if (fn && (strcmp(fn, "fast_base64_encode") == 0 ||
+                   strcmp(fn, "fast_base64_decode") == 0 ||
+                   strcmp(fn, "fast_hex_encode") == 0 ||
+                   strcmp(fn, "fast_hex_decode") == 0 ||
+                   strcmp(fn, "fast_url_encode") == 0 ||
+                   strcmp(fn, "fast_url_decode") == 0) && node->child_count >= 1) {
+            SubVal sv = eval(node->children[0], env);
+            SubVal ss = val_to_str(sv);
+            const uint8_t *in = (const uint8_t *)(ss.sv ? ss.sv : "");
+            size_t in_len = strlen((const char *)in);
+            int64_t need = -1;
+            if (strcmp(fn, "fast_base64_encode") == 0) need = sub_fast_base64_encode(in, in_len, NULL, 0);
+            else if (strcmp(fn, "fast_base64_decode") == 0) need = sub_fast_base64_decode(in, in_len, NULL, 0);
+            else if (strcmp(fn, "fast_hex_encode") == 0) need = sub_fast_hex_encode(in, in_len, NULL, 0);
+            else if (strcmp(fn, "fast_hex_decode") == 0) need = sub_fast_hex_decode(in, in_len, NULL, 0);
+            else if (strcmp(fn, "fast_url_encode") == 0) need = sub_fast_url_encode(in, in_len, NULL, 0);
+            else need = sub_fast_url_decode(in, in_len, NULL, 0);
+            if (need < 0) {
+                val_free(sv); val_free(ss);
+                return NULL_VAL;
+            }
+            char *buf = malloc((size_t)need + 1);
+            int64_t wrote = 0;
+            if (need > 0) {
+                if (strcmp(fn, "fast_base64_encode") == 0) wrote = sub_fast_base64_encode(in, in_len, (uint8_t *)buf, (size_t)need);
+                else if (strcmp(fn, "fast_base64_decode") == 0) wrote = sub_fast_base64_decode(in, in_len, (uint8_t *)buf, (size_t)need);
+                else if (strcmp(fn, "fast_hex_encode") == 0) wrote = sub_fast_hex_encode(in, in_len, (uint8_t *)buf, (size_t)need);
+                else if (strcmp(fn, "fast_hex_decode") == 0) wrote = sub_fast_hex_decode(in, in_len, (uint8_t *)buf, (size_t)need);
+                else if (strcmp(fn, "fast_url_encode") == 0) wrote = sub_fast_url_encode(in, in_len, (uint8_t *)buf, (size_t)need);
+                else wrote = sub_fast_url_decode(in, in_len, (uint8_t *)buf, (size_t)need);
+            }
+            val_free(sv); val_free(ss);
+            if (wrote < 0) { free(buf); return NULL_VAL; }
+            buf[wrote] = '\0';
+            SubVal res = {VAL_STRING, .sv = buf};
+            return res;
+        }
+
+        if (fn && strcmp(fn, "json_valid") == 0 && node->child_count >= 1) {
+            SubVal sv = eval(node->children[0], env);
+            int ok = 0;
+            if (sv.type == VAL_STRING && sv.sv) {
+                ok = sub_fast_json_validate((const uint8_t *)sv.sv, strlen(sv.sv), NULL);
+            }
+            val_free(sv);
+            return make_bool(ok != 0);
+        }
+
+        if (fn && strcmp(fn, "fast_http_parse") == 0 && node->child_count >= 1) {
+            SubVal sv = eval(node->children[0], env);
+            if (sv.type != VAL_STRING || !sv.sv) {
+                val_free(sv);
+                return NULL_VAL;
+            }
+            const uint8_t *raw = (const uint8_t *)sv.sv;
+            size_t rlen = strlen(sv.sv);
+            SubFastHttpHead head;
+            SubFastHttpHeader hdrs[64];
+            int st = sub_fast_http_parse_head(raw, rlen, &head, hdrs, 64);
+            if (st != 1) {
+                val_free(sv);
+                return NULL_VAL;
+            }
+            SubVal obj = make_object_val();
+            if (obj.obj) {
+                char *m_s = strndup((const char *)(raw + head.method_off), head.method_len);
+                char *p_s = strndup((const char *)(raw + head.path_off), head.path_len);
+                char *q_s = head.query_len ? strndup((const char *)(raw + head.query_off), head.query_len) : strdup("");
+                object_set(obj.obj, "method", (SubVal){VAL_STRING, .sv = m_s});
+                object_set(obj.obj, "path", (SubVal){VAL_STRING, .sv = p_s});
+                object_set(obj.obj, "query", (SubVal){VAL_STRING, .sv = q_s});
+                object_set(obj.obj, "version_minor", make_int((long long)head.version_minor));
+                object_set(obj.obj, "content_length", make_int((long long)head.content_length));
+                object_set(obj.obj, "header_end", make_int((long long)head.header_end));
+                SubVal hobj = make_object_val();
+                uint32_t hlim = head.header_count < 64 ? head.header_count : 64;
+                for (uint32_t hi = 0; hi < hlim; hi++) {
+                    char *nk = strndup((const char *)(raw + hdrs[hi].name_off), hdrs[hi].name_len);
+                    for (char *cp = nk; *cp; cp++) *cp = (char)tolower((unsigned char)*cp);
+                    char *nv = strndup((const char *)(raw + hdrs[hi].value_off), hdrs[hi].value_len);
+                    object_set(hobj.obj, nk, (SubVal){VAL_STRING, .sv = nv});
+                    free(nk);
+                }
+                object_set(obj.obj, "headers", hobj);
+            }
+            val_free(sv);
+            return obj;
+        }
+
+        if (fn && strcmp(fn, "regex_match") == 0 && node->child_count >= 2) {
+            SubVal pv = eval(node->children[0], env);
+            SubVal tv = eval(node->children[1], env);
+            SubVal ps = val_to_str(pv), ts = val_to_str(tv);
+            const char *p = ps.sv ? ps.sv : "";
+            const char *t = ts.sv ? ts.sv : "";
+            int r = sub_fast_regex_match((const uint8_t *)p, strlen(p),
+                                         (const uint8_t *)t, strlen(t));
+            val_free(pv); val_free(tv); val_free(ps); val_free(ts);
+            if (r < 0) {
+                runtime_error("regex_match: invalid regular expression pattern");
+                return make_bool(0);
+            }
+            return make_bool(r != 0);
+        }
+
+        if (fn && strcmp(fn, "regex_find") == 0 && node->child_count >= 2) {
+            SubVal pv = eval(node->children[0], env);
+            SubVal tv = eval(node->children[1], env);
+            SubVal ps = val_to_str(pv), ts = val_to_str(tv);
+            const char *p = ps.sv ? ps.sv : "";
+            const char *t = ts.sv ? ts.sv : "";
+            size_t ms = 0, me = 0;
+            int r = sub_fast_regex_find((const uint8_t *)p, strlen(p),
+                                        (const uint8_t *)t, strlen(t), &ms, &me);
+            SubVal res = NULL_VAL;
+            if (r < 0) {
+                val_free(pv); val_free(tv); val_free(ps); val_free(ts);
+                runtime_error("regex_find: invalid regular expression pattern");
+                return NULL_VAL;
+            }
+            if (r == 1) {
+                res = make_object_val();
+                if (res.obj) {
+                    char *sub = strndup(t + ms, me - ms);
+                    object_set(res.obj, "start", make_int((long long)ms));
+                    object_set(res.obj, "end", make_int((long long)me));
+                    object_set(res.obj, "match", (SubVal){VAL_STRING, .sv = sub});
+                }
+            }
+            val_free(pv); val_free(tv); val_free(ps); val_free(ts);
+            return res;
+        }
+
+        if (fn && (strcmp(fn, "vec_dot") == 0 || strcmp(fn, "vec_cosine") == 0) && node->child_count >= 2) {
+            SubVal av = eval(node->children[0], env);
+            SubVal bv = eval(node->children[1], env);
+            double res = 0.0;
+            if (av.type == VAL_ARRAY && av.arr && bv.type == VAL_ARRAY && bv.arr) {
+                size_t n = (size_t)(av.arr->count < bv.arr->count ? av.arr->count : bv.arr->count);
+                if (n > 0) {
+                    double *da = malloc(n * sizeof(double));
+                    double *db = malloc(n * sizeof(double));
+                    for (size_t i = 0; i < n; i++) {
+                        SubVal xa = av.arr->items[i], xb = bv.arr->items[i];
+                        da[i] = (xa.type == VAL_FLOAT) ? xa.fv : (double)val_as_int(xa);
+                        db[i] = (xb.type == VAL_FLOAT) ? xb.fv : (double)val_as_int(xb);
+                    }
+                    res = (strcmp(fn, "vec_dot") == 0)
+                        ? sub_fast_vec_dot(da, db, n)
+                        : sub_fast_vec_cosine(da, db, n);
+                    free(da); free(db);
+                }
+            }
+            val_free(av); val_free(bv);
+            return make_float(res);
+        }
+
+        if (fn && strcmp(fn, "vec_norm") == 0 && node->child_count >= 1) {
+            SubVal av = eval(node->children[0], env);
+            double res = 0.0;
+            if (av.type == VAL_ARRAY && av.arr && av.arr->count > 0) {
+                size_t n = (size_t)av.arr->count;
+                double *da = malloc(n * sizeof(double));
+                for (size_t i = 0; i < n; i++) {
+                    SubVal x = av.arr->items[i];
+                    da[i] = (x.type == VAL_FLOAT) ? x.fv : (double)val_as_int(x);
+                }
+                res = sub_fast_vec_norm(da, n);
+                free(da);
+            }
+            val_free(av);
+            return make_float(res);
+        }
+
+        if (fn && strcmp(fn, "vec_softmax") == 0 && node->child_count >= 1) {
+            SubVal av = eval(node->children[0], env);
+            SubVal out = make_array_val();
+            if (av.type == VAL_ARRAY && av.arr && av.arr->count > 0 && out.arr) {
+                size_t n = (size_t)av.arr->count;
+                double *src = malloc(n * sizeof(double));
+                double *dst = malloc(n * sizeof(double));
+                for (size_t i = 0; i < n; i++) {
+                    SubVal x = av.arr->items[i];
+                    src[i] = (x.type == VAL_FLOAT) ? x.fv : (double)val_as_int(x);
+                }
+                sub_fast_vec_softmax(src, dst, n);
+                for (size_t i = 0; i < n; i++) array_push(out.arr, make_float(dst[i]));
+                free(src); free(dst);
+            }
+            val_free(av);
+            return out;
+        }
+
+        if (fn && strcmp(fn, "vec_stats") == 0 && node->child_count >= 1) {
+            SubVal av = eval(node->children[0], env);
+            SubFastVecStats st;
+            memset(&st, 0, sizeof(st));
+            if (av.type == VAL_ARRAY && av.arr && av.arr->count > 0) {
+                size_t n = (size_t)av.arr->count;
+                double *da = malloc(n * sizeof(double));
+                for (size_t i = 0; i < n; i++) {
+                    SubVal x = av.arr->items[i];
+                    da[i] = (x.type == VAL_FLOAT) ? x.fv : (double)val_as_int(x);
+                }
+                sub_fast_vec_stats(da, n, &st);
+                free(da);
+            }
+            val_free(av);
+            SubVal obj = make_object_val();
+            if (obj.obj) {
+                object_set(obj.obj, "min", make_float(st.min));
+                object_set(obj.obj, "max", make_float(st.max));
+                object_set(obj.obj, "sum", make_float(st.sum));
+                object_set(obj.obj, "mean", make_float(st.mean));
+                object_set(obj.obj, "std", make_float(st.stddev));
+                object_set(obj.obj, "count", make_int((long long)st.count));
+            }
+            return obj;
+        }
+
+        if (fn && strcmp(fn, "matmul") == 0 && node->child_count >= 2) {
+            SubVal av = eval(node->children[0], env);
+            SubVal bv = eval(node->children[1], env);
+            SubVal out = make_array_val();
+            if (av.type == VAL_ARRAY && av.arr && av.arr->count > 0 &&
+                bv.type == VAL_ARRAY && bv.arr && bv.arr->count > 0 &&
+                av.arr->items[0].type == VAL_ARRAY && av.arr->items[0].arr &&
+                bv.arr->items[0].type == VAL_ARRAY && bv.arr->items[0].arr) {
+                size_t m = (size_t)av.arr->count;
+                size_t k = (size_t)av.arr->items[0].arr->count;
+                size_t bk = (size_t)bv.arr->count;
+                size_t n = (size_t)bv.arr->items[0].arr->count;
+                if (k == bk && m > 0 && k > 0 && n > 0) {
+                    double *fa = calloc(m * k, sizeof(double));
+                    double *fb = calloc(k * n, sizeof(double));
+                    double *fc = calloc(m * n, sizeof(double));
+                    for (size_t i = 0; i < m; i++) {
+                        SubVal row = av.arr->items[i];
+                        if (row.type == VAL_ARRAY && row.arr) {
+                            size_t lim = (size_t)row.arr->count < k ? (size_t)row.arr->count : k;
+                            for (size_t j = 0; j < lim; j++) {
+                                SubVal x = row.arr->items[j];
+                                fa[i * k + j] = (x.type == VAL_FLOAT) ? x.fv : (double)val_as_int(x);
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < k; i++) {
+                        SubVal row = bv.arr->items[i];
+                        if (row.type == VAL_ARRAY && row.arr) {
+                            size_t lim = (size_t)row.arr->count < n ? (size_t)row.arr->count : n;
+                            for (size_t j = 0; j < lim; j++) {
+                                SubVal x = row.arr->items[j];
+                                fb[i * n + j] = (x.type == VAL_FLOAT) ? x.fv : (double)val_as_int(x);
+                            }
+                        }
+                    }
+                    sub_fast_matmul(fa, fb, fc, m, k, n);
+                    for (size_t i = 0; i < m; i++) {
+                        SubVal r = make_array_val();
+                        for (size_t j = 0; j < n; j++) array_push(r.arr, make_float(fc[i * n + j]));
+                        array_push(out.arr, r);
+                    }
+                    free(fa); free(fb); free(fc);
+                }
+            }
+            val_free(av); val_free(bv);
+            return out;
+        }
+
         if (fn && strcmp(fn, "fast_sort") == 0) {
             if (node->child_count < 1) {
                 runtime_error("fast_sort needs an array");
@@ -3412,23 +3713,24 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
                     free(buf);
                 }
             } else {
-                for (int i = 0; i < n; i++) array_push(out.arr, val_copy(av.arr->items[i]));
-                /* Fallback insertion/merge ordering by string representation */
-                for (int i = 1; i < n; i++) {
-                    SubVal key_v = out.arr->items[i];
-                    SubVal ks = val_to_str(key_v);
-                    int j = i - 1;
-                    while (j >= 0) {
-                        SubVal js = val_to_str(out.arr->items[j]);
-                        int cmp = strcmp(js.sv ? js.sv : "", ks.sv ? ks.sv : "");
-                        val_free(js);
-                        if (cmp <= 0) break;
-                        out.arr->items[j + 1] = out.arr->items[j];
-                        j--;
-                    }
-                    out.arr->items[j + 1] = key_v;
-                    val_free(ks);
+                /* O(N log N) Rust/C11 string-key index sort */
+                SubVal         *tmp_s   = malloc((size_t)n * sizeof(SubVal));
+                const uint8_t **ptrs    = malloc((size_t)n * sizeof(const uint8_t *));
+                size_t         *lens    = malloc((size_t)n * sizeof(size_t));
+                size_t         *indices = malloc((size_t)n * sizeof(size_t));
+                for (int i = 0; i < n; i++) {
+                    tmp_s[i] = val_to_str(av.arr->items[i]);
+                    const char *s = tmp_s[i].sv ? tmp_s[i].sv : "";
+                    ptrs[i] = (const uint8_t *)s;
+                    lens[i] = strlen(s);
+                    indices[i] = (size_t)i;
                 }
+                sub_fast_sort_str_indices(ptrs, lens, (size_t)n, indices);
+                for (int i = 0; i < n; i++) {
+                    array_push(out.arr, val_copy(av.arr->items[indices[i]]));
+                }
+                for (int i = 0; i < n; i++) val_free(tmp_s[i]);
+                free(tmp_s); free(ptrs); free(lens); free(indices);
             }
             val_free(av);
             return out;
