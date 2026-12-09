@@ -102,8 +102,11 @@ void e_mov_r_imm64(Buf *b, int dst, uint64_t imm);
 void e_mov_r_imm(Buf *b, int dst, uint64_t imm);
 void e_mov_r_r(Buf *b, int dst, int src);
 void e_mov_r_mem(Buf *b, int dst, int base, int32_t disp);
+void e_mov_r_mem_sib8(Buf *b, int dst, int base, int idx);
 void e_lea_r_mem(Buf *b, int dst, int base, int32_t disp);
 void e_mov_mem_r(Buf *b, int base, int32_t disp, int src);
+void e_mov_mem_sib8_r(Buf *b, int base, int idx, int src);
+void e_add_mem_r(Buf *b, int base, int32_t disp, int src);
 void e_movzx_r_mem8(Buf *b, int dst, int base, int32_t disp);
 void e_movzx_r_mem16(Buf *b, int dst, int base, int32_t disp);
 void e_mov_r32_mem(Buf *b, int dst, int base, int32_t disp);
@@ -179,6 +182,11 @@ void e_cvtsi2sd(Buf *b, int xmm, int r);
 void e_cvttsd2si(Buf *b, int r, int xmm);  /* truncate toward zero */
 void e_cvtsd2si(Buf *b, int r, int xmm);   /* round to nearest even, like printf */
 void e_xorpd(Buf *b, int dst, int src);
+void e_pxor(Buf *b, int dst, int src);
+void e_movdqa_x_mem(Buf *b, int xmm, int base, int32_t disp);
+void e_pcmpeqb_x_x(Buf *b, int dst, int src);
+void e_pmovmskb_r_x(Buf *b, int dst_r, int src_x);
+void e_bsf_r_r(Buf *b, int dst, int src);
 void e_movsd_x_mem(Buf *b, int xmm, int base, int32_t disp);
 void e_movsd_mem_x(Buf *b, int base, int32_t disp, int xmm);
 void e_roundsd(Buf *b, int dst, int src, uint8_t mode); /* SSE4.1 */

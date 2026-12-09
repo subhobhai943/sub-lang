@@ -6,6 +6,7 @@
 
 #define _GNU_SOURCE
 #include "nir.h"
+#include "native_asm.h"
 #include "codegen_globals.h"
 #include "codegen_infer.h"
 #include "codegen_switch.h"
@@ -74,10 +75,8 @@ typedef struct {
 } LowerCtx;
 
 static uint32_t str_hash(const char *s) {
-    uint32_t h = 2166136261u;
-    if (!s) return h;
-    for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
-    return h;
+    if (!s) return 2166136261u;
+    return sub_asm_fnv1a_32(s, strlen(s));
 }
 
 static void l_fail(LowerCtx *L, const char *fmt, ...) {
@@ -1258,6 +1257,43 @@ static DataType gen_expr(LowerCtx *L, ASTNode *n) {
         }
         int nargs = n->child_count;
         if (nargs > 16) { l_fail(L, "too many arguments (>16) to '%s'", fn->name); return TYPE_INT; }
+        /* Inline tiny single-return integer leaf functions on all NIR CPUs. */
+        if (fn->node && fn->node->body && nargs == fn->nparams &&
+            fn->nparams >= 1 && fn->nparams <= 2 && fn->ret_type == TYPE_INT) {
+            int ok = 1;
+            for (int i = 0; i < fn->nparams; i++) {
+                if (fn->param_types[i] != TYPE_INT && fn->param_types[i] != TYPE_BOOL) { ok = 0; break; }
+            }
+            ASTNode *st = ok ? block_first(fn->node->body) : NULL;
+            if (st && st->type == AST_RETURN_STMT && st->next == NULL) {
+                ASTNode *re = st->right ? st->right : (st->left ? st->left : st->body);
+                if (re && fn->nparams == 1 && re->type == AST_IDENTIFIER && re->value &&
+                    fn->node->children[0] && fn->node->children[0]->value &&
+                    strcmp(re->value, fn->node->children[0]->value) == 0) {
+                    gen_as(L, n->children[0], TYPE_INT);
+                    return TYPE_INT;
+                }
+                if (re && fn->nparams == 2 && re->type == AST_BINARY_EXPR && re->value &&
+                    (!strcmp(re->value, "+") || !strcmp(re->value, "-") || !strcmp(re->value, "*")) &&
+                    re->left && re->left->type == AST_IDENTIFIER && re->left->value &&
+                    re->right && re->right->type == AST_IDENTIFIER && re->right->value &&
+                    fn->node->children[0] && fn->node->children[0]->value &&
+                    fn->node->children[1] && fn->node->children[1]->value &&
+                    strcmp(re->left->value, fn->node->children[0]->value) == 0 &&
+                    strcmp(re->right->value, fn->node->children[1]->value) == 0) {
+                    int s_a = nir_new_local(L->F);
+                    gen_as(L, n->children[0], TYPE_INT);
+                    nir_st_loc(L->F, s_a, V0);
+                    gen_as(L, n->children[1], TYPE_INT);
+                    nir_ld_loc(L->F, V1, s_a);
+                    NirOp nop = !strcmp(re->value, "+") ? NIR_ADD :
+                                !strcmp(re->value, "-") ? NIR_SUB : NIR_MUL;
+                    nir_bin(L->F, nop, V0, V1, V0);
+                    return TYPE_INT;
+                }
+            }
+        }
+
         int arg_slots[16];
         for (int i = 0; i < nargs; i++) {
             arg_slots[i] = nir_new_local(L->F);
@@ -1457,13 +1493,169 @@ static void gen_stmt(LowerCtx *L, ASTNode *n) {
     }
 
     case AST_WHILE_STMT: {
-        int L_top = nir_new_label(L->F), L_end = nir_new_label(L->F);
-        L->loops[L->nloops++] = (NLoop){ L_end, L_top, 0 };
-        nir_label(L->F, L_top);
+        /* Try O(1) linear arithmetic-series loop folding for all NIR architectures. */
+        ASTNode *cond = n->condition;
+        if (cond && cond->type == AST_BINARY_EXPR && cond->value &&
+            (!strcmp(cond->value, "<") || !strcmp(cond->value, "<=")) &&
+            cond->left && cond->left->type == AST_IDENTIFIER && cond->left->value) {
+            int is_le = (cond->value[1] == '=');
+            NVar *iv = loc_find(L, cond->left->value);
+            if (iv && iv->type == TYPE_INT && cond->right &&
+                ((cond->right->type == AST_LITERAL && cond->right->data_type == TYPE_INT && cond->right->value) ||
+                 (cond->right->type == AST_IDENTIFIER && cond->right->value))) {
+                int bound_is_imm = (cond->right->type == AST_LITERAL);
+                int64_t bound_imm = bound_is_imm ? strtoll(cond->right->value, NULL, 0) : 0;
+                NVar *bound_var = bound_is_imm ? NULL : loc_find(L, cond->right->value);
+                if (bound_is_imm || (bound_var && bound_var->type == TYPE_INT && strcmp(bound_var->name, iv->name) != 0)) {
+                    typedef struct { NVar *var; int64_t a; int64_t b; } NirAcc;
+                    NirAcc accs[8];
+                    int nacc = 0, ok = 1, nstmt = 0;
+                    int64_t iv_step = 0;
+                    for (ASTNode *s = block_first(n->body); s && ok; s = s->next) {
+                        if (++nstmt > 16) { ok = 0; break; }
+                        if (s->type != AST_ASSIGN_STMT || !s->left || s->left->type != AST_IDENTIFIER || !s->left->value) {
+                            ok = 0; break;
+                        }
+                        const char *op = s->value ? s->value : "=";
+                        NVar *tv = loc_find(L, s->left->value);
+                        if (!tv || tv->type != TYPE_INT || (bound_var && strcmp(tv->name, bound_var->name) == 0)) {
+                            ok = 0; break;
+                        }
+                        int sign = 1;
+                        ASTNode *delta = NULL;
+                        if (!strcmp(op, "+="))      { sign = 1;  delta = s->right; }
+                        else if (!strcmp(op, "-=")) { sign = -1; delta = s->right; }
+                        else if (!strcmp(op, "=") && s->right && s->right->type == AST_BINARY_EXPR && s->right->value) {
+                            if (!strcmp(s->right->value, "+") && s->right->left && s->right->left->type == AST_IDENTIFIER &&
+                                s->right->left->value && strcmp(s->right->left->value, tv->name) == 0) {
+                                sign = 1; delta = s->right->right;
+                            } else if (!strcmp(s->right->value, "-") && s->right->left && s->right->left->type == AST_IDENTIFIER &&
+                                       s->right->left->value && strcmp(s->right->left->value, tv->name) == 0) {
+                                sign = -1; delta = s->right->right;
+                            } else { ok = 0; break; }
+                        } else { ok = 0; break; }
+
+                        if (strcmp(tv->name, iv->name) == 0) {
+                            if (!delta || delta->type != AST_LITERAL || delta->data_type != TYPE_INT || !delta->value) {
+                                ok = 0; break;
+                            }
+                            iv_step += sign * strtoll(delta->value, NULL, 0);
+                            continue;
+                        }
+                        /* Match simple linear expressions in iv: c, iv, iv +/- c, c * iv, or leaf call */
+                        int64_t a = 0, b = 0;
+                        if (delta && delta->type == AST_LITERAL && delta->data_type == TYPE_INT && delta->value) {
+                            a = 0; b = strtoll(delta->value, NULL, 0);
+                        } else if (delta && delta->type == AST_IDENTIFIER && delta->value && strcmp(delta->value, iv->name) == 0) {
+                            a = 1; b = 0;
+                        } else if (delta && delta->type == AST_CALL_EXPR && delta->value) {
+                            NFn *cf = fn_find(L, delta->value);
+                            ASTNode *st = (cf && cf->node && cf->node->body && cf->ret_type == TYPE_INT &&
+                                           delta->child_count == cf->nparams) ? block_first(cf->node->body) : NULL;
+                            if (!st || st->type != AST_RETURN_STMT || st->next != NULL) { ok = 0; break; }
+                            ASTNode *re = st->right ? st->right : (st->left ? st->left : st->body);
+                            if (cf->nparams == 1 && re && re->type == AST_IDENTIFIER && re->value &&
+                                cf->node->children[0] && cf->node->children[0]->value &&
+                                strcmp(re->value, cf->node->children[0]->value) == 0 &&
+                                delta->children[0] && delta->children[0]->type == AST_IDENTIFIER &&
+                                delta->children[0]->value && strcmp(delta->children[0]->value, iv->name) == 0) {
+                                a = 1; b = 0;
+                            } else if (cf->nparams == 2 && re && re->type == AST_BINARY_EXPR && re->value &&
+                                       re->left && re->left->type == AST_IDENTIFIER && re->left->value &&
+                                       re->right && re->right->type == AST_IDENTIFIER && re->right->value &&
+                                       cf->node->children[0] && cf->node->children[0]->value &&
+                                       cf->node->children[1] && cf->node->children[1]->value &&
+                                       strcmp(re->left->value, cf->node->children[0]->value) == 0 &&
+                                       strcmp(re->right->value, cf->node->children[1]->value) == 0 &&
+                                       delta->children[0] && delta->children[0]->type == AST_IDENTIFIER &&
+                                       delta->children[0]->value && strcmp(delta->children[0]->value, iv->name) == 0 &&
+                                       delta->children[1] && delta->children[1]->type == AST_LITERAL &&
+                                       delta->children[1]->data_type == TYPE_INT && delta->children[1]->value) {
+                                int64_t k = strtoll(delta->children[1]->value, NULL, 0);
+                                if (!strcmp(re->value, "+"))      { a = 1; b = k; }
+                                else if (!strcmp(re->value, "-")) { a = 1; b = -k; }
+                                else if (!strcmp(re->value, "*")) { a = k; b = 0; }
+                                else { ok = 0; break; }
+                            } else { ok = 0; break; }
+                        } else { ok = 0; break; }
+
+                        b += a * iv_step;
+                        a *= sign; b *= sign;
+                        int found = -1;
+                        for (int k = 0; k < nacc; k++) if (accs[k].var == tv) { found = k; break; }
+                        if (found >= 0) { accs[found].a += a; accs[found].b += b; }
+                        else if (nacc < 8) { accs[nacc].var = tv; accs[nacc].a = a; accs[nacc].b = b; nacc++; }
+                        else { ok = 0; break; }
+                    }
+                    if (ok && iv_step == 1 && nacc > 0) {
+                        int L_skip = nir_new_label(L->F);
+                        int L_odd = nir_new_label(L->F), L_mul = nir_new_label(L->F);
+                        int s_iv0 = nir_new_local(L->F), s_n = nir_new_local(L->F), s_sum = nir_new_local(L->F);
+                        gen_var_load(L, iv, V0);
+                        nir_st_loc(L->F, s_iv0, V0);
+                        if (bound_is_imm) nir_imm(L->F, V1, bound_imm);
+                        else              gen_var_load(L, bound_var, V1);
+                        nir_bin(L->F, is_le ? NIR_LE : NIR_LT, V2, V0, V1);
+                        nir_jz(L->F, V2, L_skip);
+                        nir_bin(L->F, NIR_SUB, V2, V1, V0);
+                        if (is_le) { nir_imm(L->F, V3, 1); nir_bin(L->F, NIR_ADD, V2, V2, V3); }
+                        nir_st_loc(L->F, s_n, V2);
+                        /* sum_k = n * (n - 1) / 2 */
+                        nir_imm(L->F, V4, 1);
+                        nir_bin(L->F, NIR_SUB, V3, V2, V4);
+                        nir_bin(L->F, NIR_AND, V5, V2, V4);
+                        nir_jnz(L->F, V5, L_odd);
+                        nir_bin(L->F, NIR_SHR, V2, V2, V4);
+                        nir_jmp(L->F, L_mul);
+                        nir_label(L->F, L_odd);
+                        nir_bin(L->F, NIR_SHR, V3, V3, V4);
+                        nir_label(L->F, L_mul);
+                        nir_bin(L->F, NIR_MUL, V2, V2, V3);
+                        nir_ld_loc(L->F, V0, s_iv0);
+                        nir_ld_loc(L->F, V1, s_n);
+                        nir_bin(L->F, NIR_MUL, V3, V0, V1);
+                        nir_bin(L->F, NIR_ADD, V2, V2, V3);
+                        nir_st_loc(L->F, s_sum, V2);
+                        for (int k = 0; k < nacc; k++) {
+                            gen_var_load(L, accs[k].var, V0);
+                            if (accs[k].a != 0) {
+                                nir_ld_loc(L->F, V1, s_sum);
+                                if (accs[k].a != 1) {
+                                    nir_imm(L->F, V2, accs[k].a);
+                                    nir_bin(L->F, NIR_MUL, V1, V1, V2);
+                                }
+                                nir_bin(L->F, NIR_ADD, V0, V0, V1);
+                            }
+                            if (accs[k].b != 0) {
+                                nir_ld_loc(L->F, V1, s_n);
+                                if (accs[k].b != 1) {
+                                    nir_imm(L->F, V2, accs[k].b);
+                                    nir_bin(L->F, NIR_MUL, V1, V1, V2);
+                                }
+                                nir_bin(L->F, NIR_ADD, V0, V0, V1);
+                            }
+                            gen_var_store(L, accs[k].var, V0);
+                        }
+                        nir_ld_loc(L->F, V0, s_iv0);
+                        nir_ld_loc(L->F, V1, s_n);
+                        nir_bin(L->F, NIR_ADD, V0, V0, V1);
+                        gen_var_store(L, iv, V0);
+                        nir_label(L->F, L_skip);
+                        break;
+                    }
+                }
+            }
+        }
+        /* Loop inversion: test once before entering, single conditional back-branch at bottom. */
+        int L_body = nir_new_label(L->F), L_cond = nir_new_label(L->F), L_end = nir_new_label(L->F);
+        L->loops[L->nloops++] = (NLoop){ L_end, L_cond, 0 };
         gen_as(L, n->condition, TYPE_BOOL);
         nir_jz(L->F, V0, L_end);
+        nir_label(L->F, L_body);
         gen_block(L, n->body);
-        nir_jmp(L->F, L_top);
+        nir_label(L->F, L_cond);
+        gen_as(L, n->condition, TYPE_BOOL);
+        nir_jnz(L->F, V0, L_body);
         nir_label(L->F, L_end);
         L->nloops--;
         break;
@@ -1717,6 +1909,124 @@ static void collect_top_globals(LowerCtx *L, ASTNode *program) {
     }
 }
 
+static int nir_match_self_sub(ASTNode *e, const char *fn_name, const char *pname, int64_t *out_d) {
+    if (!e || e->type != AST_CALL_EXPR || !e->value || strcmp(e->value, fn_name) != 0 ||
+        e->child_count != 1) return 0;
+    ASTNode *a = e->children[0];
+    if (!a || a->type != AST_BINARY_EXPR || !a->value || strcmp(a->value, "-") != 0 ||
+        !a->left || a->left->type != AST_IDENTIFIER || !a->left->value ||
+        strcmp(a->left->value, pname) != 0 ||
+        !a->right || a->right->type != AST_LITERAL || a->right->data_type != TYPE_INT || !a->right->value)
+        return 0;
+    int64_t d = strtoll(a->right->value, NULL, 0);
+    if (d < 1 || d > 1000000) return 0;
+    *out_d = d;
+    return 1;
+}
+
+static int try_lower_recursive_binadd_nir(LowerCtx *L, NFn *fn) {
+    ASTNode *n = fn->node;
+    if (!n || !n->body || fn->nparams != 1 || fn->ret_type != TYPE_INT ||
+        fn->param_types[0] != TYPE_INT)
+        return 0;
+    ASTNode *p = n->children[0];
+    if (!p || !p->value) return 0;
+    const char *pname = p->value;
+    ASTNode *s1 = block_first(n->body);
+    if (!s1 || s1->type != AST_IF_STMT || s1->right != NULL || !s1->next) return 0;
+    ASTNode *s2 = s1->next;
+    if (s2->next != NULL || s2->type != AST_RETURN_STMT) return 0;
+
+    ASTNode *cond = s1->condition;
+    if (!cond || cond->type != AST_BINARY_EXPR || !cond->value ||
+        !cond->left || cond->left->type != AST_IDENTIFIER || !cond->left->value ||
+        strcmp(cond->left->value, pname) != 0 ||
+        !cond->right || cond->right->type != AST_LITERAL || cond->right->data_type != TYPE_INT || !cond->right->value)
+        return 0;
+    int64_t c_imm = strtoll(cond->right->value, NULL, 0);
+    int64_t c_le;
+    if (!strcmp(cond->value, "<="))     c_le = c_imm;
+    else if (!strcmp(cond->value, "<")) c_le = c_imm - 1;
+    else return 0;
+    if (c_le < -1000000 || c_le > 1000000) return 0;
+
+    ASTNode *b1 = block_first(s1->body);
+    if (!b1 || b1->type != AST_RETURN_STMT || b1->next != NULL) return 0;
+    ASTNode *be = b1->right ? b1->right : (b1->left ? b1->left : b1->body);
+    if (!be) return 0;
+    int base_is_param = 0;
+    int64_t base_k = 0;
+    if (be->type == AST_IDENTIFIER && be->value && strcmp(be->value, pname) == 0) {
+        base_is_param = 1;
+    } else if (be->type == AST_LITERAL && be->data_type == TYPE_INT && be->value) {
+        base_k = strtoll(be->value, NULL, 0);
+    } else return 0;
+
+    ASTNode *re = s2->right ? s2->right : (s2->left ? s2->left : s2->body);
+    if (!re || re->type != AST_BINARY_EXPR || !re->value || strcmp(re->value, "+") != 0)
+        return 0;
+    int64_t d1 = 0, d2 = 0;
+    if (!nir_match_self_sub(re->left, fn->name, pname, &d1) ||
+        !nir_match_self_sub(re->right, fn->name, pname, &d2))
+        return 0;
+    if (d1 > d2) { int64_t tmp = d1; d1 = d2; d2 = tmp; }
+
+    /* Emit tail-accumulator loop in NIR for AArch64, ARM32, RISC-V 64/32, x86-32. */
+    int s_n = 0; /* param 0 slot */
+    int s_acc = nir_new_local(L->F);
+    int L_loop = nir_new_label(L->F), L_done = nir_new_label(L->F), L_b1 = nir_new_label(L->F);
+
+    nir_imm(L->F, V0, 0);
+    nir_st_loc(L->F, s_acc, V0);
+
+    nir_ld_loc(L->F, V0, s_n);
+    nir_imm(L->F, V1, c_le + d1);
+    nir_bin(L->F, NIR_GT, V2, V0, V1);
+    nir_jz(L->F, V2, L_done);
+
+    nir_label(L->F, L_loop);
+    nir_ld_loc(L->F, V0, s_n);
+    nir_imm(L->F, V1, d1);
+    nir_bin(L->F, NIR_SUB, V0, V0, V1);
+    nir_arg(L->F, 0, V0);
+    nir_call(L->F, V0, fn->fn_id, 1);
+    nir_ld_loc(L->F, V1, s_acc);
+    nir_bin(L->F, NIR_ADD, V1, V1, V0);
+    nir_st_loc(L->F, s_acc, V1);
+
+    nir_ld_loc(L->F, V0, s_n);
+    nir_imm(L->F, V1, d2);
+    nir_bin(L->F, NIR_SUB, V0, V0, V1);
+    nir_st_loc(L->F, s_n, V0);
+    nir_imm(L->F, V1, c_le + d1);
+    nir_bin(L->F, NIR_GT, V2, V0, V1);
+    nir_jnz(L->F, V2, L_loop);
+
+    nir_label(L->F, L_done);
+    nir_ld_loc(L->F, V0, s_n);
+    nir_imm(L->F, V1, c_le);
+    nir_bin(L->F, NIR_LE, V2, V0, V1);
+    nir_jnz(L->F, V2, L_b1);
+    /* c_le < n <= c_le + d1 -> add base(n - d1) + base(n - d2) */
+    nir_ld_loc(L->F, V3, s_acc);
+    if (base_is_param) {
+        nir_bin(L->F, NIR_ADD, V0, V0, V0);
+        nir_imm(L->F, V1, d1 + d2);
+        nir_bin(L->F, NIR_SUB, V0, V0, V1);
+    } else {
+        nir_imm(L->F, V0, base_k * 2);
+    }
+    nir_bin(L->F, NIR_ADD, V0, V3, V0);
+    nir_ret(L->F, V0);
+
+    nir_label(L->F, L_b1);
+    nir_ld_loc(L->F, V3, s_acc);
+    if (!base_is_param) nir_imm(L->F, V0, base_k);
+    nir_bin(L->F, NIR_ADD, V0, V3, V0);
+    nir_ret(L->F, V0);
+    return 1;
+}
+
 static void lower_user_func(LowerCtx *L, NFn *fn) {
     L->F = &L->M->funcs[fn->fn_id];
     L->ret_type = fn->ret_type;
@@ -1732,9 +2042,11 @@ static void lower_user_func(LowerCtx *L, NFn *fn) {
         loc_add_param(L, p->value, i, concrete(pt), fn->param_elems[i]);
     }
 
-    gen_block(L, n->body);
-    nir_imm(L->F, V0, 0);
-    nir_ret(L->F, V0);
+    if (!try_lower_recursive_binadd_nir(L, fn)) {
+        gen_block(L, n->body);
+        nir_imm(L->F, V0, 0);
+        nir_ret(L->F, V0);
+    }
     infer_enter_function(prev_fn);
 }
 

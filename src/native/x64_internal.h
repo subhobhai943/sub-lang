@@ -83,6 +83,7 @@ typedef enum {
     RT_OBJ_NEW,    /* rdi=capacity                -> rax=object      */
     RT_OBJ_FIND,   /* rdi=obj, rsi=key            -> rax=slot or 0   */
     RT_OBJ_SET,    /* rdi=obj, rsi=key, rdx=val, rcx=kind            */
+    RT_OBJ_ADD_INT,/* rdi=obj, rsi=key, rdx=delta -> rax=new val     */
     RT_OBJ_GET,    /* rdi=obj, rsi=key            -> rax=val (dies if unset) */
     RT_OBJ_GETS,   /* rdi=obj, rsi=key            -> rax=string rendering of val */
     RT_OBJ_GET_KIND, /* rdi=obj, rsi=key          -> rax=VK_* (dies if unset) */

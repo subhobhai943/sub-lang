@@ -14,6 +14,7 @@
    ======================================== */
 
 #include "x64_internal.h"
+#include "native_asm.h"
 #include "windows_compat.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -75,9 +76,7 @@ static int g_intern_len = 0, g_intern_cap = 0;
 static const NCtx *g_intern_owner = NULL;
 
 static uint32_t fnv_bytes(const void *p, size_t n) {
-    const uint8_t *s = (const uint8_t *)p;
-    uint32_t h = 2166136261U;
-    for (size_t i = 0; i < n; i++) h = (h ^ s[i]) * 16777619U;
+    uint32_t h = sub_asm_fnv1a_32(p, n);
     return h ? h : 1;
 }
 
@@ -114,7 +113,7 @@ size_t nc_intern(NCtx *c, const void *bytes, size_t n) {
     uint32_t idx = h & mask;
     while (g_intern_tab[idx].hash) {
         if (g_intern_tab[idx].hash == h && g_intern_tab[idx].len == n &&
-            memcmp(c->rodata.data + g_intern_tab[idx].off, bytes, n) == 0)
+            sub_asm_memeq_fast(c->rodata.data + g_intern_tab[idx].off, bytes, n))
             return g_intern_tab[idx].off;
         idx = (idx + 1) & mask;
     }
@@ -271,10 +270,10 @@ static void emit_strlen(NCtx *c) {
     here(c, nonnull);
     e_mov_r_r(T, RCX, RDI);
 
-    /* Byte-scan until RCX is 8-byte aligned so 8-byte SWAR loads never cross a page. */
+    /* Byte-scan until RCX is 16-byte aligned so aligned SSE2 loads never cross a page. */
     size_t align_loop = T->len;
     e_mov_r_r(T, RDX, RCX);
-    e_and_r_imm(T, RDX, 7);
+    e_and_r_imm(T, RDX, 15);
     size_t aligned = e_jcc(T, CC_E);
     e_movzx_r_mem8(T, RDX, RCX, 0);
     e_test_r_r(T, RDX, RDX);
@@ -283,31 +282,22 @@ static void emit_strlen(NCtx *c) {
     size_t back_align = e_jmp(T); e_patch_rel32(T, back_align, align_loop);
     here(c, aligned);
 
-    /* 8-byte SWAR NUL scan: ((w - 0x0101...) & ~w & 0x8080...) != 0 */
-    e_mov_r_imm64(T, R8, 0x0101010101010101ULL);
-    e_mov_r_imm64(T, R9, 0x8080808080808080ULL);
-    size_t word_loop = T->len;
-    e_mov_r_mem(T, RAX, RCX, 0);
-    e_mov_r_r(T, RDX, RAX);
-    e_sub_r_r(T, RAX, R8);
-    e_not_r(T, RDX);
-    e_and_r_r(T, RAX, RDX);
-    e_test_r_r(T, RAX, R9);
+    /* 16-byte baseline SSE2 NUL scan: movdqa + pcmpeqb + pmovmskb + bsf. */
+    e_pxor(T, XMM0, XMM0);
+    size_t vec_loop = T->len;
+    e_movdqa_x_mem(T, XMM1, RCX, 0);
+    e_pcmpeqb_x_x(T, XMM1, XMM0);
+    e_pmovmskb_r_x(T, RAX, XMM1);
+    e_test_r_r(T, RAX, RAX);
     size_t has_zero = e_jcc(T, CC_NE);
-    e_add_r_imm(T, RCX, 8);
-    size_t back_word = e_jmp(T); e_patch_rel32(T, back_word, word_loop);
+    e_add_r_imm(T, RCX, 16);
+    size_t back_vec = e_jmp(T); e_patch_rel32(T, back_vec, vec_loop);
 
-    /* Byte tail within the matched 8-byte word. */
     here(c, has_zero);
-    size_t tail_loop = T->len;
-    e_movzx_r_mem8(T, RDX, RCX, 0);
-    e_test_r_r(T, RDX, RDX);
-    size_t done_tail = e_jcc(T, CC_E);
-    e_add_r_imm(T, RCX, 1);
-    size_t back_tail = e_jmp(T); e_patch_rel32(T, back_tail, tail_loop);
+    e_bsf_r_r(T, RAX, RAX);
+    e_add_r_r(T, RCX, RAX);
 
     here(c, done_align);
-    here(c, done_tail);
     e_mov_r_r(T, RAX, RCX);
     e_sub_r_r(T, RAX, RDI);
     e_ret(T);
@@ -414,28 +404,24 @@ static void emit_concat(NCtx *c) {
     e_add_r_imm(T, RDI, 1);
     nc_call_rt(c, RT_ALLOC);
     e_mov_r_r(T, RBX, RAX);              /* destination base */
+    e_mov_r_r(T, RDI, RBX);
 
-    /* Copy first half using fast RT_MEMCPY (rep movsb) */
+    /* Inline rep movsb copies without extra call overhead; RDI advances automatically. */
     e_test_r_r(T, R14, R14);
     size_t skip1 = e_jcc(T, CC_E);
-    e_mov_r_r(T, RDI, RBX);
     e_mov_r_r(T, RSI, R12);
-    e_mov_r_r(T, RDX, R14);
-    nc_call_rt(c, RT_MEMCPY);
+    e_mov_r_r(T, RCX, R14);
+    e_rep_movsb(T);
     here(c, skip1);
 
-    /* Copy second half */
-    e_mov_r_r(T, RDI, RBX);
-    e_add_r_r(T, RDI, R14);
     e_test_r_r(T, R15, R15);
     size_t skip2 = e_jcc(T, CC_E);
     e_mov_r_r(T, RSI, R13);
-    e_mov_r_r(T, RDX, R15);
-    nc_call_rt(c, RT_MEMCPY);
+    e_mov_r_r(T, RCX, R15);
+    e_rep_movsb(T);
     here(c, skip2);
 
-    /* NUL terminator at RBX + R14 + R15 */
-    e_add_r_r(T, RDI, R15);
+    /* NUL terminator at RDI (RBX + R14 + R15) */
     e_xor_r_r(T, R8, R8);
     e_mov_mem8_r(T, RDI, 0, R8);
 
@@ -1764,36 +1750,100 @@ static void emit_arr_push(NCtx *c) {
     e_mov_r_imm64(T, R14, 4);
     here(c, nonzero);
 
-    e_mov_r_r(T, RDI, R14);
-    e_shl_r_imm8(T, RDI, 3);
-    nc_call_rt(c, RT_ALLOC);
-    e_push(T, RAX);                      /* new data block */
-    e_mov_r_r(T, RDI, RAX);
-    e_mov_r_mem(T, RSI, R12, ARR_DATA);
-    e_mov_r_mem(T, RDX, R12, ARR_COUNT);
-    e_shl_r_imm8(T, RDX, 3);
-    nc_call_rt(c, RT_MEMCPY);
-    e_pop(T, RAX);
-    e_mov_mem_r(T, R12, ARR_DATA, RAX);
+    /* Zero-copy in-place bump-heap extension (Linux/Android): if this non-dynamic
+       array's backing buffer sits at the top of the bump heap, advance the heap
+       pointer directly instead of allocating + memcpying the whole array. */
+    if (c->os != X64_OS_WINDOWS) {
+        e_mov_r_mem(T, RAX, R12, ARR_KIND);
+        e_cmp_r_imm(T, RAX, AK_DYNAMIC);
+        size_t need_copy0 = e_jcc(T, CC_E);
+        e_test_r_r(T, RDX, RDX);
+        size_t need_copy1 = e_jcc(T, CC_LE);
+        e_mov_r_r(T, RCX, RDX);
+        e_shl_r_imm8(T, RCX, 3);
+        e_add_r_imm(T, RCX, 15);
+        e_and_r_imm(T, RCX, -16);
+        e_mov_r_mem(T, RAX, R12, ARR_DATA);
+        e_add_r_r(T, RAX, RCX);
+        nc_load_bss(c, R11, 0);
+        e_mov_r_mem(T, R8, R11, 0);
+        e_cmp_r_r(T, RAX, R8);
+        size_t need_copy2 = e_jcc(T, CC_NE);
 
-    e_mov_r_mem(T, RAX, R12, ARR_KIND);
-    e_cmp_r_imm(T, RAX, AK_DYNAMIC);
-    size_t not_dyn_grow = e_jcc(T, CC_NE);
-    e_mov_r_r(T, RDI, R14);
-    nc_call_rt(c, RT_ALLOC);
-    e_push(T, RAX);
-    e_mov_r_mem(T, RSI, R12, ARR_KINDS);
-    e_test_r_r(T, RSI, RSI);
-    size_t no_old_k = e_jcc(T, CC_E);
-    e_mov_r_r(T, RDI, RAX);
-    e_mov_r_mem(T, RDX, R12, ARR_COUNT);
-    nc_call_rt(c, RT_MEMCPY);
-    here(c, no_old_k);
-    e_pop(T, RAX);
-    e_mov_mem_r(T, R12, ARR_KINDS, RAX);
-    here(c, not_dyn_grow);
+        /* Extend in place! */
+        e_mov_r_r(T, RCX, R14);
+        e_shl_r_imm8(T, RCX, 3);
+        e_add_r_imm(T, RCX, 15);
+        e_and_r_imm(T, RCX, -16);
+        e_mov_r_mem(T, RAX, R12, ARR_DATA);
+        e_add_r_r(T, RAX, RCX);
+        e_mov_mem_r(T, R11, 0, RAX);
+        e_mov_mem_r(T, R12, ARR_CAP, R14);
+        size_t extended_ok = e_jmp(T);
 
-    e_mov_mem_r(T, R12, ARR_CAP, R14);
+        here(c, need_copy0);
+        here(c, need_copy1);
+        here(c, need_copy2);
+
+        e_mov_r_r(T, RDI, R14);
+        e_shl_r_imm8(T, RDI, 3);
+        nc_call_rt(c, RT_ALLOC);
+        e_push(T, RAX);                      /* new data block */
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_mem(T, RSI, R12, ARR_DATA);
+        e_mov_r_mem(T, RDX, R12, ARR_COUNT);
+        e_shl_r_imm8(T, RDX, 3);
+        nc_call_rt(c, RT_MEMCPY);
+        e_pop(T, RAX);
+        e_mov_mem_r(T, R12, ARR_DATA, RAX);
+        e_mov_r_mem(T, RAX, R12, ARR_KIND);
+        e_cmp_r_imm(T, RAX, AK_DYNAMIC);
+        size_t not_dyn_grow = e_jcc(T, CC_NE);
+        e_mov_r_r(T, RDI, R14);
+        nc_call_rt(c, RT_ALLOC);
+        e_push(T, RAX);
+        e_mov_r_mem(T, RSI, R12, ARR_KINDS);
+        e_test_r_r(T, RSI, RSI);
+        size_t no_old_k = e_jcc(T, CC_E);
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_mem(T, RDX, R12, ARR_COUNT);
+        nc_call_rt(c, RT_MEMCPY);
+        here(c, no_old_k);
+        e_pop(T, RAX);
+        e_mov_mem_r(T, R12, ARR_KINDS, RAX);
+        here(c, not_dyn_grow);
+        e_mov_mem_r(T, R12, ARR_CAP, R14);
+        here(c, extended_ok);
+    } else {
+        e_mov_r_r(T, RDI, R14);
+        e_shl_r_imm8(T, RDI, 3);
+        nc_call_rt(c, RT_ALLOC);
+        e_push(T, RAX);                      /* new data block */
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_mem(T, RSI, R12, ARR_DATA);
+        e_mov_r_mem(T, RDX, R12, ARR_COUNT);
+        e_shl_r_imm8(T, RDX, 3);
+        nc_call_rt(c, RT_MEMCPY);
+        e_pop(T, RAX);
+        e_mov_mem_r(T, R12, ARR_DATA, RAX);
+        e_mov_r_mem(T, RAX, R12, ARR_KIND);
+        e_cmp_r_imm(T, RAX, AK_DYNAMIC);
+        size_t not_dyn_grow = e_jcc(T, CC_NE);
+        e_mov_r_r(T, RDI, R14);
+        nc_call_rt(c, RT_ALLOC);
+        e_push(T, RAX);
+        e_mov_r_mem(T, RSI, R12, ARR_KINDS);
+        e_test_r_r(T, RSI, RSI);
+        size_t no_old_k = e_jcc(T, CC_E);
+        e_mov_r_r(T, RDI, RAX);
+        e_mov_r_mem(T, RDX, R12, ARR_COUNT);
+        nc_call_rt(c, RT_MEMCPY);
+        here(c, no_old_k);
+        e_pop(T, RAX);
+        e_mov_mem_r(T, R12, ARR_KINDS, RAX);
+        here(c, not_dyn_grow);
+        e_mov_mem_r(T, R12, ARR_CAP, R14);
+    }
     here(c, fits);
 
     e_mov_r_mem(T, RCX, R12, ARR_DATA);
@@ -2339,6 +2389,53 @@ static void emit_obj_lookup_or_die(NCtx *c) {
     nc_load_cstr(c, RDI, "object property read before assignment");
     nc_call_rt(c, RT_DIE);
     here(c, found);
+}
+
+/* Fused leaf in-place integer add: rdi=obj, rsi=key, rdx=delta -> rax=new val.
+   Halves lookup and call overhead for obj.k = obj.k + delta / obj.k += delta. */
+static void emit_obj_add_int(NCtx *c) {
+    e_test_r_r(T, RDI, RDI);
+    size_t slow0 = e_jcc(T, CC_E);
+    e_mov_r_mem(T, R8, RDI, OBJ_COUNT);
+    e_test_r_r(T, R8, R8);
+    size_t slow1 = e_jcc(T, CC_LE);
+    e_mov_r_mem(T, RAX, RDI, OBJ_SLOTS);
+    size_t fast_loop = T->len;
+    e_mov_r_mem(T, R9, RAX, SLOT_KEY);
+    e_cmp_r_r(T, R9, RSI);
+    size_t fast_hit = e_jcc(T, CC_E);
+    e_add_r_imm(T, RAX, SLOT_SIZE);
+    e_sub_r_imm(T, R8, 1);
+    size_t fast_back = e_jcc(T, CC_NE);
+    e_patch_rel32(T, fast_back, fast_loop);
+    size_t slow2 = e_jmp(T);
+
+    here(c, fast_hit);
+    e_mov_r_mem(T, R9, RAX, SLOT_KIND);
+    e_cmp_r_imm(T, R9, VK_INT);
+    size_t slow3 = e_jcc(T, CC_NE);
+    e_add_mem_r(T, RAX, SLOT_VAL, RDX);
+    e_mov_r_mem(T, RAX, RAX, SLOT_VAL);
+    e_ret(T);
+
+    here(c, slow0);
+    here(c, slow1);
+    here(c, slow2);
+    here(c, slow3);
+    e_push(T, R12); e_push(T, R13); e_push(T, R14);
+    e_mov_r_r(T, R12, RDI);
+    e_mov_r_r(T, R13, RSI);
+    e_mov_r_r(T, R14, RDX);
+    nc_call_rt(c, RT_OBJ_GET);
+    e_add_r_r(T, R14, RAX);
+    e_mov_r_r(T, RDI, R12);
+    e_mov_r_r(T, RSI, R13);
+    e_mov_r_r(T, RDX, R14);
+    e_mov_r_imm64(T, RCX, VK_INT);
+    nc_call_rt(c, RT_OBJ_SET);
+    e_mov_r_r(T, RAX, R14);
+    e_pop(T, R14); e_pop(T, R13); e_pop(T, R12);
+    e_ret(T);
 }
 
 static void emit_obj_get(NCtx *c) {
@@ -5230,6 +5327,7 @@ void nc_emit_runtime(NCtx *c) {
         { RT_OBJ_NEW,     emit_obj_new },
         { RT_OBJ_FIND,    emit_obj_find },
         { RT_OBJ_SET,     emit_obj_set },
+        { RT_OBJ_ADD_INT, emit_obj_add_int },
         { RT_OBJ_GET,     emit_obj_get },
         { RT_OBJ_GETS,    emit_obj_gets },
         { RT_OBJ_GET_KIND, emit_obj_get_kind },

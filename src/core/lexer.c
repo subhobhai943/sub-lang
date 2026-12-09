@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "sub_compiler.h"
 #include "windows_compat.h"
+#include "native_asm.h"
 
 #include <stdarg.h>
 
@@ -14,10 +15,6 @@
 
 static int is_ident_start(char c) {
     return isalpha((unsigned char)c) || c == '_';
-}
-
-static int is_ident_cont(char c) {
-    return isalnum((unsigned char)c) || c == '_';
 }
 
 /* ── Dynamic Token Array ───────────────────────────────────── */
@@ -78,6 +75,7 @@ static Token make_token_span(TokenType type, const char *start, int len,
 typedef struct {
     const char *source;
     const char *ptr;
+    const char *end;
     int         line;
     int         column;
     int         error_count;
@@ -90,6 +88,11 @@ static char advance(Lexer *L) {
     char c = *L->ptr++;
     L->column++;
     return c;
+}
+
+static inline void advance_n(Lexer *L, size_t n) {
+    L->ptr += n;
+    L->column += (int)n;
 }
 
 static void lex_error(Lexer *L, const char *fmt, ...) {
@@ -341,24 +344,25 @@ static void skip_whitespace_and_comments(Lexer *L) {
     for (;;) {
         char c = peek(L);
 
-        /* Spaces, tabs, carriage returns */
+        /* Spaces, tabs, carriage returns (assembly SIMD accelerated) */
         if (c == ' ' || c == '\t' || c == '\r') {
-            advance(L);
+            size_t n = sub_asm_skip_hws(L->ptr, (size_t)(L->end - L->ptr));
+            advance_n(L, n);
             continue;
         }
 
         /* Single-line comment: // ... or # ... (except #embed / #endembed) */
         if (c == '/' && peek_next(L) == '/') {
-            while (peek(L) && peek(L) != '\n')
-                advance(L);
+            size_t n = sub_asm_scan_eol(L->ptr, (size_t)(L->end - L->ptr));
+            advance_n(L, n);
             continue;
         }
         if (c == '#') {
             if (strncmp(L->ptr, "#embed", 6) == 0 || strncmp(L->ptr, "#endembed", 9) == 0) {
                 break;
             }
-            while (peek(L) && peek(L) != '\n')
-                advance(L);
+            size_t n = sub_asm_scan_eol(L->ptr, (size_t)(L->end - L->ptr));
+            advance_n(L, n);
             continue;
         }
 
@@ -520,14 +524,12 @@ static Token scan_number(Lexer *L) {
     }
 
     /* Decimal integer or float */
-    while (isdigit((unsigned char)peek(L)))
-        advance(L);
+    advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
 
     /* Fractional part — but not ".." range operator */
     if (peek(L) == '.' && peek_next(L) != '.') {
         advance(L);                   /* consume '.' */
-        while (isdigit((unsigned char)peek(L)))
-            advance(L);
+        advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
     }
 
     /* Scientific notation */
@@ -537,8 +539,7 @@ static Token scan_number(Lexer *L) {
             advance(L);
         if (!isdigit((unsigned char)peek(L)))
             lex_error(L, "Expected digit after exponent");
-        while (isdigit((unsigned char)peek(L)))
-            advance(L);
+        advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
     }
 
     int len = (int)(L->ptr - start);
@@ -551,10 +552,10 @@ static Token scan_identifier(Lexer *L) {
     int start_col    = L->column;
     const char *start = L->ptr;
 
-    while (is_ident_cont(peek(L)))
-        advance(L);
+    size_t n = sub_asm_scan_ident(L->ptr, (size_t)(L->end - L->ptr));
+    advance_n(L, n);
 
-    int len = (int)(L->ptr - start);
+    int len = (int)n;
     TokenType type = lookup_keyword(start, len);
     if (type != TOKEN_IDENTIFIER) warn_if_deprecated(start, len, L->line);
 
@@ -692,16 +693,17 @@ Token* lexer_tokenize(const char *source, int *token_count) {
         return NULL;
     }
 
+    size_t src_len = strlen(source);
     Lexer L = {
         .source      = source,
         .ptr         = source,
+        .end         = source + src_len,
         .line        = 1,
         .column      = 1,
         .error_count = 0
     };
 
     TokenArray arr;
-    size_t src_len = strlen(source);
     token_array_init(&arr, src_len / 4 + 64);
 
     while (peek(&L)) {

@@ -9,6 +9,7 @@
    ======================================== */
 
 #include "x64.h"
+#include "native_asm.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -34,7 +35,7 @@ void buf_u64(Buf *b, uint64_t v){ buf_bytes(b, &v, 8); }
 
 void buf_bytes(Buf *b, const void *p, size_t n) {
     buf_reserve(b, n);
-    memcpy(b->data + b->len, p, n);
+    sub_asm_memcpy_fast(b->data + b->len, p, n);
     b->len += n;
 }
 
@@ -383,6 +384,42 @@ void e_cvtsi2sd(Buf *b, int xmm, int r)  { sse(b, 0xF2, 0x2A, xmm, r, 1); }
 void e_cvttsd2si(Buf *b, int r, int xmm) { sse(b, 0xF2, 0x2C, r, xmm, 1); }
 void e_cvtsd2si(Buf *b, int r, int xmm)  { sse(b, 0xF2, 0x2D, r, xmm, 1); }
 void e_xorpd(Buf *b, int d, int s)       { sse(b, 0x66, 0x57, d, s, 0); }
+void e_pxor(Buf *b, int d, int s)        { sse(b, 0x66, 0xEF, d, s, 0); }
+void e_pcmpeqb_x_x(Buf *b, int d, int s) { sse(b, 0x66, 0x74, d, s, 0); }
+void e_pmovmskb_r_x(Buf *b, int dst_r, int src_x) { sse(b, 0x66, 0xD7, dst_r, src_x, 0); }
+void e_bsf_r_r(Buf *b, int dst, int src) { sse(b, 0, 0xBC, dst, src, 0); }
+
+void e_movdqa_x_mem(Buf *b, int xmm, int base, int32_t disp) {
+    buf_u8(b, 0x66); rex(b, 0, xmm, base);
+    buf_u8(b, 0x0F); buf_u8(b, 0x6F);
+    modrm_mem(b, xmm, base, disp);
+}
+
+void e_mov_r_mem_sib8(Buf *b, int dst, int base, int idx) {
+    uint8_t rv = (uint8_t)(0x48 | ((dst >> 3) << 2) | ((idx >> 3) << 1) | (base >> 3));
+    buf_u8(b, rv);
+    buf_u8(b, 0x8B);
+    int mod = ((base & 7) == RBP) ? 1 : 0;
+    buf_u8(b, (uint8_t)((mod << 6) | ((dst & 7) << 3) | 4));
+    buf_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+    if (mod == 1) buf_u8(b, 0);
+}
+
+void e_mov_mem_sib8_r(Buf *b, int base, int idx, int src) {
+    uint8_t rv = (uint8_t)(0x48 | ((src >> 3) << 2) | ((idx >> 3) << 1) | (base >> 3));
+    buf_u8(b, rv);
+    buf_u8(b, 0x89);
+    int mod = ((base & 7) == RBP) ? 1 : 0;
+    buf_u8(b, (uint8_t)((mod << 6) | ((src & 7) << 3) | 4));
+    buf_u8(b, (uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+    if (mod == 1) buf_u8(b, 0);
+}
+
+void e_add_mem_r(Buf *b, int base, int32_t disp, int src) {
+    rex(b, 1, src, base);
+    buf_u8(b, 0x01);
+    modrm_mem(b, src, base, disp);
+}
 
 void e_movsd_x_mem(Buf *b, int xmm, int base, int32_t disp) {
     buf_u8(b, 0xF2); rex(b, 0, xmm, base);
