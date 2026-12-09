@@ -17,14 +17,24 @@
      1. next to the file doing the importing, so a program's own helpers work
         without configuration
      2. each directory in $SUB_PATH (colon-separated; semicolon on Windows)
-     3. `stdlib/` beside the executable, which is how the release tarball is
+     3. project-local `.sub_pkgs/sb/` packages (`<name>.sb`, `<name>/mod.sb`,
+        `<name>/index.sb`, or `<name>/<name>.sb`)
+     4. global `$SUB_HOME/sb/` (or `~/.sub_pkgs/sb/`) packages
+     5. `stdlib/` beside the executable, which is how the release tarball is
         laid out
-     4. `../lib/sub/stdlib` relative to the executable, for a prefix install
+     6. `../lib/sub/stdlib` relative to the executable, for a prefix install
         that puts binaries in bin/
 
    A name may be written with or without the .sb extension. */
 #ifndef SUB_MODULE_H
 #define SUB_MODULE_H
+
+#include <stddef.h>
+
+/* Fill `buf` with the global SUB packages directory (`$SUB_HOME` if set,
+   otherwise `$HOME/.sub_pkgs` on POSIX or `%USERPROFILE%\.sub_pkgs` on Windows).
+   Returns 1 on success, 0 if no home directory could be determined. */
+int module_global_pkgs_dir(char *buf, size_t sz);
 
 /* Remember which file is being parsed, so imports inside it resolve relative
    to its directory. Call before parsing; pass NULL when there is no file

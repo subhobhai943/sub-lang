@@ -4812,16 +4812,22 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
 
         if (fn && strcmp(fn, "foreign_install") == 0) {
             if (node->child_count < 2) {
-                runtime_error("foreign_install needs (lang, package)");
+                runtime_error("foreign_install needs (lang, package[, global])");
                 return NULL_VAL;
             }
             SubVal lv = eval(node->children[0], env);
             SubVal pv = eval(node->children[1], env);
+            int is_global = 0;
+            if (node->child_count >= 3) {
+                SubVal gv = eval(node->children[2], env);
+                is_global = is_truthy(gv);
+                val_free(gv);
+            }
             SubVal ls = val_to_str(lv);
             SubVal ps = val_to_str(pv);
             val_free(lv);
             val_free(pv);
-            int ok = foreign_install_pkg(ls.sv ? ls.sv : "", ps.sv ? ps.sv : "");
+            int ok = foreign_install_pkg_ex(ls.sv ? ls.sv : "", ps.sv ? ps.sv : "", is_global);
             val_free(ls);
             val_free(ps);
             return make_bool(ok);

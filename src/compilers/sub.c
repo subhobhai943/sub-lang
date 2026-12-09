@@ -246,19 +246,90 @@ static void print_help(const char *prog) {
     printf("    ruby / rb        Ruby\n");
     printf("    assembly / asm   x86-64 Assembly\n");
     printf("    css              CSS Stylesheet\n\n");
-    printf("  Polyglot package manager (install libraries from ANY ecosystem):\n");
-    printf("    %s install python:<pkg>  # Install PyTorch, TensorFlow, NumPy, etc.\n", prog);
-    printf("    %s install js:<pkg>      # Install npm packages (lodash, express, ...)\n", prog);
-    printf("    %s install rust:<crate>  # Build & link Rust crate (candle-core, ...)\n", prog);
-    printf("    %s install list          # Show installed polyglot packages\n\n", prog);
+    printf("  Global & local polyglot package manager (local .sub_pkgs/ or global ~/.sub_pkgs/):\n");
+    printf("    %s install [-g|--global] sb:<path|url>  # Install native SUB (.sb) package\n", prog);
+    printf("    %s install [-g|--global] python:<pkg>   # Install PyTorch, TensorFlow, NumPy, etc.\n", prog);
+    printf("    %s install [-g|--global] js:<pkg>       # Install npm packages (lodash, express, ...)\n", prog);
+    printf("    %s install [-g|--global] rust:<crate>   # Build & link Rust crate (candle-core, ...)\n", prog);
+    printf("    %s install [-g|--global] c:<lib>        # Install native C shared library (.so/.dylib/.dll)\n", prog);
+    printf("    %s uninstall [-g|--global] <lang>:<pkg> # Remove an installed package\n", prog);
+    printf("    %s packages  |  %s install list       # Show local & global installed packages\n", prog, prog);
+    printf("    (Override global package root with SUB_HOME=/path/to/pkgs)\n\n");
     printf("Examples:\n");
-    printf("  %s hello.sb              # Compile for Linux (hello.c)\n", prog);
-    printf("  %s hello.sb android      # Compile for Android (SubProgram.java)\n", prog);
-    printf("  %s hello.sb python       # Transpile to Python (hello.py)\n", prog);
-    printf("  %s hello.sb rust         # Transpile to Rust (hello.rs)\n", prog);
-    printf("  %s hello.sb js           # Transpile to JavaScript (hello.js)\n", prog);
-    printf("  %s install python:torch  # Install PyTorch for `import \"python:torch\"`\n", prog);
-    printf("  %s hello.sb --help       # Show this help message\n\n", prog);
+    printf("  %s hello.sb                    # Compile for Linux (hello.c)\n", prog);
+    printf("  %s hello.sb android            # Compile for Android (SubProgram.java)\n", prog);
+    printf("  %s hello.sb python             # Transpile to Python (hello.py)\n", prog);
+    printf("  %s hello.sb rust               # Transpile to Rust (hello.rs)\n", prog);
+    printf("  %s hello.sb js                 # Transpile to JavaScript (hello.js)\n", prog);
+    printf("  %s install -g python:torch     # Globally install PyTorch for `import \"python:torch\"`\n", prog);
+    printf("  %s install -g sb:./mylib.sb    # Globally install a SUB module for `import \"mylib\"`\n", prog);
+    printf("  %s hello.sb --help             # Show this help message\n\n", prog);
+}
+
+static int parse_pkg_command(int argc, char *argv[], int start_idx, int is_uninstall) {
+    int is_global = 0;
+    const char *pos[4];
+    int npos = 0;
+    for (int i = start_idx; i < argc; i++) {
+        if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--global") == 0) {
+            is_global = 1;
+        } else if (npos < 4) {
+            pos[npos++] = argv[i];
+        }
+    }
+    if (npos == 0) {
+        fprintf(stderr, "Usage: %s %s [-g|--global] <lang>:<package>%s\n",
+                argv[0], is_uninstall ? "uninstall" : "install",
+                is_uninstall ? "" : " | list");
+        fprintf(stderr, "  e.g. %s %s -g sb:./mylib.sb\n", argv[0], is_uninstall ? "uninstall" : "install");
+        fprintf(stderr, "       %s %s -g python:numpy\n", argv[0], is_uninstall ? "uninstall" : "install");
+        fprintf(stderr, "       %s %s -g js:lodash\n", argv[0], is_uninstall ? "uninstall" : "install");
+        fprintf(stderr, "       %s %s -g rust:candle-core\n", argv[0], is_uninstall ? "uninstall" : "install");
+        return 1;
+    }
+    if (!is_uninstall && strcmp(pos[0], "list") == 0) {
+        return foreign_list_pkgs() ? 0 : 1;
+    }
+
+    char lang[32] = "";
+    const char *spec = NULL;
+    if (npos >= 2 && strchr(pos[0], ':') == NULL) {
+        /* sub install [-g] python torch */
+        snprintf(lang, sizeof(lang), "%.31s", pos[0]);
+        spec = pos[1];
+    } else {
+        const char *arg = pos[0];
+        const char *colon = strchr(arg, ':');
+        /* Distinguish "<lang>:<pkg>" from URLs (https://...) and Windows drive paths (C:\...) */
+#ifdef _WIN32
+        int is_drive = (colon == arg + 1 && (arg[2] == '\\' || arg[2] == '/') &&
+                        ((arg[0] >= 'A' && arg[0] <= 'Z') ||
+                         (arg[0] != 'c' && arg[0] >= 'a' && arg[0] <= 'z')));
+#else
+        int is_drive = 0;
+#endif
+        int is_url_or_drive = (strncmp(arg, "https://", 8) == 0 ||
+                               strncmp(arg, "http://", 7) == 0 ||
+                               strncmp(arg, "git@", 4) == 0 ||
+                               strncmp(arg, "ssh://", 6) == 0 ||
+                               is_drive);
+        if (colon && colon > arg && colon[1] && !is_url_or_drive) {
+            size_t llen = (size_t)(colon - arg);
+            if (llen >= sizeof(lang)) llen = sizeof(lang) - 1;
+            memcpy(lang, arg, llen);
+            lang[llen] = '\0';
+            spec = colon + 1;
+        } else {
+            /* Default unprefixed local file/dir/URL/name to native SUB (.sb) package */
+            snprintf(lang, sizeof(lang), "sb");
+            spec = arg;
+        }
+    }
+
+    if (is_uninstall) {
+        return foreign_uninstall_pkg(lang, spec, is_global) ? 0 : 1;
+    }
+    return foreign_install_pkg_ex(lang, spec, is_global) ? 0 : 1;
 }
 
 // Main function
@@ -284,37 +355,18 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Polyglot package manager:
-    //   sub install python:torch
-    //   sub install js:lodash
-    //   sub install rust:candle-core
-    //   sub install list
+    // Global & local polyglot package manager:
+    //   sub install [-g|--global] sb:./mylib.sb | python:<pkg> | js:<pkg> | rust:<crate> | c:<lib>
+    //   sub uninstall [-g|--global] <lang>:<pkg>
+    //   sub packages | sub install list
     if (strcmp(argv[1], "install") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: %s install <lang>:<package> | list\n", argv[0]);
-            fprintf(stderr, "  e.g. %s install python:torch\n", argv[0]);
-            fprintf(stderr, "       %s install js:lodash\n", argv[0]);
-            fprintf(stderr, "       %s install rust:candle-core\n", argv[0]);
-            return 1;
-        }
-        if (strcmp(argv[2], "list") == 0) {
-            return foreign_list_pkgs() ? 0 : 1;
-        }
-        if (argc >= 4 && strchr(argv[2], ':') == NULL) {
-            /* sub install python torch */
-            return foreign_install_pkg(argv[2], argv[3]) ? 0 : 1;
-        }
-        const char *colon = strchr(argv[2], ':');
-        if (!colon || colon == argv[2] || !colon[1]) {
-            fprintf(stderr, "Error: expected '<lang>:<package>' (e.g. python:torch, js:lodash, rust:candle-core)\n");
-            return 1;
-        }
-        char lang[32];
-        size_t llen = (size_t)(colon - argv[2]);
-        if (llen >= sizeof(lang)) llen = sizeof(lang) - 1;
-        memcpy(lang, argv[2], llen);
-        lang[llen] = '\0';
-        return foreign_install_pkg(lang, colon + 1) ? 0 : 1;
+        return parse_pkg_command(argc, argv, 2, 0);
+    }
+    if (strcmp(argv[1], "uninstall") == 0 || strcmp(argv[1], "remove") == 0) {
+        return parse_pkg_command(argc, argv, 2, 1);
+    }
+    if (strcmp(argv[1], "packages") == 0 || strcmp(argv[1], "pkgs") == 0) {
+        return foreign_list_pkgs() ? 0 : 1;
     }
 
     const char *input_file = argv[1];

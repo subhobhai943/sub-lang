@@ -85,7 +85,10 @@ SubVal foreign_call_c_oneshot(SubForeign *f, const char *sym_name, const char *r
 SubVal foreign_build_rust_crate(const char *crate_name, SubVal deps_obj, const char *rust_src);
 
 /* Package Installation (used by both `foreign_install()` builtin and `sub install` CLI) */
+int    foreign_global_pkgs_dir(char *buf, size_t sz);
 int    foreign_install_pkg(const char *lang_name, const char *pkg_spec);
+int    foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_global);
+int    foreign_uninstall_pkg(const char *lang_name, const char *pkg_spec, int is_global);
 int    foreign_list_pkgs(void);
 
 /* Helper: wrap a SUB object as a keyword-argument bag for Python calls */

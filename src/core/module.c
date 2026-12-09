@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #if defined(__FreeBSD__) || defined(__DragonFly__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -83,10 +84,42 @@ static char *join_path(const char *dir, const char *name) {
 }
 
 static int readable(const char *path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+#ifdef _WIN32
+    if ((st.st_mode & _S_IFREG) == 0) return 0;
+#else
+    if (!S_ISREG(st.st_mode)) return 0;
+#endif
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     fclose(f);
     return 1;
+}
+
+int module_global_pkgs_dir(char *buf, size_t sz) {
+    if (!buf || sz < 16) return 0;
+    const char *sub_home = getenv("SUB_HOME");
+    if (sub_home && *sub_home) {
+        size_t len = strlen(sub_home);
+        while (len > 1 && is_sep(sub_home[len - 1])) len--;
+        if (len >= sz) return 0;
+        memcpy(buf, sub_home, len);
+        buf[len] = '\0';
+        return 1;
+    }
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || !*home) home = getenv("HOME");
+    if (!home || !*home) return 0;
+    int n = snprintf(buf, sz, "%s\\.sub_pkgs", home);
+#else
+    const char *home = getenv("HOME");
+    if (!home || !*home) return 0;
+    int n = snprintf(buf, sz, "%s/.sub_pkgs", home);
+#endif
+    return n > 0 && (size_t)n < sz;
 }
 
 /* Full path of the running executable, or NULL. Used to find the stdlib that
@@ -178,6 +211,27 @@ static char *try_dir(const char *dir, const char *name, char **tried) {
     return NULL;
 }
 
+/* Try a package root (`<dir>/<name>`, `<dir>/<name>.sb`, `<dir>/<name>/mod.sb`,
+   `<dir>/<name>/index.sb`, `<dir>/<name>/<name>.sb`). */
+static char *try_pkg_dir(const char *dir, const char *name, char **tried) {
+    char *hit = try_dir(dir, name, tried);
+    if (hit) return hit;
+
+    char *pkg_sub = join_path(dir, name);
+    if (!pkg_sub) return NULL;
+
+    hit = try_dir(pkg_sub, "mod.sb", tried);
+    if (!hit) hit = try_dir(pkg_sub, "index.sb", tried);
+    if (!hit) {
+        const char *leaf = name;
+        for (const char *p = name; *p; p++)
+            if (is_sep(*p)) leaf = p + 1;
+        if (*leaf) hit = try_dir(pkg_sub, leaf, tried);
+    }
+    free(pkg_sub);
+    return hit;
+}
+
 char *module_resolve(const char *name, const char *importing_file, char **tried) {
     if (!name || !*name) return NULL;
     if (tried) *tried = NULL;
@@ -216,7 +270,7 @@ char *module_resolve(const char *name, const char *importing_file, char **tried)
                 char *sep = strchr(p, PATH_LIST_SEP);
                 if (sep) *sep = '\0';
                 if (*p) {
-                    hit = try_dir(p, name, tried);
+                    hit = try_pkg_dir(p, name, tried);
                     if (hit) { free(copy); return hit; }
                 }
                 p = sep ? sep + 1 : NULL;
@@ -225,7 +279,27 @@ char *module_resolve(const char *name, const char *importing_file, char **tried)
         }
     }
 
-    /* 3 and 4. the stdlib shipped with the binary */
+    /* 3. project-local .sub_pkgs/sb/ and 4. global $SUB_HOME/sb/ (~/.sub_pkgs/sb/) */
+    if (!anchored) {
+#ifdef _WIN32
+        hit = try_pkg_dir(".sub_pkgs\\sb", name, tried);
+#else
+        hit = try_pkg_dir(".sub_pkgs/sb", name, tried);
+#endif
+        if (hit) return hit;
+
+        char gdir[1024];
+        if (module_global_pkgs_dir(gdir, sizeof(gdir))) {
+            char *gsb = join_path(gdir, "sb");
+            if (gsb) {
+                hit = try_pkg_dir(gsb, name, tried);
+                free(gsb);
+                if (hit) return hit;
+            }
+        }
+    }
+
+    /* 5 and 6. the stdlib shipped with the binary */
     char *exe = exe_path();
     if (exe) {
         char *bindir = dir_of(exe);
