@@ -24,10 +24,12 @@ ifeq ($(origin ARCH_CFLAGS), undefined)
         ARCH_CFLAGS = -march=x86-64 -mtune=generic
         ifeq ($(IS_DARWIN),yes)
             ARCH_CFLAGS += -mmacosx-version-min=10.15
+            LINK_ARCH_CFLAGS = -mmacosx-version-min=10.15
         endif
     else ifneq (,$(filter aarch64% arm64%,$(TARGET_ARCH)))
         ifeq ($(IS_DARWIN),yes)
             ARCH_CFLAGS = -mmacosx-version-min=11.0
+            LINK_ARCH_CFLAGS = -mmacosx-version-min=11.0
         else
             ARCH_CFLAGS = -march=armv8-a -mtune=generic
         endif
@@ -43,6 +45,12 @@ endif
 # paths - restating them meant adding a source directory silently broke the
 # warnings job while the ordinary build kept working.
 CFLAGS += $(ARCH_CFLAGS) $(EXTRA_CFLAGS)
+
+# Link-only flags. Passing compile-only flags (-I..., -D..., -std=gnu11,
+# -march=..., -Werror) to `clang` when linking object files fails under
+# `-Werror` with `-Wunused-command-line-argument`. Keep only linker-relevant
+# flags (deployment target, sanitizers, debug info, -Wl,...).
+LINK_CFLAGS = $(LINK_ARCH_CFLAGS) $(filter -fsanitize=% -g% -Wl% -fuse-ld=% -static -pie -no-pie -rdynamic,$(EXTRA_CFLAGS))
 
 # Integrated Rust runtime (`Cargo.toml` + `src/runtime/*.rs`, zero external crates).
 # USE_RUST=auto (default): links `libsub_runtime.a` whenever a matching host `cargo`/`rustc`
@@ -221,19 +229,19 @@ rust-test:
 compiler: $(COMPILER_TARGET)
 
 $(COMPILER_TARGET): $(COMPILER_OBJ) $(SUB_FAST_LINK)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
+	$(CC) $(LINK_CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # Native compiler (now uses C backend + gcc)
 native_compiler: $(NATIVE_COMPILER_TARGET)
 
 $(NATIVE_COMPILER_TARGET): $(NATIVE_COMPILER_OBJ) $(SUB_FAST_LINK)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
+	$(CC) $(LINK_CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # Interpreter
 interpreter: $(INTERP_TARGET)
 
 $(INTERP_TARGET): $(INTERP_OBJ) $(SUB_FAST_LINK)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
+	$(CC) $(LINK_CFLAGS) -o $@ $^ $(LDFLAGS) $(RUST_SYS_LIBS)
 
 # -MMD -MP records which headers each object used, so editing a header
 # rebuilds what depends on it. Without this a change to an enum in a shared

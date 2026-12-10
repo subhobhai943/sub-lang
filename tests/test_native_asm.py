@@ -131,8 +131,10 @@ int main(void) {
         exe = os.path.join(td, "test_asm")
         with open(harness, "w") as f:
             f.write(c_src)
+        cc = os.environ.get("CC") or "gcc"
+        extra = ["-Wno-unused-command-line-argument"] if "clang" in os.path.basename(cc) else []
         cmd = [
-            "gcc", "-Wall", "-Wextra", "-Werror", "-O2",
+            cc, "-Wall", "-Wextra", "-Werror", "-O2", *extra,
             "-I.", "-Isrc/native", harness,
             "src/native/native_asm.c", "src/native/native_asm_kernels.S",
             "-o", exe,

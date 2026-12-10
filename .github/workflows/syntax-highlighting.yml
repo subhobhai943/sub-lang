@@ -37,7 +37,9 @@ jobs:
           bundler-cache: false
 
       - name: Install Linguist
-        run: gem install github-linguist --no-document
+        run: |
+          sudo apt-get update && sudo apt-get install -y libicu-dev pkg-config
+          gem install github-linguist --no-document
 
       - name: The language .sb maps to must exist in Linguist
         run: |

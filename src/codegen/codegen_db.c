@@ -65,7 +65,7 @@ void codegen_emit_db_runtime(CodegenEmitFn emit, void *ctx) {
         "        if (h) break;\n"
         "    }\n"
         "    if (!h) { sub_db_err(\"sqlite: libsqlite3 not found\"); return 0; }\n"
-        "#define SUB_SQLD(f,n) do { *(void**)(&g_sq.f) = sub_sq_sym(h, n); } while(0)\n"
+        "#define SUB_SQLD(f,n) do { void *_p = sub_sq_sym(h, n); memcpy(&g_sq.f, &_p, sizeof(_p)); } while(0)\n"
         "    SUB_SQLD(open_v2,\"sqlite3_open_v2\"); SUB_SQLD(close_v2,\"sqlite3_close_v2\"); SUB_SQLD(close_v1,\"sqlite3_close\");\n"
         "    SUB_SQLD(prep,\"sqlite3_prepare_v2\"); SUB_SQLD(step,\"sqlite3_step\"); SUB_SQLD(fin,\"sqlite3_finalize\");\n"
         "    SUB_SQLD(emsg,\"sqlite3_errmsg\"); SUB_SQLD(chg,\"sqlite3_changes\"); SUB_SQLD(lid,\"sqlite3_last_insert_rowid\");\n"

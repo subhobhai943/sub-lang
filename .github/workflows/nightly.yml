@@ -53,6 +53,10 @@ jobs:
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
 
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
       - name: Install Rust toolchain
         if: matrix.use_rust == '1'
         run: rustup toolchain install stable --profile minimal --no-self-update
@@ -68,7 +72,7 @@ jobs:
           ./subi tests/test_fast_kernels.sb
           python3 - <<'PY'
           import os, subprocess, tempfile
-          expected = "rust" if "${{ matrix.use_rust }}" == "1" else "c11"
+          expected = "rust" if "${{ matrix.use_rust }}" == "1" else "c"
           with tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False) as f:
               f.write("println(fast_backend())\n")
               p = f.name

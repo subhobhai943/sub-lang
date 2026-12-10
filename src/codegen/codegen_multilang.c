@@ -2037,7 +2037,7 @@ static void generate_node_js(StringBuilder *sb, ASTNode *node, int indent) {
             indent_code(sb, indent);
             sb_append(sb, "{\n");
             indent_code(sb, indent + 1);
-            sb_append(sb, "const _sw%d = ", id);
+            sb_append(sb, g_js_emit_ts ? "const _sw%d: any = " : "const _sw%d = ", id);
             generate_expr_js(sb, node->condition);
             sb_append(sb, ";\n");
 
@@ -2482,6 +2482,10 @@ char* codegen_javascript(ASTNode *ast, const char *source) {
     sb_append(sb, "            : `array index ${i} out of bounds [0, ${n})`);\n");
     sb_append(sb, "    return c[i];\n}\n\n");
     sb_append(sb, "function _subPut(a, i, v) {\n");
+    sb_append(sb, "    if (a !== null && typeof a === 'object' && !Array.isArray(a)) {\n");
+    sb_append(sb, "        a[i] = v;\n");
+    sb_append(sb, "        return;\n");
+    sb_append(sb, "    }\n");
     sb_append(sb, "    const n = a.length;\n");
     sb_append(sb, "    if (i < 0) i += n;\n");
     sb_append(sb, "    if (i < 0 || i >= n)\n");
@@ -2652,7 +2656,11 @@ char* codegen_typescript(ASTNode *ast, const char *source) {
     sb_append(sb, "            ? `string index ${idx} out of bounds`\n");
     sb_append(sb, "            : `array index ${idx} out of bounds [0, ${n})`);\n");
     sb_append(sb, "    return c[idx];\n}\n\n");
-    sb_append(sb, "function _subPut(a: any[], i: number, v: any): void {\n");
+    sb_append(sb, "function _subPut(a: any, i: any, v: any): void {\n");
+    sb_append(sb, "    if (a !== null && typeof a === 'object' && !Array.isArray(a)) {\n");
+    sb_append(sb, "        a[i] = v;\n");
+    sb_append(sb, "        return;\n");
+    sb_append(sb, "    }\n");
     sb_append(sb, "    const n: number = a.length;\n");
     sb_append(sb, "    let idx: number = i;\n");
     sb_append(sb, "    if (idx < 0) idx += n;\n");

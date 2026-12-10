@@ -3671,7 +3671,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "#ifdef _WIN32\n    FILE* pipe = _popen(cmd, \"r\");\n#else\n    FILE* pipe = popen(cmd, \"r\");\n#endif\n");
         sb_append(sb, "    if (!pipe) sub_die(\"exec: cannot run command\");\n");
         sb_append(sb, "    size_t cap = 4096, len = 0; char* out = (char*)malloc(cap);\n");
-        sb_append(sb, "    if (!out) { pclose(pipe); sub_die(\"exec: out of memory\"); }\n");
+        sb_append(sb, "#ifdef _WIN32\n    if (!out) { _pclose(pipe); sub_die(\"exec: out of memory\"); }\n#else\n    if (!out) { pclose(pipe); sub_die(\"exec: out of memory\"); }\n#endif\n");
         sb_append(sb, "    char buf[1024];\n");
         sb_append(sb, "    while (fgets(buf, sizeof(buf), pipe)) {\n");
         sb_append(sb, "        size_t n = strlen(buf);\n");

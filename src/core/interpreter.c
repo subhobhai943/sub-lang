@@ -3938,13 +3938,13 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             val_free(cv);
             size_t cap = 4096, len = 0;
             char *out = malloc(cap);
-            if (!out) runtime_error("exec: out of memory for command '%s'", command);
+            if (!out) runtime_error("exec: out of memory");
             char buf[1024];
             while (out && fgets(buf, sizeof(buf), pipe)) {
                 size_t n = strlen(buf);
                 if (n > SIZE_MAX - len - 1) {
                     free(out); out = NULL;
-                    runtime_error("exec: output too large for command '%s'", command);
+                    runtime_error("exec: output too large");
                     break;
                 }
                 while (len + n + 1 > cap) {

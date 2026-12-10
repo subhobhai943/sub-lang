@@ -357,6 +357,7 @@ void optimize_c_output(ASTNode *node);
 /* Multi-language transpilation */
 char* codegen_python(ASTNode *ast, const char *source);
 char* codegen_javascript(ASTNode *ast, const char *source);
+char* codegen_typescript(ASTNode *ast, const char *source);
 char* codegen_java(ASTNode *ast, const char *source);
 char* codegen_swift(ASTNode *ast, const char *source);
 char* codegen_kotlin(ASTNode *ast, const char *source);

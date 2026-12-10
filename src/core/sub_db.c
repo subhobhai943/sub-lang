@@ -84,6 +84,7 @@ static char *db_strndup(const char *s, size_t n) {
     return p;
 }
 
+#ifndef _WIN32
 static void db_copy_str(char *dst, size_t dst_cap, const char *src) {
     if (!dst || dst_cap == 0) return;
     if (!src) { dst[0] = '\0'; return; }
@@ -93,7 +94,6 @@ static void db_copy_str(char *dst, size_t dst_cap, const char *src) {
     dst[n] = '\0';
 }
 
-#ifndef _WIN32
 static int db_ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
     for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
@@ -575,7 +575,7 @@ static int sqlite_load_api(void) {
     }
 
 #define LOAD_SQLITE_SYM(field, sym) \
-    do { *(void **)(&g_sqlite.field) = db_dl_sym(h, sym); } while (0)
+    do { void *_db_p = db_dl_sym(h, sym); memcpy(&g_sqlite.field, &_db_p, sizeof(_db_p)); } while (0)
 
     LOAD_SQLITE_SYM(open_v2,           "sqlite3_open_v2");
     LOAD_SQLITE_SYM(close_v2,          "sqlite3_close_v2");

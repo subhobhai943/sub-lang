@@ -161,7 +161,8 @@ def main():
                 "}\n"
                 "void sub_bridge_free(char *p) { free(p); }\n"
             )
-        run(["gcc", "-shared", "-fPIC", "-O2", c_lib_src, "-o", c_lib_so], cwd=src_dir, env=env)
+        cc = os.environ.get("CC") or "gcc"
+        run([cc, "-shared", "-fPIC", "-O2", c_lib_src, "-o", c_lib_so], cwd=src_dir, env=env)
         run([SUB, "install", "-g", f"c:{c_lib_so}"], cwd=work_a, env=env)
 
         # Also place compiled cdylib in global rust cache to verify global rust: resolution
