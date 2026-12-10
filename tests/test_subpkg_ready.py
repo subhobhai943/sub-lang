@@ -236,6 +236,18 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
           "json parse/stringify/accessors in subc standalone binary",
           f"comp={comp.returncode} cerr={comp.stderr!r} rc={rc.returncode if rc else None} out={rc.stdout if rc else None!r}")
 
+    native_src = os.path.join(workdir, "test_json_native.sb")
+    native_bin = os.path.join(workdir, "test_json_native")
+    with open(native_src, "w", encoding="utf-8") as f:
+        f.write('import "json"\nlet items = json_parse_array("[1]")\nprintln(len(items))\n')
+    native = subprocess.run(
+        [SUBC, native_src, "--target", "aarch64-linux", "-o", native_bin],
+        cwd=ROOT, capture_output=True, text=True, timeout=60)
+    native_output = native.stdout + native.stderr
+    check(native.returncode != 0 and "JSON stdlib requires dynamic typing" in native_output,
+          "AArch64 native backend declines dynamically typed JSON stdlib",
+          f"rc={native.returncode} out={native_output!r}")
+
     bad_code = 'import "json"\nlet x = json_parse("{bad json")\nprintln(x)\n'
     bi = run_subi(bad_code, workdir)
     check(bi.returncode == 70 and "json" in (bi.stdout + bi.stderr).lower(),

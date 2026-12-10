@@ -2075,6 +2075,13 @@ int nir_lower_program(ASTNode *program, NirModule *m) {
     collect_decls(&L, program);
     collect_top_globals(&L, program);
 
+    if (fn_find(&L, "_json_parse_value") &&
+        fn_find(&L, "_json_parse_string") &&
+        fn_find(&L, "_json_parse_number") &&
+        fn_find(&L, "json_parse_array")) {
+        l_fail(&L, "JSON stdlib requires dynamic typing (C backend)");
+    }
+
     /* Create entry function `_sub_main` */
     m->entry_func = nir_add_func(m, "_sub_main", 0);
 
