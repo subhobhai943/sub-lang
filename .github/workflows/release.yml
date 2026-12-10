@@ -28,7 +28,7 @@ jobs:
       wix: ${{ steps.version.outputs.WIX_VERSION }}
       prerelease: ${{ steps.version.outputs.PRERELEASE }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: version
@@ -108,7 +108,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Setup build environment
         run: |
@@ -160,7 +160,7 @@ jobs:
           tar czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}/"
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sub-${{ matrix.platform }}-${{ matrix.arch }}
           path: sub-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
@@ -205,7 +205,7 @@ jobs:
     needs: verify
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build the tools
         run: |
@@ -231,7 +231,7 @@ jobs:
           test -f /usr/local/share/man/man1/subi.1
 
       - name: Upload the .pkg
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-pkg
           path: dist/*.pkg
@@ -248,7 +248,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build and package inside FreeBSD 14
         # vmactions mounts the workspace into the VM and syncs writes back,
@@ -293,7 +293,7 @@ jobs:
           PY
 
       - name: Upload the .pkg
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: freebsd-pkg
           path: dist/*.pkg
@@ -310,7 +310,7 @@ jobs:
           tar czf sub-freebsd-x86_64.tar.gz sub-freebsd-x86_64/
 
       - name: Upload the freebsd archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sub-freebsd-x86_64
           path: sub-freebsd-x86_64.tar.gz
@@ -328,12 +328,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: ./artifacts
 
@@ -443,7 +443,7 @@ jobs:
           cat release_notes.md
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify.outputs.version }}
           name: SUB Language ${{ needs.verify.outputs.version }}

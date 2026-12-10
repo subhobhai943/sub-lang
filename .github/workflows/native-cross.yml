@@ -17,7 +17,7 @@ jobs:
     name: AArch64 Linux under qemu (no C compiler)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install qemu-user
         run: sudo apt-get update && sudo apt-get install -y qemu-user
       - name: Build
@@ -44,7 +44,7 @@ jobs:
     name: All 6 CPU arches + Windows PE32+ & Android ELF (zero GCC/NDK)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build
         run: make -j"$(nproc)"
       - name: Standalone .S assembly kernels & baseline portability audit
@@ -58,7 +58,7 @@ jobs:
     name: x86-64 native still toolchain-free
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: make -j"$(nproc)"
       - run: python3 tests/native_backend.py
 
@@ -66,7 +66,7 @@ jobs:
     name: AArch64 on a real arm64 runner
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: make -j"$(nproc)"
       - name: subc auto-selects AArch64 on this host
         run: |
