@@ -1,8 +1,8 @@
 {
   "name": "sub-language-support",
   "displayName": "SUB Language Support",
-  "description": "Syntax highlighting and language support for SUB Programming Language",
-  "version": "1.1.0",
+  "description": "Rich VS Code language support for SUB: syntax highlighting, IntelliSense, hover docs, signature help, diagnostics, formatting, native cross-compilation, and multi-language transpilation.",
+  "version": "1.2.0",
   "publisher": "gurvex6811",
   "icon": "images/icon.png",
   "repository": {
@@ -13,7 +13,10 @@
     "vscode": "^1.80.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Snippets",
+    "Formatters",
+    "Linters"
   ],
   "keywords": [
     "sub",
@@ -21,8 +24,14 @@
     "sub-lang",
     "multi-language",
     "compiler",
-    "syntax"
+    "transpiler",
+    "syntax",
+    "intellisense"
   ],
+  "activationEvents": [
+    "onLanguage:sub"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -55,10 +64,149 @@
         "language": "sub",
         "path": "./snippets/sub.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "sub.runFile",
+        "title": "Run SUB File",
+        "category": "SUB",
+        "icon": "$(play)"
+      },
+      {
+        "command": "sub.compileNative",
+        "title": "Compile to Native Binary (Zero GCC)",
+        "category": "SUB",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "sub.compileCrossTarget",
+        "title": "Cross-Compile Native Target...",
+        "category": "SUB"
+      },
+      {
+        "command": "sub.transpile",
+        "title": "Transpile to Target Language...",
+        "category": "SUB"
+      },
+      {
+        "command": "sub.openRepl",
+        "title": "Open Interactive REPL",
+        "category": "SUB"
+      },
+      {
+        "command": "sub.listPackages",
+        "title": "List Installed Packages",
+        "category": "SUB"
+      },
+      {
+        "command": "sub.checkFile",
+        "title": "Check File Diagnostics",
+        "category": "SUB"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "sub.runFile",
+          "when": "editorLangId == sub",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "sub.runFile",
+          "when": "editorLangId == sub",
+          "group": "1_modification"
+        },
+        {
+          "command": "sub.compileNative",
+          "when": "editorLangId == sub",
+          "group": "1_modification"
+        },
+        {
+          "command": "sub.transpile",
+          "when": "editorLangId == sub",
+          "group": "1_modification"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "sub.runFile",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "editorTextFocus && editorLangId == sub"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "sub",
+        "required": ["command", "file"],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": ["run", "compile", "transpile"],
+            "description": "SUB tool operation to execute"
+          },
+          "file": {
+            "type": "string",
+            "description": "Path to the SUB (.sb) input file"
+          },
+          "target": {
+            "type": "string",
+            "description": "Optional cross-compile or transpile target"
+          },
+          "output": {
+            "type": "string",
+            "description": "Optional output file path"
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "title": "SUB Language",
+      "properties": {
+        "sub.subPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the `sub` compiler/transpiler executable (auto-detected from workspace or PATH when empty)."
+        },
+        "sub.subcPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the `subc` native compiler executable."
+        },
+        "sub.subiPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the `subi` interpreter executable."
+        },
+        "sub.diagnostics.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live compiler diagnostics (syntax, semantic, and deprecation warnings)."
+        },
+        "sub.diagnostics.runOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run debounced diagnostics while typing (disable to check only on save)."
+        },
+        "sub.format.indentSize": {
+          "type": "number",
+          "default": 4,
+          "description": "Number of spaces per indentation level when formatting SUB files."
+        },
+        "sub.transpile.openOutput": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open transpiled output side-by-side after running `SUB: Transpile to Target Language...`."
+        }
+      }
+    }
   },
   "scripts": {
-    "package": "vsce package"
+    "test": "node --test test/extension.test.js",
+    "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/vscode": "^1.80.0"

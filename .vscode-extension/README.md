@@ -1,133 +1,53 @@
 # SUB Language Support for VS Code
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/subhobhai943/sub-lang)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](https://github.com/subhobhai943/sub-lang)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/subhobhai943/sub-lang/blob/main/LICENSE)
 
-Official VS Code extension providing syntax highlighting and language support for the SUB Programming Language.
+Official Visual Studio Code extension for the **SUB Programming Language** (`.sb`, `.sub`).
 
 ## Features
 
-### ✨ Syntax Highlighting
+### Syntax Highlighting & Editor Experience
+- Full TextMate grammar mirroring `src/core/lexer.c` (59 keywords, types, classes, `#embed` directives, hex/binary/octal/scientific numbers, bitwise/ternary operators, and 80+ builtins)
+- Line (`#`, `//`) and block (`/* ... */`) comments, auto-closing pairs, smart indentation, and code folding
+- Canonical SUB snippets (`let`, `const`, `fn`, `fnt`, `switch`, `try`, `tx`, `class`, `import`, `httpserver`, `httpsserver`, `sqlite`, `postgres`, `embedcss`, `subtest`)
 
-- **Keywords**: `var`, `function`, `if`, `for`, `while`, `end`, etc.
-- **Strings**: Double and single-quoted strings with escape sequences
-- **Numbers**: Integers, floats, hex, binary, and octal
-- **Comments**: Line comments starting with `#`
-- **Operators**: Arithmetic, comparison, logical, and assignment
-- **Functions**: Function declarations and calls
-- **Variables**: Variable declarations and usage
+### IntelliSense & Navigation
+- **Auto-completion**: keywords, 80+ builtins (Core, Math, String, FS/OS, JSON/Crypto, Reversible State, HTTP/TCP, TLS/HTTPS, SQLite/PostgreSQL, Native FFI), all 29 stdlib module names inside `import "..."`, polyglot bridge prefixes (`python:`, `js:`, `rust:`, `c:`), and user-defined symbols
+- **Hover documentation**: inline signatures and descriptions for builtins, keywords, stdlib imports, and doc-comments on your own functions/classes
+- **Signature help**: active parameter hints when typing `func(...)`
+- **Outline & Go to Definition**: navigate functions, classes, methods, constants, variables, and jump directly to local `.sb` or `stdlib/*.sb` imports
+- **Document Formatting** (`Shift+Alt+F`): clean brace-aware SUB formatter that preserves strings, comments, and `#embed` blocks
+- **Real-time Diagnostics & Quick Fixes**: live syntax, semantic, and deprecated-keyword warnings from `sub` with one-click Quick Fixes (`var` -> `let`, `function`/`def` -> `fn`, `nil` -> `null`)
 
-### 📝 Code Snippets
+### One-Click Run, Native Compilation & Transpilation
+- **Run SUB File** (`Ctrl+Alt+R` / editor play button): executes the active file with `subi`
+- **Compile to Native Binary (Zero GCC)**: compiles directly with `subc --native`
+- **Cross-Compile Native Target...**: compile standalone binaries for 11 targets (Linux x86-64/ARM64/ARM32/RISC-V/x86, Windows x86-64 `.exe`, Android 16KB ELF)
+- **Transpile to Target Language...**: transpile to 16 targets (`python`, `javascript`, `typescript`, `c`, `cpp`, `rust`, `go`, `java`, `kotlin`, `swift`, `ruby`, `assembly`, `css`, `web`, `android`, `ios`) and preview output side-by-side
+- **Interactive REPL**, **Package Listing**, and **`type: "sub"` VS Code Tasks**
 
-Quick snippets for common SUB constructs:
+## Settings
 
-- `var` - Variable declaration
-- `func` - Function declaration
-- `if` - If statement
-- `ifelse` - If-else statement
-- `ifelif` - If-elif-else statement
-- `for` - For loop
-- `while` - While loop
-- `print` - Print statement
-- `input` - Input statement
-- `class` - Class declaration
-- `import` - Import statement
-- `return` - Return statement
-- `break` - Break statement
-- `continue` - Continue statement
+| Setting | Default | Description |
+| --- | --- | --- |
+| `sub.subPath` | `""` | Custom path to `sub` (auto-detected from workspace or `PATH`) |
+| `sub.subcPath` | `""` | Custom path to `subc` |
+| `sub.subiPath` | `""` | Custom path to `subi` |
+| `sub.diagnostics.enable` | `true` | Enable live compiler diagnostics |
+| `sub.diagnostics.runOnType` | `true` | Run debounced diagnostics while typing |
+| `sub.format.indentSize` | `4` | Spaces per indentation level |
+| `sub.transpile.openOutput` | `true` | Open transpiled output side-by-side |
 
-### 🛠️ Editor Features
-
-- **Auto-closing pairs**: Brackets, quotes, and parentheses
-- **Bracket matching**: Matching pairs are highlighted
-- **Code folding**: Fold functions, loops, and conditionals
-- **Smart indentation**: Auto-indent based on SUB syntax
-- **Comment toggling**: Toggle line comments with `Ctrl+/`
-
-## Supported File Extensions
-
-- `.sb` - Standard SUB files
-- `.sub` - Alternative SUB files
-
-## Installation
-
-### From VSIX (Manual Installation)
-
-1. Download the latest `.vsix` file from [releases](https://github.com/subhobhai943/sub-lang/releases)
-2. Open VS Code
-3. Go to Extensions (`Ctrl+Shift+X`)
-4. Click the `...` menu at the top
-5. Select "Install from VSIX..."
-6. Choose the downloaded `.vsix` file
-
-### From Source
+## Build & Test Locally
 
 ```bash
 cd .vscode-extension
-npm install
-npm install -g vsce
-vsce package
-code --install-extension sub-language-support-1.1.0.vsix
+npm test
+npx @vscode/vsce package --no-dependencies
+code --install-extension sub-language-support-1.2.0.vsix
 ```
-
-## Usage
-
-1. Open any `.sb` or `.sub` file
-2. Syntax highlighting will be applied automatically
-3. Use snippets by typing the prefix and pressing `Tab`
-4. Enjoy coding in SUB! 🚀
-
-## Example
-
-```coffee
-# Hello World in SUB
-var greeting = "Hello, World!"
-
-function greet(name) {
-    print("Hello, " + name + "!")
-}
-
-greet("Developer")
-
-# For loop example
-for i in range(5) {
-    print(i)
-}
-```
-
-## About SUB Language
-
-SUB is a multi-language compiler that allows you to write code once and compile to multiple languages:
-
-- Python 🐍
-- JavaScript 💛
-- Java ☕
-- C 🔧
-- C++ ⚡
-- Swift 🍎
-- Kotlin 🎯
-- Go 🔵
-- Ruby 🔴
-
-## Links
-
-- [GitHub Repository](https://github.com/subhobhai943/sub-lang)
-- [Documentation](https://github.com/subhobhai943/sub-lang/blob/main/README.md)
-- [Contribution Guide](https://github.com/subhobhai943/sub-lang/blob/main/table.md)
-- [Language Specification](https://github.com/subhobhai943/sub-lang/blob/main/LANGUAGE_SPEC.md)
-
-## Contributing
-
-Contributions are welcome! Please see our [contribution guide](https://github.com/subhobhai943/sub-lang/blob/main/table.md).
 
 ## License
 
-MIT License - see [LICENSE](https://github.com/subhobhai943/sub-lang/blob/main/LICENSE) for details.
-
-## Support
-
-For issues and feature requests, please visit our [GitHub Issues](https://github.com/subhobhai943/sub-lang/issues).
-
----
-
-**Made with ❤️ for the SUB Language community**
+MIT License — see [LICENSE](LICENSE).

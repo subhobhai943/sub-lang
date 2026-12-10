@@ -97,23 +97,35 @@ jobs:
       - name: Check TextMate grammar matches lexer keywords
         run: python3 tests/grammar_keywords.py
 
+      - name: Build SUB tools for live diagnostics integration test
+        run: make -j"$(nproc)" all
+
+      - name: Run VS Code extension unit & integration tests
+        working-directory: .vscode-extension
+        run: node --test test/extension.test.js
+
       - name: Package .vsix with @vscode/vsce
         working-directory: .vscode-extension
         run: |
           npx --yes @vscode/vsce package --no-dependencies --out ../sub-language-support.vsix
           ls -lh ../sub-language-support.vsix
-          # Verify the VSIX is a valid ZIP containing extension/package.json and grammar
+          # Verify the VSIX is a valid ZIP containing extension.js, lib/, package.json, and grammar
           python3 - <<'PY'
           import zipfile
           with zipfile.ZipFile("../sub-language-support.vsix") as zf:
               names = set(zf.namelist())
               for req in (
                   "extension/package.json",
+                  "extension/extension.js",
+                  "extension/lib/languageData.js",
+                  "extension/lib/parser.js",
+                  "extension/lib/diagnostics.js",
                   "extension/syntaxes/sub.tmLanguage.json",
                   "extension/snippets/sub.json",
                   "extension/language-configuration.json",
               ):
                   assert req in names, f"VSIX missing {req}"
+              assert not any(n.startswith("extension/test/") for n in names), "VSIX should exclude test/"
               print(f"VSIX archive verified ({len(names)} entries)")
           PY
 

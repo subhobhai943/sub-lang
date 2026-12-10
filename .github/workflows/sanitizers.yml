@@ -152,7 +152,7 @@ jobs:
                           crashes.append((cmd, idx, r.returncode, r.stderr.decode("utf-8", "replace")[:400]))
                   for t in targets:
                       outp = os.path.join(td, f"t_{idx}_{t}")
-                      r = subprocess.run(["./sub", sb, t, "-o", outp], capture_output=True, timeout=10)
+                      r = subprocess.run(["./sub", sb, t, outp], capture_output=True, timeout=10)
                       if r.returncode < 0 or b"ERROR: AddressSanitizer" in r.stderr or b"runtime error:" in r.stderr:
                           crashes.append((["./sub", t], idx, r.returncode, r.stderr.decode("utf-8", "replace")[:400]))
 

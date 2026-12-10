@@ -1,6 +1,7 @@
 {
   "comments": {
-    "lineComment": "#"
+    "lineComment": "#",
+    "blockComment": ["/*", "*/"]
   },
   "brackets": [
     ["(", ")"],
@@ -11,8 +12,9 @@
     { "open": "(", "close": ")" },
     { "open": "[", "close": "]" },
     { "open": "{", "close": "}" },
-    { "open": "\"", "close": "\"", "notIn": ["string"] },
-    { "open": "'", "close": "'", "notIn": ["string"] }
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "/*", "close": " */", "notIn": ["string"] }
   ],
   "surroundingPairs": [
     ["(", ")"],
@@ -23,13 +25,28 @@
   ],
   "folding": {
     "markers": {
-      "start": "^\\s*\\b(function|if|for|while|class)\\b.*\\{?\\s*$",
-      "end": "^\\s*(\\}|end)\\s*$"
+      "start": "^\\s*(?:\\b(?:fn|function|def|if|elif|else|for|while|do|switch|match|try|catch|finally|tx|class)\\b.*\\{?|#embed\\b.*)\\s*$",
+      "end": "^\\s*(\\}|end|#endembed)\\s*$"
     }
   },
   "wordPattern": "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)",
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*\\b(function|if|elif|else|for|while|class)\\b.*$",
-    "decreaseIndentPattern": "^\\s*(\\}|end|elif\\b|else\\b)"
-  }
+    "increaseIndentPattern": "^\\s*(?:.*\\{\\s*(?:#.*|//.*)?$|\\b(?:fn|function|def|if|elif|else|for|while|do|switch|match|try|catch|finally|tx|class)\\b[^}]*)$",
+    "decreaseIndentPattern": "^\\s*(?:\\}|end\\b|elif\\b|else\\b|catch\\b|finally\\b)"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*/\\*\\*(?!/)([^\\*]|\\*(?!/))*$",
+      "afterText": "^\\s*\\*/$",
+      "action": { "indent": "indentOutdent", "appendText": " * " }
+    },
+    {
+      "beforeText": "^\\s*/\\*\\*(?!/)([^\\*]|\\*(?!/))*$",
+      "action": { "indent": "none", "appendText": " * " }
+    },
+    {
+      "beforeText": "^(\\t|(\\ \\ ))*\\ \\*(\\ ([^\\*]|\\*(?!/))*)?$",
+      "action": { "indent": "none", "appendText": "* " }
+    }
+  ]
 }

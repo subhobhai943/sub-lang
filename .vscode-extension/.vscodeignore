@@ -1,7 +1,9 @@
 .vscode/**
 .vscode-test/**
 node_modules/**
+test/**
 *.map
+*.vsix
 .gitignore
 SETUP.md
 images/icon_source.jpg
