@@ -167,9 +167,9 @@ static const TargetDescriptor* lookup_target(const char *name) {
         {"kt",         TARGET_KIND_LANGUAGE, 0, ".kt",    "kotlinc output.kt -include-runtime -d output.jar && java -jar output.jar"},
         {"ruby",       TARGET_KIND_LANGUAGE, 0, ".rb",    "ruby output.rb"},
         {"rb",         TARGET_KIND_LANGUAGE, 0, ".rb",    "ruby output.rb"},
-        {"assembly",   TARGET_KIND_LANGUAGE, 0, ".asm",   "nasm -f elf64 output.asm && ld output.o -o program && ./program"},
-        {"asm",        TARGET_KIND_LANGUAGE, 0, ".asm",   "nasm -f elf64 output.asm && ld output.o -o program && ./program"},
-        {"css",        TARGET_KIND_LANGUAGE, 0, ".css",   "(open in browser)"},
+        {"assembly",   TARGET_KIND_LANGUAGE, 0, ".s",     "gcc output.s -o output -lm && ./output"},
+        {"asm",        TARGET_KIND_LANGUAGE, 0, ".s",     "gcc output.s -o output -lm && ./output"},
+        {"css",        TARGET_KIND_LANGUAGE, 0, ".css",   "(link in HTML or open in browser)"},
     };
 
     static const int target_count = sizeof(targets) / sizeof(targets[0]);
@@ -452,8 +452,10 @@ int main(int argc, char *argv[]) {
     get_output_basename(input_file, base_name, sizeof(base_name));
     if (argc > 3) {
         snprintf(output_file, sizeof(output_file), "%s", argv[3]);
-    } else if (target->kind == TARGET_KIND_LANGUAGE &&
-        strcasecmp(target_str, "java") == 0) {
+    } else if ((target->kind == TARGET_KIND_LANGUAGE &&
+                strcasecmp(target_str, "java") == 0) ||
+               (target->kind == TARGET_KIND_PLATFORM &&
+                target->platform == PLATFORM_ANDROID)) {
         snprintf(output_file, sizeof(output_file), "SubProgram%s", target->extension);
     } else {
         snprintf(output_file, sizeof(output_file), "%s%s", base_name, target->extension);

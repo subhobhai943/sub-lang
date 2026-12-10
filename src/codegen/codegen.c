@@ -4612,243 +4612,77 @@ static char* generate_c_code(ASTNode *ast) {
 }
 
 /* Platform-specific code generation */
+extern char* codegen_javascript(ASTNode *ast, const char *source);
+extern char* codegen_css(ASTNode *ast, const char *source);
+extern char* codegen_java(ASTNode *ast, const char *source);
+extern char* codegen_swift(ASTNode *ast, const char *source);
 
-static char* generate_android(ASTNode *ast UNUSED) {
-    StringBuilder *sb = sb_create();
-    if (!sb) return NULL;
-    
-    sb_append(sb, "// Android Java Code Generated from SUB Language\n");
-    sb_append(sb, "package com.sublang.app;\n\n");
-    sb_append(sb, "import android.app.Activity;\n");
-    sb_append(sb, "import android.os.Bundle;\n");
-    sb_append(sb, "import android.widget.TextView;\n\n");
-    
-    sb_append(sb, "public class MainActivity extends Activity {\n");
-    sb_append(sb, "    @Override\n");
-    sb_append(sb, "    protected void onCreate(Bundle savedInstanceState) {\n");
-    sb_append(sb, "        super.onCreate(savedInstanceState);\n");
-    sb_append(sb, "        TextView tv = new TextView(this);\n");
-    sb_append(sb, "        tv.setText(\"SUB Language App\");\n");
-    sb_append(sb, "        setContentView(tv);\n");
-    
-    // TODO: Process AST for Android-specific UI elements
-    
-    sb_append(sb, "    }\n");
-    sb_append(sb, "}\n");
-    
-    return sb_to_string(sb);
+static char* generate_android(ASTNode *ast) {
+    infer_function_signatures(ast);
+    return codegen_java(ast, "");
 }
 
-static char* generate_ios(ASTNode *ast UNUSED) {
-    StringBuilder *sb = sb_create();
-    if (!sb) return NULL;
-    
-    sb_append(sb, "// iOS Swift Code Generated from SUB Language\n");
-    sb_append(sb, "import UIKit\n\n");
-    
-    sb_append(sb, "class ViewController: UIViewController {\n");
-    sb_append(sb, "    override func viewDidLoad() {\n");
-    sb_append(sb, "        super.viewDidLoad()\n");
-    sb_append(sb, "        let label = UILabel()\n");
-    sb_append(sb, "        label.text = \"SUB Language App\"\n");
-    sb_append(sb, "        view.addSubview(label)\n");
-    
-    // TODO: Process AST for iOS-specific UI elements
-    
-    sb_append(sb, "    }\n");
-    sb_append(sb, "}\n");
-    
-    return sb_to_string(sb);
-}
-
-/* Helper: generate JavaScript expression from AST node */
-static void generate_js_expression(StringBuilder *sb, ASTNode *node) {
-    if (!node) return;
-    switch (node->type) {
-        case AST_LITERAL:
-            if (node->data_type == TYPE_STRING) {
-                sb_append(sb, "\"%s\"", node->value ? node->value : "");
-            } else {
-                sb_append(sb, "%s", node->value ? node->value : "0");
-            }
-            break;
-        case AST_IDENTIFIER:
-            sb_append(sb, "%s", node->value ? node->value : "x");
-            break;
-        case AST_BINARY_EXPR:
-            sb_append(sb, "(");
-            generate_js_expression(sb, node->left);
-            sb_append(sb, " %s ", node->value ? node->value : "+");
-            generate_js_expression(sb, node->right);
-            sb_append(sb, ")");
-            break;
-        case AST_CALL_EXPR:
-            if (is_print_builtin(node->value)) {
-                sb_append(sb, "console.log(");
-                if (node->child_count > 0) generate_js_expression(sb, node->children[0]);
-                sb_append(sb, ")");
-            } else {
-                sb_append(sb, "%s(", node->value ? node->value : "func");
-                for (int i = 0; i < node->child_count; i++) {
-                    if (i > 0) sb_append(sb, ", ");
-                    generate_js_expression(sb, node->children[i]);
-                }
-                sb_append(sb, ")");
-            }
-            break;
-        default:
-            break;
-    }
-}
-
-/* Helper: generate JavaScript statement from AST node */
-static void generate_js_node(StringBuilder *sb, ASTNode *node, int indent) {
-    if (!node) return;
-    switch (node->type) {
-        case AST_PROGRAM:
-        case AST_BLOCK:
-            for (ASTNode *stmt = block_first(node); stmt != NULL; stmt = stmt->next) {
-                generate_js_node(sb, stmt, indent);
-            }
-            break;
-        case AST_VAR_DECL:
-            indent_code(sb, indent);
-            sb_append(sb, "let %s", node->value ? node->value : "x");
-            if (node->right) {
-                sb_append(sb, " = ");
-                generate_js_expression(sb, node->right);
-            }
-            sb_append(sb, ";\n");
-            break;
-        case AST_CONST_DECL:
-            indent_code(sb, indent);
-            sb_append(sb, "const %s = ", node->value ? node->value : "x");
-            generate_js_expression(sb, node->right);
-            sb_append(sb, ";\n");
-            break;
-        case AST_CALL_EXPR:
-            indent_code(sb, indent);
-            generate_js_expression(sb, node);
-            sb_append(sb, ";\n");
-            break;
-        case AST_ASSIGN_STMT:
-            indent_code(sb, indent);
-            generate_js_expression(sb, node->left);
-            sb_append(sb, " = ");
-            generate_js_expression(sb, node->right);
-            sb_append(sb, ";\n");
-            break;
-        case AST_FUNCTION_DECL:
-            indent_code(sb, indent);
-            sb_append(sb, "function %s(", node->value ? node->value : "func");
-            for (int i = 0; i < node->child_count; i++) {
-                if (i > 0) sb_append(sb, ", ");
-                sb_append(sb, "%s", node->children[i]->value ? node->children[i]->value : "arg");
-            }
-            sb_append(sb, ") {\n");
-            if (node->body) generate_js_node(sb, node->body, indent + 1);
-            indent_code(sb, indent);
-            sb_append(sb, "}\n");
-            break;
-        case AST_IF_STMT:
-            indent_code(sb, indent);
-            sb_append(sb, "if (");
-            generate_js_expression(sb, node->condition);
-            sb_append(sb, ") {\n");
-            generate_js_node(sb, node->body, indent + 1);
-            indent_code(sb, indent);
-            if (node->right) {
-                if (node->right->type == AST_IF_STMT) {
-                    sb_append(sb, "} else ");
-                    generate_js_node(sb, node->right, indent);
-                } else {
-                    sb_append(sb, "} else {\n");
-                    generate_js_node(sb, node->right, indent + 1);
-                    indent_code(sb, indent);
-                    sb_append(sb, "}\n");
-                }
-            } else {
-                sb_append(sb, "}\n");
-            }
-            break;
-        case AST_FOR_STMT: {
-            indent_code(sb, indent);
-            const char *var = node->value ? node->value : "i";
-            if (node->children && node->child_count > 0 && node->children[0]->type == AST_RANGE_EXPR) {
-                ASTNode *range = node->children[0];
-                sb_append(sb, "for (let %s = ", var);
-                if (range->right) {
-                    if (range->left) generate_js_expression(sb, range->left);
-                    else sb_append(sb, "0");
-                    sb_append(sb, "; %s < ", var);
-                    generate_js_expression(sb, range->right);
-                } else if (range->left) {
-                    sb_append(sb, "0; %s < ", var);
-                    generate_js_expression(sb, range->left);
-                } else {
-                    sb_append(sb, "0; %s < 10", var);
-                }
-                sb_append(sb, "; %s++) {\n", var);
-            } else {
-                sb_append(sb, "for (let %s = 0; %s < 10; %s++) {\n", var, var, var);
-            }
-            generate_js_node(sb, node->body, indent + 1);
-            indent_code(sb, indent);
-            sb_append(sb, "}\n");
-            break;
-        }
-        case AST_WHILE_STMT:
-            indent_code(sb, indent);
-            sb_append(sb, "while (");
-            generate_js_expression(sb, node->condition);
-            sb_append(sb, ") {\n");
-            generate_js_node(sb, node->body, indent + 1);
-            indent_code(sb, indent);
-            sb_append(sb, "}\n");
-            break;
-        case AST_RETURN_STMT:
-            indent_code(sb, indent);
-            sb_append(sb, "return");
-            if (node->right) {
-                sb_append(sb, " ");
-                generate_js_expression(sb, node->right);
-            }
-            sb_append(sb, ";\n");
-            break;
-        default:
-            for (int i = 0; i < node->child_count; i++) {
-                generate_js_node(sb, node->children[i], indent);
-            }
-            break;
-    }
+static char* generate_ios(ASTNode *ast) {
+    infer_function_signatures(ast);
+    return codegen_swift(ast, "");
 }
 
 static char* generate_web(ASTNode *ast) {
+    infer_function_signatures(ast);
+    char *js_code = codegen_javascript(ast, "");
+    if (!js_code) return NULL;
+    char *css_code = codegen_css(ast, "");
+
     StringBuilder *sb = sb_create();
-    if (!sb) return NULL;
-    
+    if (!sb) {
+        free(js_code);
+        free(css_code);
+        return NULL;
+    }
+
     sb_append(sb, "<!DOCTYPE html>\n");
-    sb_append(sb, "<html>\n<head>\n");
+    sb_append(sb, "<html lang=\"en\">\n<head>\n");
+    sb_append(sb, "    <meta charset=\"UTF-8\">\n");
+    sb_append(sb, "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     sb_append(sb, "    <title>SUB Language App</title>\n");
     sb_append(sb, "    <style>\n");
-    sb_append(sb, "        body { font-family: Arial, sans-serif; margin: 20px; padding: 20px; }\n");
-    sb_append(sb, "        #output { background: #1a1a2e; color: #e0e0e0; padding: 20px; border-radius: 8px; font-family: monospace; white-space: pre-wrap; }\n");
+    if (css_code) {
+        sb_append(sb, "%s\n", css_code);
+        free(css_code);
+    }
+    sb_append(sb, "#output {\n");
+    sb_append(sb, "    background: #1a1a2e;\n");
+    sb_append(sb, "    color: #e0e0e0;\n");
+    sb_append(sb, "    padding: 20px;\n");
+    sb_append(sb, "    border-radius: 8px;\n");
+    sb_append(sb, "    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n");
+    sb_append(sb, "    white-space: pre-wrap;\n");
+    sb_append(sb, "    margin-top: 16px;\n");
+    sb_append(sb, "}\n");
     sb_append(sb, "    </style>\n");
     sb_append(sb, "</head>\n<body>\n");
     sb_append(sb, "    <h1>SUB Language Application</h1>\n");
-    sb_append(sb, "    <div id='output'></div>\n");
+    sb_append(sb, "    <pre id=\"output\"></pre>\n");
     sb_append(sb, "    <script>\n");
-    sb_append(sb, "    // Generated from SUB Language Compiler\n");
-    sb_append(sb, "    const _out = document.getElementById('output');\n");
+    sb_append(sb, "    const _out = (typeof document !== 'undefined') ? document.getElementById('output') : null;\n");
     sb_append(sb, "    const _origLog = console.log;\n");
-    sb_append(sb, "    console.log = function(...args) { _out.textContent += args.join(' ') + '\\n'; _origLog.apply(console, args); };\n\n");
-    
-    /* Generate JavaScript from AST */
-    generate_js_node(sb, ast, 1);
-    
+    sb_append(sb, "    const _origErr = console.error;\n");
+    sb_append(sb, "    console.log = function(...args) {\n");
+    sb_append(sb, "        if (_out) _out.textContent += args.join(' ') + '\\n';\n");
+    sb_append(sb, "        _origLog.apply(console, args);\n");
+    sb_append(sb, "    };\n");
+    sb_append(sb, "    console.error = function(...args) {\n");
+    sb_append(sb, "        if (_out) _out.textContent += args.join(' ') + '\\n';\n");
+    sb_append(sb, "        _origErr.apply(console, args);\n");
+    sb_append(sb, "    };\n");
+    sb_append(sb, "    if (typeof process === 'undefined') {\n");
+    sb_append(sb, "        globalThis.process = { exit(code) { throw new Error('SUB exited with code ' + code); } };\n");
+    sb_append(sb, "    }\n\n");
+    sb_append(sb, "%s\n", js_code);
     sb_append(sb, "    </script>\n");
     sb_append(sb, "</body>\n</html>\n");
-    
+
+    free(js_code);
     return sb_to_string(sb);
 }
 

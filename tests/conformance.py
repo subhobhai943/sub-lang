@@ -65,19 +65,49 @@ def have(tool):
 NATIVE = "native"
 NATIVE_C = "native-c"
 
+def _node_strips_types():
+    if not shutil.which("node"):
+        return False
+    try:
+        p = subprocess.run(
+            ["node", "--experimental-strip-types", "-e", "const x: number = 1;"],
+            capture_output=True, text=True, timeout=5
+        )
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _is_x64_linux():
+    return (platform.system() == "Linux" and
+            platform.machine().lower() in ("x86_64", "amd64"))
+
+
+_TS_SPEC = (
+    dict(ext="ts", need="tsc",
+         build=[["tsc", "--target", "es2022", "--module", "commonjs", "{src}"]],
+         run=["node", "{stem}.js"])
+    if shutil.which("tsc")
+    else dict(ext="ts", need=("node" if _node_strips_types() else "tsc"),
+              build=[],
+              run=["node", "--experimental-strip-types", "{src}"])
+)
+
 TARGETS = {
     NATIVE:       dict(ext=None,    need=None,      build=[], run=[]),
     NATIVE_C:     dict(ext=None,    need="gcc",     build=[], run=[]),
     "python":     dict(ext="py",    need="python3", build=[], run=["python3", "{src}"]),
     "javascript": dict(ext="js",    need="node",    build=[], run=["node", "{src}"]),
-    "typescript": dict(ext="ts",    need="tsc",     build=[["tsc", "{src}"]],
-                       run=["node", "{src}.js"]),
+    "typescript": _TS_SPEC,
     "ruby":       dict(ext="rb",    need="ruby",    build=[], run=["ruby", "{src}"]),
     "c":          dict(ext="c",     need="gcc",
                        build=[["gcc", "-o", "{exe}", "{src}", "-lm"]],
                        run=["{exe}"]),
     "cpp":        dict(ext="cpp",   need="g++",
                        build=[["g++", "-std=c++17", "-o", "{exe}", "{src}"]],
+                       run=["{exe}"]),
+    "assembly":   dict(ext="s",     need=("gcc" if _is_x64_linux() else "__x64_linux_only__"),
+                       build=[["gcc", "-o", "{exe}", "{src}", "-lm"]],
                        run=["{exe}"]),
     "rust":       dict(ext="rs",    need="rustc",
                        build=[["rustc", "-A", "warnings", "-o", "{exe}", "{src}"]],
@@ -192,15 +222,16 @@ def check(case, target, spec, workdir):
     if not os.path.exists(os.path.join(workdir, src)):
         return "fail", "expected generated file %s, none produced" % src
 
+    stem = os.path.splitext(src)[0]
     exe = os.path.join(workdir, "%s_%s_bin" % (name, target))
     limit = spec.get("timeout", TIMEOUT)
     for step in spec["build"]:
-        argv = [a.format(src=src, exe=exe) for a in step]
+        argv = [a.format(src=src, stem=stem, exe=exe) for a in step]
         rc, out, err = run(argv, workdir, limit)
         if rc != 0:
             return "fail", "build failed: %s" % first_errors(err or out)
 
-    argv = [a.format(src=src, exe=exe + EXE if a == "{exe}" else exe)
+    argv = [a.format(src=src, stem=stem, exe=exe + EXE if a == "{exe}" else exe)
             for a in spec["run"]]
     rc, got, err = run(argv, workdir, limit)
     return compare(got, rc, want, want_rc, err)

@@ -694,35 +694,35 @@ annotation is never overridden by inference.
 | **Ruby** | `./sub file.sb ruby` | `file.rb` | ✅ executed in CI |
 | **Kotlin** | `./sub file.sb kotlin` | `file.kt` | ✅ executed in CI |
 | **Swift** | `./sub file.sb swift` | `file.swift` | ✅ executed in CI |
-| **TypeScript** | `./sub file.sb ts` | `file.ts` | ⚠️ shares the JS backend |
-| **Assembly (x86-64)** | `./sub file.sb asm` | `file.asm` | ⚠️ incomplete - see below |
-| **CSS** | `./sub file.sb css` | `file.css` | ⚠️ UI declarations only |
+| **TypeScript** | `./sub file.sb ts` | `file.ts` | ✅ executed in CI |
+| **Assembly (x86-64)** | `./sub file.sb asm` | `file.s` | ✅ executed in CI (x86-64 Linux) |
+| **CSS** | `./sub file.sb css` | `file.css` | ✅ verified stylesheet output |
 
 "Executed in CI" means the conformance suite compiles and runs the generated
-code and diffs its output against the interpreter, on every push. Ten of the
-thirteen targets are covered that way; the remaining three are generated but
-never run, and the notes below say what that costs.
+code and diffs its output against the interpreter, on every push. Twelve of the
+thirteen language targets execute that way (including TypeScript and x86-64
+Assembly), and CSS is verified for valid stylesheet structure, tokens, nesting,
+and crash-safety across all test programs.
 
-Kotlin and Swift were on the second list until recently, and the first run of
-each found faults that had been there all along - Kotlin's `round()` broke
-ties the wrong way and neither backend emitted anything at all for an array
-literal. Reviewing generated code is not the same as running it.
+Java (and the `android` platform target) is the one target whose filename is
+fixed rather than derived: the public class is named `SubProgram`, so the file
+is written as `SubProgram.java`.
 
-Java is the one target whose filename is fixed rather than derived: the class
-must be named `SubProgram`, so the file must be `SubProgram.java`.
+Notes on the two specialised targets:
 
-Two targets are narrower than the table suggests, so treat them accordingly:
-
-- **Assembly** emits top-level arithmetic, variables, `print`, `if`,
-  `while`/`do`-`while`, and functions (including recursion) - verified by
-  assembling with NASM and diffing the output against the interpreter.
-  `for` loops and `break`/`continue` are not lowered yet and are now
-  **rejected with a clear error** instead of emitting assembly that cannot
-  assemble. The output is still not exercised in CI, so treat it as
-  experimental.
-- **CSS** does not translate program logic. It emits a base stylesheet plus a
-  class per `ui.*` declaration, so it is only meaningful alongside the UI
-  syntax.
+- **Assembly** emits PIE-safe x86-64 GNU AS Intel-syntax assembly (`.s`,
+  built and linked with `gcc output.s -o output -lm && ./output`). It lowers
+  scoped locals/globals/shadowing, integers, IEEE-754 floats, strings,
+  booleans, `null`, `if`/`elif`/`else`, `while`, `do`-`while`, `for` ranges
+  and string iteration, `break`/`continue`, `switch`/`case`/`default`,
+  recursion, >6 arguments, and core math/string builtins. Higher-level heap
+  containers (arrays, objects, classes, FFI, and `try`/`catch`) are
+  **rejected with a clear error** at transpile time.
+- **CSS** turns SUB design tokens (`let`/`const` scalars and `theme`/`tokens`
+  objects) into `:root` custom properties and `var(--...)` references, lowers
+  style objects (including nested `:hover`/`::before`/`@media` rules) and
+  `class` declarations into flat CSS3 rules, emits deduplicated UI component
+  styles, and preserves `#embed css` blocks.
 
 ---
 
