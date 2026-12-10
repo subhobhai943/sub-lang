@@ -732,11 +732,13 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_ARRAY;
                 }
                 if (fn_name && (strcmp(fn_name, "exec") == 0 ||
+                                strcmp(fn_name, "exec_argv") == 0 ||
                                 strcmp(fn_name, "gc_stats") == 0 ||
                                 strcmp(fn_name, "http_read_request") == 0 ||
                                 strcmp(fn_name, "tls_info") == 0 ||
                                 strcmp(fn_name, "https_read_request") == 0 ||
                                 strcmp(fn_name, "https_request") == 0 ||
+                                strcmp(fn_name, "https_download") == 0 ||
                                 strcmp(fn_name, "db_exec") == 0)) {
                     for (int i = 0; i < node->child_count; i++)
                         check_expression_type(node->children[i], table);

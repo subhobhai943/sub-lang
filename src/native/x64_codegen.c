@@ -2023,6 +2023,11 @@ static void gen_call(ASTNode *n) {
         !strcmp(fn, "tls_peer") || !strcmp(fn, "tls_info") ||
         !strcmp(fn, "https_read_request") || !strcmp(fn, "https_send_response") ||
         !strcmp(fn, "https_respond") || !strcmp(fn, "https_request") ||
+        !strcmp(fn, "https_download") || !strcmp(fn, "exec_argv") ||
+        !strcmp(fn, "json_parse") || !strcmp(fn, "json_parse_array") ||
+        !strcmp(fn, "json_stringify") || !strcmp(fn, "json_get_str") ||
+        !strcmp(fn, "json_get_int") || !strcmp(fn, "json_get_bool") ||
+        !strcmp(fn, "json_get_obj") || !strcmp(fn, "json_get_arr") ||
         !strcmp(fn, "db_sqlite_available") || !strcmp(fn, "db_sqlite_version") ||
         !strcmp(fn, "db_last_error") || !strcmp(fn, "db_open") ||
         !strcmp(fn, "sqlite_open") || !strcmp(fn, "pg_connect") ||

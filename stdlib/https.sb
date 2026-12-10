@@ -280,3 +280,12 @@ fn https_post_json_ca(url: string, json_body: string, ca_path: string) {
     let hdrs = { "Content-Type": "application/json" }
     return https_request("POST", url, hdrs, json_body, true, ca_path)
 }
+
+fn https_download_file(url: string, dest_path: string) {
+    return https_download(url, dest_path, null, true)
+}
+
+fn https_download_ca(url: string, dest_path: string, ca_path: string) {
+    return https_download(url, dest_path, null, true, ca_path)
+}
+

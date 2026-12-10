@@ -42,6 +42,7 @@ DataType infer_expr_type(ASTNode *expr);
    nothing better can be worked out, matching what the rest of the
    toolchain assumes for an unresolved numeric type. */
 DataType infer_elem_type(ASTNode *expr);
+DataType infer_elem_type_strict(ASTNode *expr);
 
 /* Object property typing: `obj.prop` / `obj["prop"]` have no static type
    on their own, but the declaration site (an object literal, a class

@@ -965,6 +965,12 @@ static int try_gen_builtin(LowerCtx *L, ASTNode *n, DataType *out_t) {
         !strcmp(name, "tls_peer") || !strcmp(name, "tls_info") ||
         !strcmp(name, "https_read_request") || !strcmp(name, "https_send_response") ||
         !strcmp(name, "https_respond") || !strcmp(name, "https_request") ||
+        !strcmp(name, "https_download") ||
+        !strcmp(name, "exec") || !strcmp(name, "exec_argv") ||
+        !strcmp(name, "json_parse") || !strcmp(name, "json_parse_array") ||
+        !strcmp(name, "json_stringify") || !strcmp(name, "json_get_str") ||
+        !strcmp(name, "json_get_int") || !strcmp(name, "json_get_bool") ||
+        !strcmp(name, "json_get_obj") || !strcmp(name, "json_get_arr") ||
         !strcmp(name, "db_sqlite_available") || !strcmp(name, "db_sqlite_version") ||
         !strcmp(name, "db_last_error") || !strcmp(name, "db_open") ||
         !strcmp(name, "sqlite_open") || !strcmp(name, "pg_connect") ||

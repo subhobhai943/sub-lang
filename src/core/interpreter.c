@@ -43,10 +43,12 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <sys/wait.h>
+#include <sys/select.h>
 #include <unistd.h>
 #else
 #include <direct.h>
 #include <io.h>
+#include <process.h>
 #define mkdir(path, mode) _mkdir(path)
 #define chmod _chmod
 #define rmdir _rmdir
@@ -2699,6 +2701,9 @@ static long long sub_https_send_response(int handle, int status, const char *cty
 static long long sub_https_respond(int handle, int status, SubObject *headers, const char *body);
 static SubVal    sub_https_request(const char *method, const char *url, SubObject *headers,
                                    const char *body, int verify, const char *ca_path);
+static SubVal    sub_https_download(const char *url, const char *dest_path, SubObject *headers,
+                                    int verify, const char *ca_path);
+static SubVal    sub_exec_argv(SubArray *argv_arr);
 static long long sub_time_ms(void);
 static void      sub_sleep_ms(long long ms);
 static long long sub_ffi_open(const char *path);
@@ -3972,6 +3977,22 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return result;
         }
 
+        if (fn && strcmp(fn, "exec_argv") == 0) {
+            if (node->child_count < 1) {
+                runtime_error("exec_argv needs an argv array");
+                return NULL_VAL;
+            }
+            SubVal av = eval(node->children[0], env);
+            if (av.type != VAL_ARRAY || !av.arr || av.arr->count < 1) {
+                val_free(av);
+                runtime_error("exec_argv requires a non-empty array of strings");
+                return NULL_VAL;
+            }
+            SubVal res = sub_exec_argv(av.arr);
+            val_free(av);
+            return res;
+        }
+
         /* net_fetch(url) -> response body (HTTP GET) */
         if (fn && strcmp(fn, "net_fetch") == 0) {
             if (node->child_count < 1)
@@ -4430,6 +4451,26 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             const char *ca_path = (cav.type == VAL_STRING && cav.sv && cav.sv[0]) ? cav.sv : NULL;
             SubVal res = sub_https_request(method, url, hdrs, body, verify, ca_path);
             val_free(mv); val_free(uv); val_free(hv); val_free(bv); val_free(vv); val_free(cav);
+            return res;
+        }
+
+        if (fn && strcmp(fn, "https_download") == 0) {
+            if (node->child_count < 2) {
+                runtime_error("https_download needs (url, dest_path [, headers [, verify [, ca_path]]])");
+                return NULL_VAL;
+            }
+            SubVal uv = eval(node->children[0], env);
+            SubVal dv = eval(node->children[1], env);
+            SubVal hv = (node->child_count > 2) ? eval(node->children[2], env) : NULL_VAL;
+            SubVal vv = (node->child_count > 3) ? eval(node->children[3], env) : make_bool(1);
+            SubVal cav = (node->child_count > 4) ? eval(node->children[4], env) : NULL_VAL;
+            const char *url = (uv.type == VAL_STRING && uv.sv) ? uv.sv : "";
+            const char *dest = (dv.type == VAL_STRING && dv.sv) ? dv.sv : "";
+            SubObject *hdrs = (hv.type == VAL_OBJECT) ? hv.obj : NULL;
+            int verify = (vv.type == VAL_NULL) ? 1 : (is_truthy(vv) ? 1 : 0);
+            const char *ca_path = (cav.type == VAL_STRING && cav.sv && cav.sv[0]) ? cav.sv : NULL;
+            SubVal res = sub_https_download(url, dest, hdrs, verify, ca_path);
+            val_free(uv); val_free(dv); val_free(hv); val_free(vv); val_free(cav);
             return res;
         }
 
@@ -7522,230 +7563,710 @@ static char *https_decode_chunked(const char *src, size_t src_len, size_t *out_l
     return out;
 }
 
-static SubVal sub_https_request(const char *method, const char *url, SubObject *headers,
-                                const char *body, int verify, const char *ca_path) {
-    if (!method || !*method || !url || !*url) return NULL_VAL;
-    int is_https = 0;
-    const char *rest = NULL;
-    if (strncmp(url, "https://", 8) == 0) {
-        is_https = 1;
-        rest = url + 8;
-    } else if (strncmp(url, "http://", 7) == 0) {
-        is_https = 0;
-        rest = url + 7;
-    } else {
+static SubVal sub_exec_argv(SubArray *argv_arr) {
+    int argc = argv_arr ? argv_arr->count : 0;
+    if (argc < 1) {
+        runtime_error("exec_argv requires a non-empty array");
+        return NULL_VAL;
+    }
+    char **c_argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (!c_argv) {
+        runtime_error("exec_argv: out of memory");
+        return NULL_VAL;
+    }
+    for (int i = 0; i < argc; i++) {
+        SubVal sv = val_to_str(argv_arr->items[i]);
+        c_argv[i] = strdup(sv.sv ? sv.sv : "");
+        val_free(sv);
+        if (!c_argv[i]) {
+            for (int j = 0; j < i; j++) free(c_argv[j]);
+            free(c_argv);
+            runtime_error("exec_argv: out of memory");
+            return NULL_VAL;
+        }
+    }
+    c_argv[argc] = NULL;
+    if (!c_argv[0][0]) {
+        for (int i = 0; i < argc; i++) free(c_argv[i]);
+        free(c_argv);
+        runtime_error("exec_argv: empty executable name");
         return NULL_VAL;
     }
 
+#ifdef _WIN32
+    intptr_t rc = _spawnvp(_P_WAIT, c_argv[0], (const char *const *)c_argv);
+    int code = (rc < 0) ? 127 : (int)rc;
+    char *out_buf = strdup("");
+    char *err_buf = strdup(rc < 0 ? strerror(errno) : "");
+#else
+    int out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
+    if (pipe(out_p) != 0 || pipe(err_p) != 0) {
+        if (out_p[0] >= 0) close(out_p[0]);
+        if (out_p[1] >= 0) close(out_p[1]);
+        if (err_p[0] >= 0) close(err_p[0]);
+        if (err_p[1] >= 0) close(err_p[1]);
+        for (int i = 0; i < argc; i++) free(c_argv[i]);
+        free(c_argv);
+        runtime_error("exec_argv: pipe failed: %s", strerror(errno));
+        return NULL_VAL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        for (int i = 0; i < argc; i++) free(c_argv[i]);
+        free(c_argv);
+        runtime_error("exec_argv: fork failed: %s", strerror(errno));
+        return NULL_VAL;
+    }
+    if (pid == 0) {
+        dup2(out_p[1], STDOUT_FILENO);
+        dup2(err_p[1], STDERR_FILENO);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        execvp(c_argv[0], c_argv);
+        const char *msg = strerror(errno);
+        if (msg) {
+            ssize_t u1 = write(STDERR_FILENO, msg, strlen(msg));
+            ssize_t u2 = write(STDERR_FILENO, "\n", 1);
+            (void)u1; (void)u2;
+        }
+        _exit(127);
+    }
+    close(out_p[1]);
+    close(err_p[1]);
+
+    size_t ocap = 4096, olen = 0, ecap = 4096, elen = 0;
+    const size_t max_cap = 16 * 1024 * 1024;
+    char *out_buf = malloc(ocap);
+    char *err_buf = malloc(ecap);
+    int ofd = out_p[0], efd = err_p[0];
+    while ((ofd >= 0 || efd >= 0) && out_buf && err_buf) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        int maxfd = -1;
+        if (ofd >= 0) { FD_SET(ofd, &rfds); if (ofd > maxfd) maxfd = ofd; }
+        if (efd >= 0) { FD_SET(efd, &rfds); if (efd > maxfd) maxfd = efd; }
+        int rv = select(maxfd + 1, &rfds, NULL, NULL, NULL);
+        if (rv < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        char tmp[4096];
+        if (ofd >= 0 && FD_ISSET(ofd, &rfds)) {
+            ssize_t n = read(ofd, tmp, sizeof(tmp));
+            if (n <= 0) { close(ofd); ofd = -1; }
+            else if (olen < max_cap) {
+                size_t take = (size_t)n;
+                if (olen + take > max_cap) take = max_cap - olen;
+                while (olen + take + 1 > ocap) {
+                    ocap *= 2;
+                    char *nb = realloc(out_buf, ocap);
+                    if (!nb) { free(out_buf); out_buf = NULL; break; }
+                    out_buf = nb;
+                }
+                if (out_buf) { memcpy(out_buf + olen, tmp, take); olen += take; }
+            }
+        }
+        if (efd >= 0 && FD_ISSET(efd, &rfds)) {
+            ssize_t n = read(efd, tmp, sizeof(tmp));
+            if (n <= 0) { close(efd); efd = -1; }
+            else if (elen < max_cap) {
+                size_t take = (size_t)n;
+                if (elen + take > max_cap) take = max_cap - elen;
+                while (elen + take + 1 > ecap) {
+                    ecap *= 2;
+                    char *nb = realloc(err_buf, ecap);
+                    if (!nb) { free(err_buf); err_buf = NULL; break; }
+                    err_buf = nb;
+                }
+                if (err_buf) { memcpy(err_buf + elen, tmp, take); elen += take; }
+            }
+        }
+    }
+    if (ofd >= 0) close(ofd);
+    if (efd >= 0) close(efd);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : st);
+    if (out_buf) out_buf[olen] = '\0'; else out_buf = strdup("");
+    if (err_buf) err_buf[elen] = '\0'; else err_buf = strdup("");
+#endif
+
+    for (int i = 0; i < argc; i++) free(c_argv[i]);
+    free(c_argv);
+
+    SubVal result = make_object_val();
+    object_set(result.obj, "code", make_int(code));
+    object_set(result.obj, "out", (SubVal){VAL_STRING, {.sv = out_buf}, NULL});
+    object_set(result.obj, "err", (SubVal){VAL_STRING, {.sv = err_buf}, NULL});
+    object_set(result.obj, "ok", make_bool(code == 0));
+    return result;
+}
+
+static int https_parse_url_parts(const char *url, int *is_https_out,
+                                 char *host_out, size_t host_cap,
+                                 int *port_out, char *path_out, size_t path_cap) {
+    if (!url || !*url) return 0;
+    int is_https = 0;
+    const char *rest = NULL;
+    if (strncmp(url, "https://", 8) == 0) { is_https = 1; rest = url + 8; }
+    else if (strncmp(url, "http://", 7) == 0) { is_https = 0; rest = url + 7; }
+    else return 0;
+
     const char *slash = strchr(rest, '/');
-    const char *hostport_end = slash ? slash : (rest + strlen(rest));
-    size_t hp_len = (size_t)(hostport_end - rest);
-    if (hp_len == 0 || hp_len >= 256) return NULL_VAL;
+    const char *qmark = strchr(rest, '?');
+    const char *hp_end = rest + strlen(rest);
+    if (slash && slash < hp_end) hp_end = slash;
+    if (qmark && qmark < hp_end) hp_end = qmark;
+    size_t hp_len = (size_t)(hp_end - rest);
+    if (hp_len == 0 || hp_len >= host_cap) return 0;
 
     char hostport[256];
+    if (hp_len >= sizeof(hostport)) return 0;
     memcpy(hostport, rest, hp_len);
     hostport[hp_len] = '\0';
 
-    char host[256];
     int port = is_https ? 443 : 80;
     char *colon = strrchr(hostport, ':');
     if (colon) {
         *colon = '\0';
         port = atoi(colon + 1);
     }
-    snprintf(host, sizeof(host), "%s", hostport);
-    if (!host[0] || port <= 0 || port > 65535) return NULL_VAL;
-
-    const char *path = slash ? slash : "/";
-    char safe_method[32];
-    sub_tls_sanitize_header_str(method, safe_method, sizeof(safe_method));
-    char safe_path[2048];
-    sub_tls_sanitize_header_str(path, safe_path, sizeof(safe_path));
-    if (!safe_method[0]) snprintf(safe_method, sizeof(safe_method), "GET");
-
-    int conn = is_https ? sub_tls_connect(host, port, verify, ca_path)
-                        : (int)sub_tcp_connect(host, port);
-    if (conn < (is_https ? 1 : 0)) return NULL_VAL;
-
-    if (!body) body = "";
-    size_t blen = strlen(body);
-
-    size_t rcap = 1024, rlen = 0;
-    char *req_buf = malloc(rcap);
-    if (!req_buf) {
-        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
-        return NULL_VAL;
-    }
-    int default_port = is_https ? 443 : 80;
-    if (port == default_port) {
-        rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s\r\n", safe_method, safe_path, host);
+    if (!hostport[0] || port <= 0 || port > 65535) return 0;
+    snprintf(host_out, host_cap, "%s", hostport);
+    *is_https_out = is_https;
+    *port_out = port;
+    if (*hp_end == '/') {
+        snprintf(path_out, path_cap, "%s", hp_end);
+    } else if (*hp_end == '?') {
+        snprintf(path_out, path_cap, "/%s", hp_end);
     } else {
-        rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\n", safe_method, safe_path, host, port);
+        snprintf(path_out, path_cap, "/");
+    }
+    return 1;
+}
+
+static int https_resolve_redirect(const char *cur_url, const char *location,
+                                  char *out_url, size_t out_cap, int *cross_origin_out) {
+    if (!cur_url || !location || !*location || !out_url || out_cap < 16) return 0;
+    for (const char *p = location; *p; p++) {
+        if (*p == '\r' || *p == '\n') return 0;
+    }
+    int cur_https = 0, cur_port = 0;
+    char cur_host[256], cur_path[2048];
+    if (!https_parse_url_parts(cur_url, &cur_https, cur_host, sizeof(cur_host),
+                               &cur_port, cur_path, sizeof(cur_path))) return 0;
+
+    if (strncmp(location, "https://", 8) == 0 || strncmp(location, "http://", 7) == 0) {
+        if (strlen(location) >= out_cap) return 0;
+        snprintf(out_url, out_cap, "%s", location);
+    } else if (strncmp(location, "//", 2) == 0) {
+        int n = snprintf(out_url, out_cap, "%s:%s", cur_https ? "https" : "http", location);
+        if (n <= 0 || (size_t)n >= out_cap) return 0;
+    } else if (location[0] == '/') {
+        int defp = cur_https ? 443 : 80;
+        int n = (cur_port == defp)
+            ? snprintf(out_url, out_cap, "%s://%s%s", cur_https ? "https" : "http", cur_host, location)
+            : snprintf(out_url, out_cap, "%s://%s:%d%s", cur_https ? "https" : "http", cur_host, cur_port, location);
+        if (n <= 0 || (size_t)n >= out_cap) return 0;
+    } else {
+        /* Reject non-http(s) schemes like file://, javascript:, ftp:// */
+        const char *col = strchr(location, ':');
+        const char *sl = strchr(location, '/');
+        if (col && (!sl || col < sl)) return 0;
+        char dir[2048];
+        snprintf(dir, sizeof(dir), "%s", cur_path);
+        char *last_sl = strrchr(dir, '/');
+        if (last_sl) last_sl[1] = '\0';
+        else snprintf(dir, sizeof(dir), "/");
+        int defp = cur_https ? 443 : 80;
+        int n = (cur_port == defp)
+            ? snprintf(out_url, out_cap, "%s://%s%s%s", cur_https ? "https" : "http", cur_host, dir, location)
+            : snprintf(out_url, out_cap, "%s://%s:%d%s%s", cur_https ? "https" : "http", cur_host, cur_port, dir, location);
+        if (n <= 0 || (size_t)n >= out_cap) return 0;
     }
 
-    int has_ua = 0, has_conn = 0, has_cl = 0;
-    if (headers) {
-        for (int i = 0; i < headers->count; i++) {
-            const char *k = headers->keys[i];
-            if (!k || !*k) continue;
-            char sk[256];
-            sub_tls_sanitize_header_str(k, sk, sizeof(sk));
-            if (!sk[0] || strchr(sk, ':') || strcasecmp(sk, "Host") == 0) continue;
-            if (strcasecmp(sk, "User-Agent") == 0) has_ua = 1;
-            if (strcasecmp(sk, "Connection") == 0) has_conn = 1;
-            if (strcasecmp(sk, "Content-Length") == 0) has_cl = 1;
-            SubVal vs = val_to_str(headers->values[i]);
-            const char *raw_v = vs.sv ? vs.sv : "";
-            size_t vl = strlen(raw_v);
-            char *sv = malloc(vl + 1);
-            if (!sv) { val_free(vs); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
-            sub_tls_sanitize_header_str(raw_v, sv, vl + 1);
-            val_free(vs);
-            size_t need = strlen(sk) + strlen(sv) + 8;
-            while (rlen + need + 128 > rcap) {
-                rcap *= 2;
-                char *nb = realloc(req_buf, rcap);
-                if (!nb) { free(sv); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
-                req_buf = nb;
+    int new_https = 0, new_port = 0;
+    char new_host[256], new_path[2048];
+    if (!https_parse_url_parts(out_url, &new_https, new_host, sizeof(new_host),
+                               &new_port, new_path, sizeof(new_path))) return 0;
+    if (cross_origin_out) {
+        *cross_origin_out = (new_https != cur_https || new_port != cur_port ||
+                             strcasecmp(new_host, cur_host) != 0) ? 1 : 0;
+    }
+    return 1;
+}
+
+static size_t https_find_header_end(const char *buf, size_t len, size_t *sep_out) {
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            *sep_out = 4;
+            return i;
+        }
+    }
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\n' && buf[i + 1] == '\n') {
+            *sep_out = 2;
+            return i;
+        }
+    }
+    *sep_out = 0;
+    return SIZE_MAX;
+}
+
+static SubVal sub_https_request(const char *method, const char *url, SubObject *headers,
+                                const char *body, int verify, const char *ca_path) {
+    if (!method || !*method || !url || !*url) return NULL_VAL;
+    char cur_url[4096];
+    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    char cur_method[32];
+    sub_tls_sanitize_header_str(method, cur_method, sizeof(cur_method));
+    if (!cur_method[0]) snprintf(cur_method, sizeof(cur_method), "GET");
+    const char *cur_body = body ? body : "";
+    int strip_auth = 0;
+
+    for (int hop = 0; hop <= 5; hop++) {
+        int is_https = 0, port = 0;
+        char host[256], path[2048];
+        if (!https_parse_url_parts(cur_url, &is_https, host, sizeof(host),
+                                   &port, path, sizeof(path))) return NULL_VAL;
+
+        char safe_path[2048];
+        sub_tls_sanitize_header_str(path, safe_path, sizeof(safe_path));
+
+        int conn = is_https ? sub_tls_connect(host, port, verify, ca_path)
+                            : (int)sub_tcp_connect(host, port);
+        if (conn < (is_https ? 1 : 0)) return NULL_VAL;
+
+        size_t blen = strlen(cur_body);
+        size_t rcap = 1024, rlen = 0;
+        char *req_buf = malloc(rcap);
+        if (!req_buf) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return NULL_VAL;
+        }
+        int default_port = is_https ? 443 : 80;
+        if (port == default_port) {
+            rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s\r\n", cur_method, safe_path, host);
+        } else {
+            rlen = (size_t)snprintf(req_buf, rcap, "%s %s HTTP/1.1\r\nHost: %s:%d\r\n", cur_method, safe_path, host, port);
+        }
+
+        int has_ua = 0, has_conn = 0, has_cl = 0;
+        if (headers) {
+            for (int i = 0; i < headers->count; i++) {
+                const char *k = headers->keys[i];
+                if (!k || !*k) continue;
+                char sk[256];
+                sub_tls_sanitize_header_str(k, sk, sizeof(sk));
+                if (!sk[0] || strchr(sk, ':') || strcasecmp(sk, "Host") == 0) continue;
+                if (strip_auth && (strcasecmp(sk, "Authorization") == 0 ||
+                                   strcasecmp(sk, "Proxy-Authorization") == 0 ||
+                                   strcasecmp(sk, "Cookie") == 0)) continue;
+                if (strcasecmp(sk, "User-Agent") == 0) has_ua = 1;
+                if (strcasecmp(sk, "Connection") == 0) has_conn = 1;
+                if (strcasecmp(sk, "Content-Length") == 0) has_cl = 1;
+                SubVal vs = val_to_str(headers->values[i]);
+                const char *raw_v = vs.sv ? vs.sv : "";
+                size_t vl = strlen(raw_v);
+                char *sv = malloc(vl + 1);
+                if (!sv) { val_free(vs); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+                sub_tls_sanitize_header_str(raw_v, sv, vl + 1);
+                val_free(vs);
+                size_t need = strlen(sk) + strlen(sv) + 8;
+                while (rlen + need + 128 > rcap) {
+                    rcap *= 2;
+                    char *nb = realloc(req_buf, rcap);
+                    if (!nb) { free(sv); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+                    req_buf = nb;
+                }
+                rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "%s: %s\r\n", sk, sv);
+                free(sv);
             }
-            rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "%s: %s\r\n", sk, sv);
-            free(sv);
         }
-    }
-    if (rlen + 160 > rcap) {
-        rcap += 256;
-        char *nb = realloc(req_buf, rcap);
-        if (!nb) { free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
-        req_buf = nb;
-    }
-    if (!has_ua) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "User-Agent: SUB-HTTPS/1.0\r\n");
-    if (!has_conn) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Connection: close\r\n");
-    if (!has_cl && blen > 0) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Content-Length: %zu\r\n", blen);
-    rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "\r\n");
+        if (rlen + 160 > rcap) {
+            rcap += 256;
+            char *nb = realloc(req_buf, rcap);
+            if (!nb) { free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return NULL_VAL; }
+            req_buf = nb;
+        }
+        if (!has_ua) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "User-Agent: SUB-HTTPS/1.0\r\n");
+        if (!has_conn) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Connection: close\r\n");
+        if (!has_cl && blen > 0) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Content-Length: %zu\r\n", blen);
+        rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "\r\n");
 
-    long long w1 = is_https ? sub_tls_write(conn, req_buf, rlen) : sub_tcp_write(conn, req_buf, rlen);
-    free(req_buf);
-    long long w2 = (w1 >= 0 && blen > 0)
-        ? (is_https ? sub_tls_write(conn, body, blen) : sub_tcp_write(conn, body, blen))
-        : 0;
-    if (w1 < 0 || w2 < 0) {
+        long long w1 = is_https ? sub_tls_write(conn, req_buf, rlen) : sub_tcp_write(conn, req_buf, rlen);
+        free(req_buf);
+        long long w2 = (w1 >= 0 && blen > 0)
+            ? (is_https ? sub_tls_write(conn, cur_body, blen) : sub_tcp_write(conn, cur_body, blen))
+            : 0;
+        if (w1 < 0 || w2 < 0) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return NULL_VAL;
+        }
+
+        char proto[64] = "", cipher[128] = "";
+        if (is_https) sub_tls_info(conn, proto, sizeof(proto), cipher, sizeof(cipher));
+
+        size_t cap = 8192, len = 0;
+        char *resp = malloc(cap + 1);
+        if (!resp) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return NULL_VAL;
+        }
+        for (;;) {
+            if (len + 4096 > cap) {
+                if (cap >= 16 * 1024 * 1024) break;
+                cap *= 2;
+                char *nb = realloc(resp, cap + 1);
+                if (!nb) break;
+                resp = nb;
+            }
+            long long n = 0;
+            if (is_https) {
+                n = sub_tls_read(conn, resp + len, cap - len);
+            } else {
+                size_t got = 0;
+                char *chunk = sub_tcp_read(conn, (long long)(cap - len), &got);
+                if (got > 0) memcpy(resp + len, chunk, got);
+                free(chunk);
+                n = (long long)got;
+            }
+            if (n <= 0) break;
+            len += (size_t)n;
+        }
+        resp[len] = '\0';
         if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
-        return NULL_VAL;
-    }
+        if (len == 0) { free(resp); return NULL_VAL; }
 
-    char proto[64] = "", cipher[128] = "";
-    if (is_https) sub_tls_info(conn, proto, sizeof(proto), cipher, sizeof(cipher));
+        size_t sep = 0;
+        size_t hdr_end = https_find_header_end(resp, len, &sep);
+        if (hdr_end == SIZE_MAX) { free(resp); return NULL_VAL; }
 
-    size_t cap = 8192, len = 0;
-    char *resp = malloc(cap + 1);
-    if (!resp) {
-        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
-        return NULL_VAL;
-    }
-    for (;;) {
-        if (len + 4096 > cap) {
-            if (cap >= 16 * 1024 * 1024) break;
-            cap *= 2;
-            char *nb = realloc(resp, cap + 1);
-            if (!nb) break;
-            resp = nb;
+        size_t body_off = hdr_end + sep;
+        resp[hdr_end] = '\0';
+
+        char *line_end = strchr(resp, '\n');
+        char *hdrs_start = line_end ? (line_end + 1) : (resp + hdr_end);
+        if (line_end) {
+            if (line_end > resp && line_end[-1] == '\r') line_end[-1] = '\0';
+            *line_end = '\0';
         }
-        long long n = 0;
-        if (is_https) {
-            n = sub_tls_read(conn, resp + len, cap - len);
+        int status = 0;
+        char *sp = strchr(resp, ' ');
+        if (sp) status = atoi(sp + 1);
+
+        SubVal resp_hdrs = make_object_val();
+        int is_chunked = 0;
+        long long clen = -1;
+        char location[2048] = "";
+        char *cur = hdrs_start;
+        while (cur < resp + hdr_end && *cur) {
+            char *nl = strchr(cur, '\n');
+            char *next_cur = nl ? (nl + 1) : (resp + hdr_end);
+            if (nl) {
+                if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
+                *nl = '\0';
+            }
+            char *col = strchr(cur, ':');
+            if (col) {
+                *col = '\0';
+                char *k = cur;
+                while (*k == ' ' || *k == '\t') k++;
+                size_t kl = strlen(k);
+                while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+                for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
+                char *v = col + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r')) v[--vl] = '\0';
+                object_set(resp_hdrs.obj, k, make_str(v));
+                if (strcmp(k, "transfer-encoding") == 0 && strstr(v, "chunked")) is_chunked = 1;
+                if (strcmp(k, "content-length") == 0) clen = strtoll(v, NULL, 10);
+                if (strcmp(k, "location") == 0) snprintf(location, sizeof(location), "%s", v);
+            }
+            if (!nl) break;
+            cur = next_cur;
+        }
+
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+            location[0] && hop < 5) {
+            char next_url[4096];
+            int cross_origin = 0;
+            if (https_resolve_redirect(cur_url, location, next_url, sizeof(next_url), &cross_origin)) {
+                if (cross_origin) strip_auth = 1;
+                if (status == 303 || ((status == 301 || status == 302) && strcasecmp(cur_method, "POST") == 0)) {
+                    snprintf(cur_method, sizeof(cur_method), "GET");
+                    cur_body = "";
+                }
+                snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+                val_free(resp_hdrs);
+                free(resp);
+                continue;
+            }
+        }
+
+        size_t raw_blen = (len > body_off) ? (len - body_off) : 0;
+        char *resp_body = NULL;
+        if (is_chunked) {
+            resp_body = https_decode_chunked(resp + body_off, raw_blen, NULL);
         } else {
-            size_t got = 0;
-            char *chunk = sub_tcp_read(conn, (long long)(cap - len), &got);
-            if (got > 0) memcpy(resp + len, chunk, got);
-            free(chunk);
-            n = (long long)got;
+            if (clen >= 0 && (size_t)clen < raw_blen) raw_blen = (size_t)clen;
+            resp_body = malloc(raw_blen + 1);
+            if (resp_body) {
+                if (raw_blen > 0) memcpy(resp_body, resp + body_off, raw_blen);
+                resp_body[raw_blen] = '\0';
+            } else {
+                resp_body = strdup("");
+            }
         }
-        if (n <= 0) break;
-        len += (size_t)n;
+        free(resp);
+
+        SubVal out = make_object_val();
+        object_set(out.obj, "status", make_int(status));
+        object_set(out.obj, "ok", make_bool(status >= 200 && status < 300));
+        object_set(out.obj, "headers", resp_hdrs);
+        object_set(out.obj, "body", (SubVal){VAL_STRING, {.sv = resp_body}, NULL});
+        object_set(out.obj, "protocol", make_str(proto));
+        object_set(out.obj, "cipher", make_str(cipher));
+        return out;
     }
-    resp[len] = '\0';
+    return NULL_VAL;
+}
 
-    if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
-
-    if (len == 0) { free(resp); return NULL_VAL; }
-
-    size_t hdr_end = 0, sep = 0;
-    char *p = strstr(resp, "\r\n\r\n");
-    if (p) { hdr_end = (size_t)(p - resp); sep = 4; }
-    else {
-        char *p2 = strstr(resp, "\n\n");
-        if (p2) { hdr_end = (size_t)(p2 - resp); sep = 2; }
-        else { free(resp); return NULL_VAL; }
-    }
-
-    size_t body_off = hdr_end + sep;
-    resp[hdr_end] = '\0';
-
-    char *line_end = strchr(resp, '\n');
-    char *hdrs_start = line_end ? (line_end + 1) : (resp + hdr_end);
-    if (line_end) {
-        if (line_end > resp && line_end[-1] == '\r') line_end[-1] = '\0';
-        *line_end = '\0';
-    }
-    int status = 0;
-    char *sp = strchr(resp, ' ');
-    if (sp) status = atoi(sp + 1);
-
-    SubVal resp_hdrs = make_object_val();
-    int is_chunked = 0;
-    long long clen = -1;
-    char *cur = hdrs_start;
-    while (cur < resp + hdr_end && *cur) {
-        char *nl = strchr(cur, '\n');
-        char *next_cur = nl ? (nl + 1) : (resp + hdr_end);
-        if (nl) {
-            if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
-            *nl = '\0';
-        }
-        char *col = strchr(cur, ':');
-        if (col) {
-            *col = '\0';
-            char *k = cur;
-            while (*k == ' ' || *k == '\t') k++;
-            size_t kl = strlen(k);
-            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
-            for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
-            char *v = col + 1;
-            while (*v == ' ' || *v == '\t') v++;
-            size_t vl = strlen(v);
-            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r')) v[--vl] = '\0';
-            object_set(resp_hdrs.obj, k, make_str(v));
-            if (strcmp(k, "transfer-encoding") == 0 && strstr(v, "chunked")) is_chunked = 1;
-            if (strcmp(k, "content-length") == 0) clen = strtoll(v, NULL, 10);
-        }
-        if (!nl) break;
-        cur = next_cur;
-    }
-
-    size_t raw_blen = (len > body_off) ? (len - body_off) : 0;
-    char *resp_body = NULL;
-    if (is_chunked) {
-        resp_body = https_decode_chunked(resp + body_off, raw_blen, NULL);
-    } else {
-        if (clen >= 0 && (size_t)clen < raw_blen) raw_blen = (size_t)clen;
-        resp_body = malloc(raw_blen + 1);
-        if (resp_body) {
-            if (raw_blen > 0) memcpy(resp_body, resp + body_off, raw_blen);
-            resp_body[raw_blen] = '\0';
-        } else {
-            resp_body = strdup("");
-        }
-    }
-    free(resp);
-
+static SubVal make_download_result(int ok, int status, long long bytes,
+                                   const char *sha256_hex, const char *err_msg) {
     SubVal out = make_object_val();
+    object_set(out.obj, "ok", make_bool(ok));
     object_set(out.obj, "status", make_int(status));
-    object_set(out.obj, "ok", make_bool(status >= 200 && status < 300));
-    object_set(out.obj, "headers", resp_hdrs);
-    object_set(out.obj, "body", (SubVal){VAL_STRING, {.sv = resp_body}, NULL});
-    object_set(out.obj, "protocol", make_str(proto));
-    object_set(out.obj, "cipher", make_str(cipher));
+    object_set(out.obj, "bytes", make_int(bytes));
+    object_set(out.obj, "sha256", make_str(sha256_hex ? sha256_hex : ""));
+    object_set(out.obj, "error", make_str(err_msg ? err_msg : ""));
     return out;
+}
+
+static SubVal sub_https_download(const char *url, const char *dest_path, SubObject *headers,
+                                 int verify, const char *ca_path) {
+    if (!url || !*url) return make_download_result(0, 0, 0, "", "empty URL");
+    if (!dest_path || !*dest_path) return make_download_result(0, 0, 0, "", "empty destination path");
+
+    char cur_url[4096];
+    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    int strip_auth = 0;
+
+    for (int hop = 0; hop <= 5; hop++) {
+        int is_https = 0, port = 0;
+        char host[256], path[2048];
+        if (!https_parse_url_parts(cur_url, &is_https, host, sizeof(host),
+                                   &port, path, sizeof(path))) {
+            return make_download_result(0, 0, 0, "", "invalid http/https URL");
+        }
+        char safe_path[2048];
+        sub_tls_sanitize_header_str(path, safe_path, sizeof(safe_path));
+
+        int conn = is_https ? sub_tls_connect(host, port, verify, ca_path)
+                            : (int)sub_tcp_connect(host, port);
+        if (conn < (is_https ? 1 : 0)) {
+            const char *e = is_https ? sub_tls_last_error() : "TCP connect failed";
+            return make_download_result(0, 0, 0, "", (e && *e) ? e : "connect failed");
+        }
+
+        size_t rcap = 1024, rlen = 0;
+        char *req_buf = malloc(rcap);
+        if (!req_buf) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return make_download_result(0, 0, 0, "", "out of memory");
+        }
+        int default_port = is_https ? 443 : 80;
+        if (port == default_port) {
+            rlen = (size_t)snprintf(req_buf, rcap, "GET %s HTTP/1.1\r\nHost: %s\r\n", safe_path, host);
+        } else {
+            rlen = (size_t)snprintf(req_buf, rcap, "GET %s HTTP/1.1\r\nHost: %s:%d\r\n", safe_path, host, port);
+        }
+
+        int has_ua = 0, has_conn = 0;
+        if (headers) {
+            for (int i = 0; i < headers->count; i++) {
+                const char *k = headers->keys[i];
+                if (!k || !*k) continue;
+                char sk[256];
+                sub_tls_sanitize_header_str(k, sk, sizeof(sk));
+                if (!sk[0] || strchr(sk, ':') || strcasecmp(sk, "Host") == 0) continue;
+                if (strip_auth && (strcasecmp(sk, "Authorization") == 0 ||
+                                   strcasecmp(sk, "Proxy-Authorization") == 0 ||
+                                   strcasecmp(sk, "Cookie") == 0)) continue;
+                if (strcasecmp(sk, "User-Agent") == 0) has_ua = 1;
+                if (strcasecmp(sk, "Connection") == 0) has_conn = 1;
+                SubVal vs = val_to_str(headers->values[i]);
+                const char *raw_v = vs.sv ? vs.sv : "";
+                size_t vl = strlen(raw_v);
+                char *sv = malloc(vl + 1);
+                if (!sv) { val_free(vs); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return make_download_result(0, 0, 0, "", "out of memory"); }
+                sub_tls_sanitize_header_str(raw_v, sv, vl + 1);
+                val_free(vs);
+                size_t need = strlen(sk) + strlen(sv) + 8;
+                while (rlen + need + 128 > rcap) {
+                    rcap *= 2;
+                    char *nb = realloc(req_buf, rcap);
+                    if (!nb) { free(sv); free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return make_download_result(0, 0, 0, "", "out of memory"); }
+                    req_buf = nb;
+                }
+                rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "%s: %s\r\n", sk, sv);
+                free(sv);
+            }
+        }
+        if (rlen + 128 > rcap) {
+            rcap += 256;
+            char *nb = realloc(req_buf, rcap);
+            if (!nb) { free(req_buf); if (is_https) sub_tls_close(conn); else sub_tcp_close(conn); return make_download_result(0, 0, 0, "", "out of memory"); }
+            req_buf = nb;
+        }
+        if (!has_ua) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "User-Agent: SUB-HTTPS/1.0\r\n");
+        if (!has_conn) rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "Connection: close\r\n");
+        rlen += (size_t)snprintf(req_buf + rlen, rcap - rlen, "\r\n");
+
+        long long w1 = is_https ? sub_tls_write(conn, req_buf, rlen) : sub_tcp_write(conn, req_buf, rlen);
+        free(req_buf);
+        if (w1 < 0) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return make_download_result(0, 0, 0, "", "request send failed");
+        }
+
+        size_t cap = 16384, len = 0;
+        const size_t max_dl = 64 * 1024 * 1024;
+        char *resp = malloc(cap + 1);
+        if (!resp) {
+            if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+            return make_download_result(0, 0, 0, "", "out of memory");
+        }
+        for (;;) {
+            if (len + 8192 > cap) {
+                if (cap >= max_dl) break;
+                size_t ncap = cap * 2;
+                if (ncap > max_dl) ncap = max_dl;
+                char *nb = realloc(resp, ncap + 1);
+                if (!nb) break;
+                resp = nb;
+                cap = ncap;
+            }
+            long long n = 0;
+            if (is_https) {
+                n = sub_tls_read(conn, resp + len, cap - len);
+            } else {
+                size_t got = 0;
+                char *chunk = sub_tcp_read(conn, (long long)(cap - len), &got);
+                if (got > 0) memcpy(resp + len, chunk, got);
+                free(chunk);
+                n = (long long)got;
+            }
+            if (n <= 0) break;
+            len += (size_t)n;
+        }
+        resp[len] = '\0';
+        if (is_https) sub_tls_close(conn); else sub_tcp_close(conn);
+        if (len == 0) { free(resp); return make_download_result(0, 0, 0, "", "empty response"); }
+
+        size_t sep = 0;
+        size_t hdr_end = https_find_header_end(resp, len, &sep);
+        if (hdr_end == SIZE_MAX) { free(resp); return make_download_result(0, 0, 0, "", "malformed HTTP response"); }
+
+        size_t body_off = hdr_end + sep;
+        resp[hdr_end] = '\0';
+
+        char *line_end = strchr(resp, '\n');
+        char *hdrs_start = line_end ? (line_end + 1) : (resp + hdr_end);
+        if (line_end) {
+            if (line_end > resp && line_end[-1] == '\r') line_end[-1] = '\0';
+            *line_end = '\0';
+        }
+        int status = 0;
+        char *sp = strchr(resp, ' ');
+        if (sp) status = atoi(sp + 1);
+
+        int is_chunked = 0;
+        long long clen = -1;
+        char location[2048] = "";
+        char *cur = hdrs_start;
+        while (cur < resp + hdr_end && *cur) {
+            char *nl = strchr(cur, '\n');
+            char *next_cur = nl ? (nl + 1) : (resp + hdr_end);
+            if (nl) {
+                if (nl > cur && nl[-1] == '\r') nl[-1] = '\0';
+                *nl = '\0';
+            }
+            char *col = strchr(cur, ':');
+            if (col) {
+                *col = '\0';
+                char *k = cur;
+                while (*k == ' ' || *k == '\t') k++;
+                size_t kl = strlen(k);
+                while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+                for (size_t i = 0; i < kl; i++) k[i] = (char)tolower((unsigned char)k[i]);
+                char *v = col + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r')) v[--vl] = '\0';
+                if (strcmp(k, "transfer-encoding") == 0 && strstr(v, "chunked")) is_chunked = 1;
+                if (strcmp(k, "content-length") == 0) clen = strtoll(v, NULL, 10);
+                if (strcmp(k, "location") == 0) snprintf(location, sizeof(location), "%s", v);
+            }
+            if (!nl) break;
+            cur = next_cur;
+        }
+
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+            location[0] && hop < 5) {
+            char next_url[4096];
+            int cross_origin = 0;
+            if (https_resolve_redirect(cur_url, location, next_url, sizeof(next_url), &cross_origin)) {
+                if (cross_origin) strip_auth = 1;
+                snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+                free(resp);
+                continue;
+            }
+        }
+
+        if (status < 200 || status >= 300) {
+            free(resp);
+            char emsg[64];
+            snprintf(emsg, sizeof(emsg), "HTTP status %d", status);
+            return make_download_result(0, status, 0, "", emsg);
+        }
+
+        size_t raw_blen = (len > body_off) ? (len - body_off) : 0;
+        const char *write_ptr = resp + body_off;
+        size_t write_len = raw_blen;
+        char *decoded = NULL;
+        if (is_chunked) {
+            decoded = https_decode_chunked(resp + body_off, raw_blen, &write_len);
+            write_ptr = decoded;
+        } else if (clen >= 0 && (size_t)clen < write_len) {
+            write_len = (size_t)clen;
+        }
+
+        FILE *fp = fopen(dest_path, "wb");
+        if (!fp) {
+            free(decoded);
+            free(resp);
+            return make_download_result(0, status, 0, "", strerror(errno));
+        }
+        size_t wrote = write_len > 0 ? fwrite(write_ptr, 1, write_len, fp) : 0;
+        int cerr = fclose(fp);
+        if (wrote != write_len || cerr != 0) {
+            free(decoded);
+            free(resp);
+            return make_download_result(0, status, 0, "", "file write failed");
+        }
+
+        char hex[65];
+        memset(hex, 0, sizeof(hex));
+        sub_fast_sha256_hex((const uint8_t *)(write_len > 0 ? write_ptr : ""), write_len, hex);
+        free(decoded);
+        free(resp);
+        return make_download_result(1, status, (long long)write_len, hex, "");
+    }
+    return make_download_result(0, 0, 0, "", "too many redirects");
 }
 
 /* ================================================================

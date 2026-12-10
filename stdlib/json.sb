@@ -211,3 +211,62 @@ fn _json_stringify(value): string {
 fn json_stringify(value): string {
     return _json_stringify(value)
 }
+
+fn json_parse_array(text: string) {
+    let val = json_parse(text)
+    if type(val) != "array" {
+        _json_fail(text, 0, "expected JSON array")
+    }
+    return val
+}
+
+fn json_get_str(obj, key: string, default_val: string): string {
+    if type(obj) != "object" || !has_key(obj, key) {
+        return default_val
+    }
+    let v = obj[key]
+    if type(v) == "null" {
+        return default_val
+    }
+    return str(v)
+}
+
+fn json_get_int(obj, key: string, default_val: int): int {
+    if type(obj) != "object" || !has_key(obj, key) {
+        return default_val
+    }
+    let v = obj[key]
+    let k = type(v)
+    if k == "int" { return v }
+    if k == "float" || k == "bool" || k == "string" { return int(v) }
+    return default_val
+}
+
+fn json_get_bool(obj, key: string, default_val: bool): bool {
+    if type(obj) != "object" || !has_key(obj, key) {
+        return default_val
+    }
+    let v = obj[key]
+    if type(v) == "null" {
+        return default_val
+    }
+    if v { return true }
+    return false
+}
+
+fn json_get_obj(obj, key: string) {
+    if type(obj) == "object" && has_key(obj, key) {
+        let v = obj[key]
+        if type(v) == "object" { return v }
+    }
+    return {}
+}
+
+fn json_get_arr(obj, key: string) {
+    if type(obj) == "object" && has_key(obj, key) {
+        let v = obj[key]
+        if type(v) == "array" { return v }
+    }
+    return []
+}
+

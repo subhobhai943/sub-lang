@@ -9,6 +9,7 @@
 #include "codegen_infer.h"
 #include "codegen_globals.h"
 #include "codegen_db.h"
+#include "codegen_json.h"
 #include "windows_compat.h"
 #include <stdarg.h>
 
@@ -245,9 +246,17 @@ static ASTNode *find_fn_decl(const char *name) {
 }
 
 static int is_obj_slot_expr(ASTNode *e) {
-    if (!e) return 0;
+    if (!e || !e->left) return 0;
     if (e->type != AST_MEMBER_ACCESS && e->type != AST_ARRAY_ACCESS) return 0;
+    if (infer_expr_type(e->left) != TYPE_OBJECT) return 0;
     return infer_expr_type(e) == TYPE_GENERIC;
+}
+
+static int is_arr_slot_expr(ASTNode *e) {
+    if (!e || e->type != AST_ARRAY_ACCESS || !e->left) return 0;
+    if (infer_expr_type(e->left) != TYPE_ARRAY) return 0;
+    DataType et = infer_elem_type_strict(e->left);
+    return et == TYPE_UNKNOWN || et == TYPE_AUTO || et == TYPE_GENERIC;
 }
 
 static int is_any_obj_slot_expr(ASTNode *e) {
@@ -646,11 +655,25 @@ static void emit_obj_base_and_key(StringBuilder *sb, ASTNode *slot) {
     }
 }
 
+static void emit_arr_base_and_idx(StringBuilder *sb, ASTNode *slot) {
+    sb_append(sb, "(SubArray*)(");
+    generate_expression(sb, slot->left);
+    sb_append(sb, "), (long long)(");
+    generate_expression(sb, slot->right);
+    sb_append(sb, ")");
+}
+
 static void gen_truth(StringBuilder *sb, ASTNode *expr) {
     if (!expr) { sb_append(sb, "0"); return; }
     if (is_obj_slot_expr(expr)) {
         sb_append(sb, "sub_obj_truth(");
         emit_obj_base_and_key(sb, expr);
+        sb_append(sb, ")");
+        return;
+    }
+    if (is_arr_slot_expr(expr)) {
+        sb_append(sb, "sub_array_truth(");
+        emit_arr_base_and_idx(sb, expr);
         sb_append(sb, ")");
         return;
     }
@@ -674,6 +697,12 @@ static void gen_as_cstr(StringBuilder *sb, ASTNode *expr) {
     if (is_obj_slot_expr(expr)) {
         sb_append(sb, "sub_obj_gets(");
         emit_obj_base_and_key(sb, expr);
+        sb_append(sb, ")");
+        return;
+    }
+    if (is_arr_slot_expr(expr)) {
+        sb_append(sb, "sub_array_gets(");
+        emit_arr_base_and_idx(sb, expr);
         sb_append(sb, ")");
         return;
     }
@@ -746,6 +775,10 @@ static void emit_c_converted_expr(StringBuilder *sb, ASTNode *expr, const char *
             sb_append(sb, "sub_obj_gets(");
             emit_obj_base_and_key(sb, expr);
             sb_append(sb, ")");
+        } else if (is_arr_slot_expr(expr)) {
+            sb_append(sb, "sub_array_gets(");
+            emit_arr_base_and_idx(sb, expr);
+            sb_append(sb, ")");
         } else if (infer_expr_type(expr) == TYPE_STRING) {
             generate_expression(sb, expr);
         } else {
@@ -760,6 +793,10 @@ static void emit_c_converted_expr(StringBuilder *sb, ASTNode *expr, const char *
             sb_append(sb, "sub_dbl(sub_obj_get(");
             emit_obj_base_and_key(sb, expr);
             sb_append(sb, "))");
+        } else if (is_arr_slot_expr(expr)) {
+            sb_append(sb, "sub_array_to_float(");
+            emit_arr_base_and_idx(sb, expr);
+            sb_append(sb, ")");
         } else {
             sb_append(sb, "(double)(");
             generate_expression(sb, expr);
@@ -1310,8 +1347,8 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         ASTNode *arg = node->children[0];
                         DataType it = infer_expr_type(arg);
                         if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = arg->data_type;
-                        const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
-                                        : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) ||
+                        const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && !is_arr_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
+                                        : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) || is_arr_slot_expr(arg) ||
                                            it == TYPE_STRING || it == TYPE_BOOL || it == TYPE_ARRAY ||
                                            it == TYPE_OBJECT || it == TYPE_NULL) ? "%s" : "%lld";
                         sb_append(sb, "fprintf(%s, \"%s\\n\", ", stream, fmt);
@@ -1320,6 +1357,10 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         } else if (is_obj_slot_expr(arg)) {
                             sb_append(sb, "sub_obj_gets(");
                             emit_obj_base_and_key(sb, arg);
+                            sb_append(sb, ")");
+                        } else if (is_arr_slot_expr(arg)) {
+                            sb_append(sb, "sub_array_gets(");
+                            emit_arr_base_and_idx(sb, arg);
                             sb_append(sb, ")");
                         } else if (it == TYPE_BOOL) {
                             sb_append(sb, "(("); generate_expression(sb, arg); sb_append(sb, ") ? \"true\" : \"false\")");
@@ -1348,6 +1389,10 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                             } else if (is_obj_slot_expr(arg)) {
                                 sb_append(sb, "char *_p%d_%d = sub_obj_gets(", seq, i);
                                 emit_obj_base_and_key(sb, arg);
+                                sb_append(sb, "); ");
+                            } else if (is_arr_slot_expr(arg)) {
+                                sb_append(sb, "char *_p%d_%d = sub_array_gets(", seq, i);
+                                emit_arr_base_and_idx(sb, arg);
                                 sb_append(sb, "); ");
                             } else if (it == TYPE_BOOL) {
                                 sb_append(sb, "const char *_p%d_%d = ((", seq, i);
@@ -1380,8 +1425,8 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                             ASTNode *arg = node->children[i];
                             DataType it = infer_expr_type(arg);
                             if (it == TYPE_UNKNOWN || it == TYPE_AUTO) it = arg->data_type;
-                            const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
-                                            : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) ||
+                            const char *fmt = (!expr_is_null_literal(arg) && !is_obj_slot_expr(arg) && !is_arr_slot_expr(arg) && it == TYPE_FLOAT) ? "%g"
+                                            : (expr_is_null_literal(arg) || is_obj_slot_expr(arg) || is_arr_slot_expr(arg) ||
                                                it == TYPE_STRING || it == TYPE_BOOL || it == TYPE_ARRAY ||
                                                it == TYPE_OBJECT || it == TYPE_NULL) ? "%s" : "%lld";
                             sb_append(sb, "%s%s", fmt, i + 1 < node->child_count ? sep_str : "\\n");
@@ -1399,6 +1444,11 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                     else if (a0 && is_obj_slot_expr(a0)) {
                         sb_append(sb, "sub_obj_to_float(");
                         emit_obj_base_and_key(sb, a0);
+                        sb_append(sb, ")");
+                        a0 = NULL;
+                    } else if (a0 && is_arr_slot_expr(a0)) {
+                        sb_append(sb, "sub_array_to_float(");
+                        emit_arr_base_and_idx(sb, a0);
                         sb_append(sb, ")");
                         a0 = NULL;
                     } else sb_append(sb, "(double)(");
@@ -1420,6 +1470,10 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         sb_append(sb, "sub_obj_to_int(");
                         emit_obj_base_and_key(sb, a0);
                         sb_append(sb, ")");
+                    } else if (a0 && is_arr_slot_expr(a0)) {
+                        sb_append(sb, "sub_array_to_int(");
+                        emit_arr_base_and_idx(sb, a0);
+                        sb_append(sb, ")");
                     } else {
                         sb_append(sb, "(long long)(");
                         if (a0) generate_expression(sb, a0); else sb_append(sb, "0");
@@ -1436,6 +1490,10 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                     } else if (is_obj_slot_expr(node->children[0])) {
                         sb_append(sb, "sub_obj_typeof(");
                         emit_obj_base_and_key(sb, node->children[0]);
+                        sb_append(sb, ")");
+                    } else if (is_arr_slot_expr(node->children[0])) {
+                        sb_append(sb, "sub_array_typeof(");
+                        emit_arr_base_and_idx(sb, node->children[0]);
                         sb_append(sb, ")");
                     } else {
                         DataType it = infer_expr_type(node->children[0]);
@@ -1878,6 +1936,100 @@ static void generate_expression(StringBuilder *sb, ASTNode *node) {
                         sb_append(sb, "NULL");
                     }
                     sb_append(sb, ")");
+                } else if (strcmp(fn, "https_download") == 0) {
+                    sb_append(sb, "sub_https_download((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (SubObject*)(");
+                    if (node->child_count > 2 && !expr_is_null_literal(node->children[2])) generate_expression(sb, node->children[2]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (int)(");
+                    if (node->child_count > 3 && !expr_is_null_literal(node->children[3])) generate_expression(sb, node->children[3]); else sb_append(sb, "1");
+                    sb_append(sb, "), ");
+                    if (node->child_count > 4 && !expr_is_null_literal(node->children[4])) {
+                        sb_append(sb, "(const char*)(");
+                        generate_expression(sb, node->children[4]);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "NULL");
+                    }
+                    sb_append(sb, ")");
+                } else if (strcmp(fn, "exec") == 0) {
+                    sb_append(sb, "sub_exec((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "exec_argv") == 0) {
+                    sb_append(sb, "sub_exec_argv((SubArray*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_parse") == 0) {
+                    sb_append(sb, "sub_json_parse((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"{}\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_parse_array") == 0) {
+                    sb_append(sb, "sub_json_parse_array((const char*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "\"[]\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_stringify") == 0) {
+                    if (node->child_count > 0 && is_obj_slot_expr(node->children[0])) {
+                        sb_append(sb, "({ SubObject *_jo = (SubObject*)(");
+                        generate_expression(sb, node->children[0]->left);
+                        sb_append(sb, "); const char *_jk = ");
+                        if (node->children[0]->type == AST_MEMBER_ACCESS) {
+                            char *ek = escape_c_string_literal(node->children[0]->value ? node->children[0]->value : "");
+                            sb_append(sb, "\"%s\"", ek);
+                            free(ek);
+                        } else {
+                            sb_append(sb, "(const char*)(");
+                            generate_expression(sb, node->children[0]->right);
+                            sb_append(sb, ")");
+                        }
+                        sb_append(sb, "; sub_json_stringify_val(sub_obj_get_kind(_jo, _jk), sub_obj_get(_jo, _jk)); })");
+                    } else if (node->child_count > 0) {
+                        DataType at = infer_expr_type(node->children[0]);
+                        int vk = val_kind_code(node->children[0], TYPE_INT);
+                        sb_append(sb, "sub_json_stringify_val(%d, ", vk);
+                        gen_elem_in(sb, node->children[0], at);
+                        sb_append(sb, ")");
+                    } else {
+                        sb_append(sb, "sub_json_stringify_val(GEN_VK_NULL, 0LL)");
+                    }
+                } else if (strcmp(fn, "json_get_str") == 0) {
+                    sb_append(sb, "sub_json_get_str((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_get_int") == 0) {
+                    sb_append(sb, "sub_json_get_int((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (long long)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_get_bool") == 0) {
+                    sb_append(sb, "sub_json_get_bool((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "), (bool)(");
+                    if (node->child_count > 2) generate_expression(sb, node->children[2]); else sb_append(sb, "0");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_get_obj") == 0) {
+                    sb_append(sb, "sub_json_get_obj((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
+                } else if (strcmp(fn, "json_get_arr") == 0) {
+                    sb_append(sb, "sub_json_get_arr((SubObject*)(");
+                    if (node->child_count > 0) generate_expression(sb, node->children[0]); else sb_append(sb, "NULL");
+                    sb_append(sb, "), (const char*)(");
+                    if (node->child_count > 1) generate_expression(sb, node->children[1]); else sb_append(sb, "\"\"");
+                    sb_append(sb, "))");
                 } else if (strcmp(fn, "db_sqlite_available") == 0) {
                     sb_append(sb, "(sub_db_sqlite_available() != 0)");
                 } else if (strcmp(fn, "db_sqlite_version") == 0) {
@@ -2181,6 +2333,10 @@ static void c_decl_init(StringBuilder *sb, ASTNode *node) {
         if (is_obj_slot_expr(node->right)) {
             sb_append(sb, " = sub_obj_gets(");
             emit_obj_base_and_key(sb, node->right);
+            sb_append(sb, ")");
+        } else if (is_arr_slot_expr(node->right)) {
+            sb_append(sb, " = sub_array_gets(");
+            emit_arr_base_and_idx(sb, node->right);
             sb_append(sb, ")");
         } else {
             sb_append(sb, " = sub_strdup((const char*)(");
@@ -2778,7 +2934,8 @@ static bool ast_uses_tls_builtin(ASTNode *n) {
          !strcmp(n->value, "tls_close") || !strcmp(n->value, "tls_port") ||
          !strcmp(n->value, "tls_peer") || !strcmp(n->value, "tls_info") ||
          !strcmp(n->value, "https_read_request") || !strcmp(n->value, "https_send_response") ||
-         !strcmp(n->value, "https_respond") || !strcmp(n->value, "https_request")))
+         !strcmp(n->value, "https_respond") || !strcmp(n->value, "https_request") ||
+         !strcmp(n->value, "https_download")))
         return true;
     if (ast_uses_tls_builtin(n->left) || ast_uses_tls_builtin(n->right) ||
         ast_uses_tls_builtin(n->condition))
@@ -2791,6 +2948,60 @@ static bool ast_uses_tls_builtin(ASTNode *n) {
     } else if (n->body) {
         for (ASTNode *s = n->body; s; s = s->next)
             if (ast_uses_tls_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool ast_uses_exec_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "exec") || !strcmp(n->value, "exec_argv")))
+        return true;
+    if (ast_uses_exec_builtin(n->left) || ast_uses_exec_builtin(n->right) ||
+        ast_uses_exec_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_exec_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_exec_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_exec_builtin(s)) return true;
+    }
+    return false;
+}
+
+static bool is_json_stdlib_fn(const char *name) {
+    if (!name) return false;
+    if (strncmp(name, "_json_", 6) == 0) return true;
+    return !strcmp(name, "json_parse") || !strcmp(name, "json_parse_array") ||
+           !strcmp(name, "json_stringify") || !strcmp(name, "json_get_str") ||
+           !strcmp(name, "json_get_int") || !strcmp(name, "json_get_bool") ||
+           !strcmp(name, "json_get_obj") || !strcmp(name, "json_get_arr");
+}
+
+static bool ast_uses_json_builtin(ASTNode *n) {
+    if (!n) return false;
+    if (n->type == AST_FUNCTION_DECL && is_json_stdlib_fn(n->value))
+        return false;
+    if (n->type == AST_CALL_EXPR && n->value &&
+        (!strcmp(n->value, "json_parse") || !strcmp(n->value, "json_parse_array") ||
+         !strcmp(n->value, "json_stringify") || !strcmp(n->value, "json_get_str") ||
+         !strcmp(n->value, "json_get_int") || !strcmp(n->value, "json_get_bool") ||
+         !strcmp(n->value, "json_get_obj") || !strcmp(n->value, "json_get_arr")))
+        return true;
+    if (ast_uses_json_builtin(n->left) || ast_uses_json_builtin(n->right) ||
+        ast_uses_json_builtin(n->condition))
+        return true;
+    if (n->child_count > 0) {
+        for (int i = 0; i < n->child_count; i++)
+            if (ast_uses_json_builtin(n->children[i])) return true;
+        if (n->body && n->children[0] != n->body)
+            if (ast_uses_json_builtin(n->body)) return true;
+    } else if (n->body) {
+        for (ASTNode *s = n->body; s; s = s->next)
+            if (ast_uses_json_builtin(s)) return true;
     }
     return false;
 }
@@ -2917,56 +3128,7 @@ static ASTNode* class_lookup(const char *name) {
     return NULL;
 }
 
-static const char *c_backend_unsupported_builtin(const char *name) {
-    static const char *const names[] = {
-        "exec", "json_parse", "json_stringify",
-        "semver_parse", "semver_compare", "semver_satisfies",
-        "read_lines", "write_lines", "copy_file", "remove_tree",
-        "ensure_dir", "walk", NULL
-    };
-    if (!name) return NULL;
-    for (int i = 0; names[i]; i++)
-        if (strcmp(name, names[i]) == 0) return names[i];
-    return NULL;
-}
-
-static const char *ast_c_backend_unsupported(ASTNode *node) {
-    if (!node) return NULL;
-    if (node->type == AST_CALL_EXPR) {
-        const char *unsupported = c_backend_unsupported_builtin(node->value);
-        if (unsupported) return unsupported;
-    }
-    const char *unsupported = ast_c_backend_unsupported(node->left);
-    if (unsupported) return unsupported;
-    unsupported = ast_c_backend_unsupported(node->right);
-    if (unsupported) return unsupported;
-    unsupported = ast_c_backend_unsupported(node->condition);
-    if (unsupported) return unsupported;
-    if (node->child_count > 0) {
-        for (int i = 0; i < node->child_count; i++) {
-            unsupported = ast_c_backend_unsupported(node->children[i]);
-            if (unsupported) return unsupported;
-        }
-        if (node->body && node->children[0] != node->body) {
-            unsupported = ast_c_backend_unsupported(node->body);
-            if (unsupported) return unsupported;
-        }
-    } else if (node->body) {
-        for (ASTNode *s = node->body; s; s = s->next) {
-            unsupported = ast_c_backend_unsupported(s);
-            if (unsupported) return unsupported;
-        }
-    }
-    return NULL;
-}
-
 static char* generate_c_code(ASTNode *ast) {
-    const char *unsupported = ast_c_backend_unsupported(ast);
-    if (unsupported) {
-        fprintf(stderr, "Error: '%s' is not supported by the C backend; "
-                        "run it with subi instead\n", unsupported);
-        return NULL;
-    }
     g_class_count = 0;
     classes_collect(ast);
 
@@ -3223,6 +3385,39 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "    long long i = sub_obj_find(o, key);\n");
     sb_append(sb, "    if (i < 0) sub_die(\"object property read before assignment\");\n");
     sb_append(sb, "    return sub_val_format(o->slots[i].kind, o->slots[i].val);\n}\n");
+    sb_append(sb, "static inline int sub_array_truth(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind; long long v = a->items[i];\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0;\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return sub_dbl(v) != 0.0;\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) return sub_str_truth((const char*)(intptr_t)v);\n");
+    sb_append(sb, "    return v != 0;\n}\n");
+    sb_append(sb, "static inline const char* sub_array_typeof(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind;\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return \"float\";\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) return \"string\";\n");
+    sb_append(sb, "    if (k == GEN_VK_BOOL) return \"bool\";\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return \"null\";\n");
+    sb_append(sb, "    if (k == GEN_VK_ARRAY) return \"array\";\n");
+    sb_append(sb, "    if (k == GEN_VK_OBJECT) return \"object\";\n");
+    sb_append(sb, "    return \"int\";\n}\n");
+    sb_append(sb, "static inline long long sub_array_to_int(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind; long long v = a->items[i];\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return (long long)sub_dbl(v);\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) { const char *s = (const char*)(intptr_t)v; return s ? strtoll(s, NULL, 10) : 0; }\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0;\n    return v;\n}\n");
+    sb_append(sb, "static inline double sub_array_to_float(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind; long long v = a->items[i];\n");
+    sb_append(sb, "    if (k == GEN_VK_FLOAT) return sub_dbl(v);\n");
+    sb_append(sb, "    if (k == GEN_VK_STRING) { const char *s = (const char*)(intptr_t)v; return s ? strtod(s, NULL) : 0.0; }\n");
+    sb_append(sb, "    if (k == GEN_VK_NULL) return 0.0;\n    return (double)v;\n}\n");
+    sb_append(sb, "static inline char* sub_array_gets(SubArray *a, long long idx) {\n");
+    sb_append(sb, "    long long i = sub_array_idx(a, idx);\n");
+    sb_append(sb, "    int k = (a->kind == GEN_VK_DYNAMIC) ? a->kinds[i] : a->kind;\n");
+    sb_append(sb, "    return sub_val_format(k, a->items[i]);\n}\n");
     sb_append(sb, "static char* sub_obj_str(SubObject *o) {\n");
     sb_append(sb, "    if (!o || o->count == 0) return sub_strdup(\"{}\");\n");
     sb_append(sb, "    size_t cap = 64, len = 1; char *out = (char*)malloc(cap); strcpy(out, \"{\");\n");
@@ -3444,7 +3639,7 @@ static char* generate_c_code(ASTNode *ast) {
     }
 
     sb_append(sb, "static inline uint32_t sub_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }\n");
-    sb_append(sb, "static char* sub_sha256(const char* input) {\n");
+    sb_append(sb, "static char* sub_sha256_bytes(const unsigned char* input, size_t len) {\n");
     sb_append(sb, "    static const uint32_t k[64] = {");
     sb_append(sb, "0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,");
     sb_append(sb, "0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,");
@@ -3455,14 +3650,106 @@ static char* generate_c_code(ASTNode *ast) {
     sb_append(sb, "0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,");
     sb_append(sb, "0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};\n");
     sb_append(sb, "    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};\n");
-    sb_append(sb, "    size_t len=strlen(input?input:\"\"); if (len>(SIZE_MAX-72)/8) sub_die(\"sha256: input is too large\");\n");
+    sb_append(sb, "    if (len>(SIZE_MAX-72)/8) sub_die(\"sha256: input is too large\");\n");
     sb_append(sb, "    size_t total=((len+9+63)/64)*64; unsigned char* msg=(unsigned char*)calloc(total,1); if(!msg) sub_die(\"sha256: out of memory\");\n");
-    sb_append(sb, "    memcpy(msg,input?input:\"\",len); msg[len]=0x80; uint64_t bits=(uint64_t)len*8; for(int i=0;i<8;i++) msg[total-1-i]=(unsigned char)(bits>>(i*8));\n");
+    sb_append(sb, "    if (len>0 && input) memcpy(msg,input,len); msg[len]=0x80; uint64_t bits=(uint64_t)len*8; for(int i=0;i<8;i++) msg[total-1-i]=(unsigned char)(bits>>(i*8));\n");
     sb_append(sb, "    for(size_t off=0;off<total;off+=64){uint32_t w[64]; for(int i=0;i<16;i++) w[i]=((uint32_t)msg[off+i*4]<<24)|((uint32_t)msg[off+i*4+1]<<16)|((uint32_t)msg[off+i*4+2]<<8)|msg[off+i*4+3];\n");
     sb_append(sb, "      for(int i=16;i<64;i++){uint32_t s0=sub_rotr32(w[i-15],7)^sub_rotr32(w[i-15],18)^(w[i-15]>>3),s1=sub_rotr32(w[i-2],17)^sub_rotr32(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}\n");
     sb_append(sb, "      uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],q=h[7]; for(int i=0;i<64;i++){uint32_t s1=sub_rotr32(e,6)^sub_rotr32(e,11)^sub_rotr32(e,25),ch=(e&f)^(~e&g),t1=q+s1+ch+k[i]+w[i],s0=sub_rotr32(a,2)^sub_rotr32(a,13)^sub_rotr32(a,22),maj=(a&b)^(a&c)^(b&c),t2=s0+maj;q=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;} h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=q; }\n");
     sb_append(sb, "    free(msg); char* out=(char*)malloc(65); if(!out) sub_die(\"sha256: out of memory\"); for(int i=0;i<8;i++) snprintf(out+i*8,9,\"%%08x\",h[i]); return out;\n");
+    sb_append(sb, "}\n");
+    sb_append(sb, "static char* sub_sha256(const char* input) {\n");
+    sb_append(sb, "    return sub_sha256_bytes((const unsigned char*)(input?input:\"\"), strlen(input?input:\"\"));\n");
     sb_append(sb, "}\n\n");
+
+    if (ast_uses_exec_builtin(ast)) {
+        sb_append(sb, "#ifndef _WIN32\n#include <sys/wait.h>\n#include <sys/select.h>\n");
+        if (!uses_sys) sb_append(sb, "#include <unistd.h>\n");
+        sb_append(sb, "#else\n#include <process.h>\n#endif\n");
+        sb_append(sb, "static SubObject* sub_exec(const char* cmd) {\n");
+        sb_append(sb, "    if (!cmd) cmd = \"\";\n");
+        sb_append(sb, "#ifdef _WIN32\n    FILE* pipe = _popen(cmd, \"r\");\n#else\n    FILE* pipe = popen(cmd, \"r\");\n#endif\n");
+        sb_append(sb, "    if (!pipe) sub_die(\"exec: cannot run command\");\n");
+        sb_append(sb, "    size_t cap = 4096, len = 0; char* out = (char*)malloc(cap);\n");
+        sb_append(sb, "    if (!out) { pclose(pipe); sub_die(\"exec: out of memory\"); }\n");
+        sb_append(sb, "    char buf[1024];\n");
+        sb_append(sb, "    while (fgets(buf, sizeof(buf), pipe)) {\n");
+        sb_append(sb, "        size_t n = strlen(buf);\n");
+        sb_append(sb, "        if (len + n + 1 > cap) {\n");
+        sb_append(sb, "            while (len + n + 1 > cap) cap *= 2;\n");
+        sb_append(sb, "            out = (char*)realloc(out, cap); if (!out) sub_die(\"exec: out of memory\");\n");
+        sb_append(sb, "        }\n");
+        sb_append(sb, "        memcpy(out + len, buf, n); len += n;\n");
+        sb_append(sb, "    }\n");
+        sb_append(sb, "    out[len] = 0;\n");
+        sb_append(sb, "#ifdef _WIN32\n    int st = _pclose(pipe); int code = st;\n");
+        sb_append(sb, "#else\n    int st = pclose(pipe); int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);\n#endif\n");
+        sb_append(sb, "    SubObject* r = sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(r, \"code\", GEN_VK_INT, (long long)code);\n");
+        sb_append(sb, "    sub_obj_set(r, \"out\", GEN_VK_STRING, (long long)(intptr_t)out);\n");
+        sb_append(sb, "    return r;\n}\n");
+        sb_append(sb, "static SubObject* sub_exec_argv(SubArray* arr) {\n");
+        sb_append(sb, "    if (!arr || arr->count < 1) sub_die(\"exec_argv requires a non-empty array\");\n");
+        sb_append(sb, "    long long argc = arr->count;\n");
+        sb_append(sb, "    char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));\n");
+        sb_append(sb, "    if (!argv) sub_die(\"exec_argv: out of memory\");\n");
+        sb_append(sb, "    for (long long i = 0; i < argc; i++) {\n");
+        sb_append(sb, "        int k = (arr->kind == GEN_VK_DYNAMIC) ? arr->kinds[i] : arr->kind;\n");
+        sb_append(sb, "        argv[i] = sub_val_format(k, arr->items[i]);\n");
+        sb_append(sb, "    }\n");
+        sb_append(sb, "    if (!argv[0] || !argv[0][0]) sub_die(\"exec_argv: empty executable name\");\n");
+        sb_append(sb, "#ifdef _WIN32\n");
+        sb_append(sb, "    intptr_t rc = _spawnvp(_P_WAIT, argv[0], (const char* const*)argv);\n");
+        sb_append(sb, "    int code = (rc < 0) ? 127 : (int)rc;\n");
+        sb_append(sb, "    char* ob = sub_strdup(\"\"); char* eb = sub_strdup(rc < 0 ? strerror(errno) : \"\");\n");
+        sb_append(sb, "#else\n");
+        sb_append(sb, "    int op[2] = {-1,-1}, ep[2] = {-1,-1};\n");
+        sb_append(sb, "    if (pipe(op) != 0 || pipe(ep) != 0) sub_die(\"exec_argv: pipe failed\");\n");
+        sb_append(sb, "    pid_t pid = fork();\n");
+        sb_append(sb, "    if (pid < 0) sub_die(\"exec_argv: fork failed\");\n");
+        sb_append(sb, "    if (pid == 0) {\n");
+        sb_append(sb, "        dup2(op[1], STDOUT_FILENO); dup2(ep[1], STDERR_FILENO);\n");
+        sb_append(sb, "        close(op[0]); close(op[1]); close(ep[0]); close(ep[1]);\n");
+        sb_append(sb, "        execvp(argv[0], argv);\n");
+        sb_append(sb, "        const char* m = strerror(errno); if (m) { ssize_t u1 = write(STDERR_FILENO, m, strlen(m)); ssize_t u2 = write(STDERR_FILENO, \"\\n\", 1); (void)u1; (void)u2; }\n");
+        sb_append(sb, "        _exit(127);\n");
+        sb_append(sb, "    }\n");
+        sb_append(sb, "    close(op[1]); close(ep[1]);\n");
+        sb_append(sb, "    size_t oc = 4096, ol = 0, ec = 4096, el = 0, mc = 16*1024*1024;\n");
+        sb_append(sb, "    char* ob = (char*)malloc(oc); char* eb = (char*)malloc(ec);\n");
+        sb_append(sb, "    int ofd = op[0], efd = ep[0];\n");
+        sb_append(sb, "    while ((ofd >= 0 || efd >= 0) && ob && eb) {\n");
+        sb_append(sb, "        fd_set rf; FD_ZERO(&rf); int mf = -1;\n");
+        sb_append(sb, "        if (ofd >= 0) { FD_SET(ofd, &rf); if (ofd > mf) mf = ofd; }\n");
+        sb_append(sb, "        if (efd >= 0) { FD_SET(efd, &rf); if (efd > mf) mf = efd; }\n");
+        sb_append(sb, "        int rv = select(mf + 1, &rf, NULL, NULL, NULL);\n");
+        sb_append(sb, "        if (rv < 0) { if (errno == EINTR) continue; break; }\n");
+        sb_append(sb, "        char tmp[4096];\n");
+        sb_append(sb, "        if (ofd >= 0 && FD_ISSET(ofd, &rf)) {\n");
+        sb_append(sb, "            ssize_t n = read(ofd, tmp, sizeof(tmp));\n");
+        sb_append(sb, "            if (n <= 0) { close(ofd); ofd = -1; }\n");
+        sb_append(sb, "            else if (ol < mc) { size_t tk = (size_t)n; if (ol + tk > mc) tk = mc - ol; while (ol + tk + 1 > oc) { oc *= 2; ob = (char*)realloc(ob, oc); } if (ob) { memcpy(ob + ol, tmp, tk); ol += tk; } }\n");
+        sb_append(sb, "        }\n");
+        sb_append(sb, "        if (efd >= 0 && FD_ISSET(efd, &rf)) {\n");
+        sb_append(sb, "            ssize_t n = read(efd, tmp, sizeof(tmp));\n");
+        sb_append(sb, "            if (n <= 0) { close(efd); efd = -1; }\n");
+        sb_append(sb, "            else if (el < mc) { size_t tk = (size_t)n; if (el + tk > mc) tk = mc - el; while (el + tk + 1 > ec) { ec *= 2; eb = (char*)realloc(eb, ec); } if (eb) { memcpy(eb + el, tmp, tk); el += tk; } }\n");
+        sb_append(sb, "        }\n");
+        sb_append(sb, "    }\n");
+        sb_append(sb, "    if (ofd >= 0) close(ofd); if (efd >= 0) close(efd);\n");
+        sb_append(sb, "    int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}\n");
+        sb_append(sb, "    int code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : st);\n");
+        sb_append(sb, "    if (ob) ob[ol] = 0; else ob = sub_strdup(\"\");\n");
+        sb_append(sb, "    if (eb) eb[el] = 0; else eb = sub_strdup(\"\");\n");
+        sb_append(sb, "#endif\n");
+        sb_append(sb, "    for (long long i = 0; i < argc; i++) free(argv[i]); free(argv);\n");
+        sb_append(sb, "    SubObject* r = sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(r, \"code\", GEN_VK_INT, (long long)code);\n");
+        sb_append(sb, "    sub_obj_set(r, \"out\", GEN_VK_STRING, (long long)(intptr_t)ob);\n");
+        sb_append(sb, "    sub_obj_set(r, \"err\", GEN_VK_STRING, (long long)(intptr_t)eb);\n");
+        sb_append(sb, "    sub_obj_set(r, \"ok\", GEN_VK_BOOL, (long long)(code == 0));\n");
+        sb_append(sb, "    return r;\n}\n\n");
+    }
 
     /* Networking builtins: the same minimal HTTP/1.1-over-sockets client the
        interpreter has, so a program using net_fetch means the same thing
@@ -3949,50 +4236,155 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    len+=(size_t)snprintf(hdr+len,cap-len,\"\\r\\n\");\n");
         sb_append(sb, "    long long w1=sub_tls_write_raw(id,hdr,len); free(hdr); if(w1<0)return -1;\n");
         sb_append(sb, "    long long w2=bl>0?sub_tls_write_raw(id,body,bl):0; return w2<0?-1:w1+w2;\n}\n");
+        sb_append(sb, "static int sub_https_parse_url(const char* url, int* is_h, char* host, size_t hc, int* port, char* path, size_t pc) {\n");
+        sb_append(sb, "    if (!url||!*url) return 0; int h=0; const char* rest=NULL;\n");
+        sb_append(sb, "    if (strncmp(url,\"https://\",8)==0){h=1;rest=url+8;} else if (strncmp(url,\"http://\",7)==0){h=0;rest=url+7;} else return 0;\n");
+        sb_append(sb, "    const char* sl=strchr(rest,'/'); const char* qm=strchr(rest,'?'); const char* end=rest+strlen(rest);\n");
+        sb_append(sb, "    if (sl&&sl<end) end=sl; if (qm&&qm<end) end=qm;\n");
+        sb_append(sb, "    size_t hpl=(size_t)(end-rest); if (!hpl||hpl>=256||hpl>=hc) return 0;\n");
+        sb_append(sb, "    char hp[256]; memcpy(hp,rest,hpl); hp[hpl]=0; int p=h?443:80; char* col=strrchr(hp,':'); if(col){*col=0; p=atoi(col+1);}\n");
+        sb_append(sb, "    if (!hp[0]||p<=0||p>65535) return 0; snprintf(host,hc,\"%%s\",hp); *is_h=h; *port=p;\n");
+        sb_append(sb, "    if (*end=='/') snprintf(path,pc,\"%%s\",end); else if (*end=='?') snprintf(path,pc,\"/%%s\",end); else snprintf(path,pc,\"/\");\n");
+        sb_append(sb, "    return 1;\n}\n");
+        sb_append(sb, "static int sub_https_resolve_redir(const char* cur, const char* loc, char* out, size_t oc, int* xo) {\n");
+        sb_append(sb, "    if (!cur||!loc||!*loc||!out||oc<16) return 0;\n");
+        sb_append(sb, "    for (const char* p=loc; *p; p++) if (*p=='\\r'||*p=='\\n') return 0;\n");
+        sb_append(sb, "    int ch=0, cp=0; char cho[256], cpa[2048]; if (!sub_https_parse_url(cur,&ch,cho,sizeof cho,&cp,cpa,sizeof cpa)) return 0;\n");
+        sb_append(sb, "    if (strncmp(loc,\"https://\",8)==0||strncmp(loc,\"http://\",7)==0) { if (strlen(loc)>=oc) return 0; snprintf(out,oc,\"%%s\",loc); }\n");
+        sb_append(sb, "    else if (strncmp(loc,\"//\",2)==0) { int n=snprintf(out,oc,\"%%s:%%s\",ch?\"https\":\"http\",loc); if(n<=0||(size_t)n>=oc) return 0; }\n");
+        sb_append(sb, "    else if (loc[0]=='/') { int dp=ch?443:80; int n=(cp==dp)?snprintf(out,oc,\"%%s://%%s%%s\",ch?\"https\":\"http\",cho,loc):snprintf(out,oc,\"%%s://%%s:%%d%%s\",ch?\"https\":\"http\",cho,cp,loc); if(n<=0||(size_t)n>=oc) return 0; }\n");
+        sb_append(sb, "    else { const char* col=strchr(loc,':'); const char* sl=strchr(loc,'/'); if (col&&(!sl||col<sl)) return 0;\n");
+        sb_append(sb, "        char dir[2048]; snprintf(dir,sizeof dir,\"%%s\",cpa); char* ls=strrchr(dir,'/'); if(ls) ls[1]=0; else snprintf(dir,sizeof dir,\"/\");\n");
+        sb_append(sb, "        int dp=ch?443:80; int n=(cp==dp)?snprintf(out,oc,\"%%s://%%s%%s%%s\",ch?\"https\":\"http\",cho,dir,loc):snprintf(out,oc,\"%%s://%%s:%%d%%s%%s\",ch?\"https\":\"http\",cho,cp,dir,loc); if(n<=0||(size_t)n>=oc) return 0; }\n");
+        sb_append(sb, "    int nh=0, np=0; char nho[256], npa[2048]; if (!sub_https_parse_url(out,&nh,nho,sizeof nho,&np,npa,sizeof npa)) return 0;\n");
+        sb_append(sb, "    if (xo) *xo = (nh!=ch || np!=cp || strcasecmp(nho,cho)!=0) ? 1 : 0; return 1;\n}\n");
+        sb_append(sb, "static size_t sub_https_find_hend(const char* b, size_t n, size_t* sep) {\n");
+        sb_append(sb, "    for (size_t i=0;i+3<n;i++) if (b[i]=='\\r'&&b[i+1]=='\\n'&&b[i+2]=='\\r'&&b[i+3]=='\\n'){*sep=4;return i;}\n");
+        sb_append(sb, "    for (size_t i=0;i+1<n;i++) if (b[i]=='\\n'&&b[i+1]=='\\n'){*sep=2;return i;}\n");
+        sb_append(sb, "    *sep=0; return SIZE_MAX;\n}\n");
+        sb_append(sb, "static char* sub_https_dechunk(const char* src, size_t slen, size_t* olen) {\n");
+        sb_append(sb, "    char* out=(char*)malloc(slen+1); if(!out){if(olen)*olen=0; return sub_strdup(\"\");}\n");
+        sb_append(sb, "    size_t pos=0, w=0;\n");
+        sb_append(sb, "    while (pos<slen) { const char* le=(const char*)memchr(src+pos,'\\n',slen-pos); if(!le)break;\n");
+        sb_append(sb, "        size_t ll=(size_t)(le-(src+pos)); char sb2[32]; size_t cl=ll<31?ll:31; memcpy(sb2,src+pos,cl); sb2[cl]=0;\n");
+        sb_append(sb, "        char* sm=strchr(sb2,';'); if(sm)*sm=0; unsigned long cs=strtoul(sb2,NULL,16); pos+=ll+1; if(cs==0)break;\n");
+        sb_append(sb, "        if (pos+cs>slen) cs=(unsigned long)(slen-pos); memcpy(out+w,src+pos,cs); w+=cs; pos+=cs;\n");
+        sb_append(sb, "        if (pos<slen&&src[pos]=='\\r')pos++; if (pos<slen&&src[pos]=='\\n')pos++; }\n");
+        sb_append(sb, "    out[w]=0; if(olen)*olen=w; return out;\n}\n");
+        sb_append(sb, "static int sub_https_plain_conn(const char* host, int port) {\n");
+        sb_append(sb, "    sub_tls_sigp(); struct sockaddr_in sa; if (sub_tls_resv(host,port,&sa,0)!=0) return -1;\n");
+        sb_append(sb, "    int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0) return -1;\n");
+        sb_append(sb, "    if (connect(fd,(struct sockaddr*)&sa,sizeof sa)!=0) { close(fd); return -1; } return fd;\n}\n");
+        sb_append(sb, "static long long sub_https_plain_write(int fd, const void* buf, size_t len) {\n");
+        sb_append(sb, "    const char* p=(const char*)buf; size_t off=0; while (off<len) { ssize_t w=send(fd,p+off,len-off,0); if(w<=0)return -1; off+=(size_t)w; } return (long long)off;\n}\n");
         sb_append(sb, "static SubObject* sub_https_request(const char* method, const char* url, SubObject* hdrs, const char* body, int ver, const char* ca) {\n");
-        sb_append(sb, "    if (!method||!*method||!url||strncmp(url,\"https://\",8)!=0) return NULL;\n");
-        sb_append(sb, "    const char* rest=url+8; const char* sl=strchr(rest,'/'); size_t hpl=sl?(size_t)(sl-rest):strlen(rest);\n");
-        sb_append(sb, "    if (!hpl||hpl>=256) return NULL; char hp[256]; memcpy(hp,rest,hpl); hp[hpl]=0;\n");
-        sb_append(sb, "    int port=443; char* col=strrchr(hp,':'); if(col){*col=0; port=atoi(col+1);}\n");
-        sb_append(sb, "    char sm[32], sp[2048]; sub_tls_san(method,sm,sizeof sm); sub_tls_san(sl?sl:\"/\",sp,sizeof sp);\n");
-        sb_append(sb, "    int id=(int)sub_tls_connect(hp,port,ver,ca); if(id<1)return NULL;\n");
-        sb_append(sb, "    if(!body)body=\"\"; size_t bl=strlen(body), rcap=1024, rlen=0; char* rb=(char*)malloc(rcap);\n");
-        sb_append(sb, "    rlen=(size_t)snprintf(rb,rcap,port==443?\"%%s %%s HTTP/1.1\\r\\nHost: %%s\\r\\n\":\"%%s %%s HTTP/1.1\\r\\nHost: %%s:%%d\\r\\n\",sm,sp,hp,port);\n");
-        sb_append(sb, "    int hua=0, hco=0, hcl=0;\n");
-        sb_append(sb, "    if (hdrs) { for (long long i=0;i<hdrs->count;i++) {\n");
-        sb_append(sb, "        const char* k=hdrs->slots[i].key; if(!k||!*k)continue; char sk[256]; sub_tls_san(k,sk,sizeof sk); if(!sk[0]||strchr(sk,':')||strcasecmp(sk,\"Host\")==0)continue;\n");
-        sb_append(sb, "        if(strcasecmp(sk,\"User-Agent\")==0)hua=1; if(strcasecmp(sk,\"Connection\")==0)hco=1; if(strcasecmp(sk,\"Content-Length\")==0)hcl=1;\n");
-        sb_append(sb, "        char* rv=sub_val_format(hdrs->slots[i].kind,hdrs->slots[i].val); size_t vl=strlen(rv); char* sv=(char*)malloc(vl+1); sub_tls_san(rv,sv,vl+1); free(rv);\n");
-        sb_append(sb, "        while(rlen+strlen(sk)+strlen(sv)+128>rcap){rcap*=2; rb=(char*)realloc(rb,rcap);}\n");
-        sb_append(sb, "        rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"%%s: %%s\\r\\n\",sk,sv); free(sv);\n    } }\n");
-        sb_append(sb, "    if(!hua) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"User-Agent: SUB-HTTPS/1.0\\r\\n\");\n");
-        sb_append(sb, "    if(!hco) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Connection: close\\r\\n\");\n");
-        sb_append(sb, "    if(!hcl&&bl>0) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Content-Length: %%zu\\r\\n\",bl);\n");
-        sb_append(sb, "    rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"\\r\\n\");\n");
-        sb_append(sb, "    long long w1=sub_tls_write_raw(id,rb,rlen); free(rb); long long w2=(w1>=0&&bl>0)?sub_tls_write_raw(id,body,bl):0;\n");
-        sb_append(sb, "    if(w1<0||w2<0){sub_tls_close(id);return NULL;}\n");
-        sb_append(sb, "    const char *pr=\"\", *ci=\"\";\n");
-        sb_append(sb, "    if (g_tls[id].ssl){ if(g_ssl.ssl_ver){const char* t=g_ssl.ssl_ver(g_tls[id].ssl); if(t)pr=t;} if(g_ssl.cur_ciph&&g_ssl.ciph_name){const void* x=g_ssl.cur_ciph(g_tls[id].ssl); if(x){const char* t=g_ssl.ciph_name(x); if(t)ci=t;}} }\n");
-        sb_append(sb, "    size_t cap=8192, len=0; char* resp=(char*)malloc(cap+1);\n");
-        sb_append(sb, "    for(;;){ if(len+4096>cap){ if(cap>=16*1024*1024)break; cap*=2; resp=(char*)realloc(resp,cap+1); } long long n=sub_tls_read_raw(id,resp+len,cap-len); if(n<=0)break; len+=(size_t)n; }\n");
-        sb_append(sb, "    resp[len]=0; sub_tls_close(id);\n");
-        sb_append(sb, "    char* p=strstr(resp,\"\\r\\n\\r\\n\"); size_t he=0, sep=0; if(p){he=(size_t)(p-resp);sep=4;} else { char* p2=strstr(resp,\"\\n\\n\"); if(p2){he=(size_t)(p2-resp);sep=2;} else {free(resp);return NULL;} }\n");
-        sb_append(sb, "    size_t bo=he+sep; resp[he]=0; char* le=strchr(resp,'\\n'); char* hs=le?(le+1):(resp+he); if(le){if(le>resp&&le[-1]=='\\r')le[-1]=0;*le=0;}\n");
-        sb_append(sb, "    int status=0; char* spc=strchr(resp,' '); if(spc) status=atoi(spc+1);\n");
-        sb_append(sb, "    SubObject* rh=sub_object_new(); long long clen=-1; char* cur=hs;\n");
-        sb_append(sb, "    while(cur<resp+he&&*cur){ char* nl=strchr(cur,'\\n'); char* nc=nl?(nl+1):(resp+he); if(nl){if(nl>cur&&nl[-1]=='\\r')nl[-1]=0;*nl=0;}\n");
-        sb_append(sb, "        char* c=strchr(cur,':'); if(c){ *c=0; char* k=cur; while(*k==' '||*k=='\\t')k++; size_t kl=strlen(k); while(kl>0&&(k[kl-1]==' '||k[kl-1]=='\\t'))k[--kl]=0; for(size_t i=0;i<kl;i++)k[i]=(char)tolower((unsigned char)k[i]);\n");
-        sb_append(sb, "        char* v=c+1; while(*v==' '||*v=='\\t')v++; size_t vl=strlen(v); while(vl>0&&(v[vl-1]==' '||v[vl-1]=='\\t'||v[vl-1]=='\\r'))v[--vl]=0;\n");
-        sb_append(sb, "        sub_obj_set(rh,k,GEN_VK_STRING,(long long)(intptr_t)sub_strdup(v)); if(strcmp(k,\"content-length\")==0) clen=strtoll(v,NULL,10); }\n        if(!nl)break; cur=nc; }\n");
-        sb_append(sb, "    size_t rbl=(len>bo)?(len-bo):0; if(clen>=0&&(size_t)clen<rbl)rbl=(size_t)clen;\n");
-        sb_append(sb, "    char* rb2=(char*)malloc(rbl+1); if(rbl>0)memcpy(rb2,resp+bo,rbl); rb2[rbl]=0; free(resp);\n");
-        sb_append(sb, "    SubObject* out=sub_object_new();\n");
-        sb_append(sb, "    sub_obj_set(out,\"status\",GEN_VK_INT,(long long)status);\n");
-        sb_append(sb, "    sub_obj_set(out,\"ok\",GEN_VK_BOOL,(long long)(status>=200&&status<300));\n");
-        sb_append(sb, "    sub_obj_set(out,\"headers\",GEN_VK_OBJECT,(long long)(intptr_t)rh);\n");
-        sb_append(sb, "    sub_obj_set(out,\"body\",GEN_VK_STRING,(long long)(intptr_t)rb2);\n");
-        sb_append(sb, "    sub_obj_set(out,\"protocol\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(pr));\n");
-        sb_append(sb, "    sub_obj_set(out,\"cipher\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(ci));\n    return out;\n}\n");
+        sb_append(sb, "    if (!method||!*method||!url||!*url) return NULL;\n");
+        sb_append(sb, "    char curl[4096]; snprintf(curl,sizeof curl,\"%%s\",url);\n");
+        sb_append(sb, "    char sm[32]; sub_tls_san(method,sm,sizeof sm); if(!sm[0]) snprintf(sm,sizeof sm,\"GET\");\n");
+        sb_append(sb, "    const char* cbody=body?body:\"\"; int sauth=0;\n");
+        sb_append(sb, "    for (int hop=0; hop<=5; hop++) {\n");
+        sb_append(sb, "        int ish=0, port=0; char hp[256], pa[2048]; if (!sub_https_parse_url(curl,&ish,hp,sizeof hp,&port,pa,sizeof pa)) return NULL;\n");
+        sb_append(sb, "        char sp[2048]; sub_tls_san(pa,sp,sizeof sp);\n");
+        sb_append(sb, "        int id = ish ? (int)sub_tls_connect(hp,port,ver,ca) : sub_https_plain_conn(hp,port);\n");
+        sb_append(sb, "        if (id < (ish?1:0)) return NULL;\n");
+        sb_append(sb, "        size_t bl=strlen(cbody), rcap=1024, rlen=0; char* rb=(char*)malloc(rcap);\n");
+        sb_append(sb, "        int dp=ish?443:80;\n");
+        sb_append(sb, "        rlen=(size_t)snprintf(rb,rcap,port==dp?\"%%s %%s HTTP/1.1\\r\\nHost: %%s\\r\\n\":\"%%s %%s HTTP/1.1\\r\\nHost: %%s:%%d\\r\\n\",sm,sp,hp,port);\n");
+        sb_append(sb, "        int hua=0, hco=0, hcl=0;\n");
+        sb_append(sb, "        if (hdrs) { for (long long i=0;i<hdrs->count;i++) {\n");
+        sb_append(sb, "            const char* k=hdrs->slots[i].key; if(!k||!*k)continue; char sk[256]; sub_tls_san(k,sk,sizeof sk);\n");
+        sb_append(sb, "            if(!sk[0]||strchr(sk,':')||strcasecmp(sk,\"Host\")==0)continue;\n");
+        sb_append(sb, "            if(sauth&&(strcasecmp(sk,\"Authorization\")==0||strcasecmp(sk,\"Proxy-Authorization\")==0||strcasecmp(sk,\"Cookie\")==0))continue;\n");
+        sb_append(sb, "            if(strcasecmp(sk,\"User-Agent\")==0)hua=1; if(strcasecmp(sk,\"Connection\")==0)hco=1; if(strcasecmp(sk,\"Content-Length\")==0)hcl=1;\n");
+        sb_append(sb, "            char* rv=sub_val_format(hdrs->slots[i].kind,hdrs->slots[i].val); size_t vl=strlen(rv); char* sv=(char*)malloc(vl+1); sub_tls_san(rv,sv,vl+1); free(rv);\n");
+        sb_append(sb, "            while(rlen+strlen(sk)+strlen(sv)+128>rcap){rcap*=2; rb=(char*)realloc(rb,rcap);}\n");
+        sb_append(sb, "            rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"%%s: %%s\\r\\n\",sk,sv); free(sv);\n        } }\n");
+        sb_append(sb, "        if(!hua) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"User-Agent: SUB-HTTPS/1.0\\r\\n\");\n");
+        sb_append(sb, "        if(!hco) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Connection: close\\r\\n\");\n");
+        sb_append(sb, "        if(!hcl&&bl>0) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Content-Length: %%zu\\r\\n\",bl);\n");
+        sb_append(sb, "        rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"\\r\\n\");\n");
+        sb_append(sb, "        long long w1 = ish ? sub_tls_write_raw(id,rb,rlen) : sub_https_plain_write(id,rb,rlen); free(rb);\n");
+        sb_append(sb, "        long long w2 = (w1>=0&&bl>0) ? (ish ? sub_tls_write_raw(id,cbody,bl) : sub_https_plain_write(id,cbody,bl)) : 0;\n");
+        sb_append(sb, "        if(w1<0||w2<0){ if(ish)sub_tls_close(id); else close(id); return NULL; }\n");
+        sb_append(sb, "        const char *pr=\"\", *ci=\"\";\n");
+        sb_append(sb, "        if (ish && g_tls[id].ssl){ if(g_ssl.ssl_ver){const char* t=g_ssl.ssl_ver(g_tls[id].ssl); if(t)pr=t;} if(g_ssl.cur_ciph&&g_ssl.ciph_name){const void* x=g_ssl.cur_ciph(g_tls[id].ssl); if(x){const char* t=g_ssl.ciph_name(x); if(t)ci=t;}} }\n");
+        sb_append(sb, "        size_t cap=8192, len=0; char* resp=(char*)malloc(cap+1);\n");
+        sb_append(sb, "        for(;;){ if(len+4096>cap){ if(cap>=16*1024*1024)break; cap*=2; resp=(char*)realloc(resp,cap+1); } long long n = ish ? sub_tls_read_raw(id,resp+len,cap-len) : (long long)recv(id,resp+len,cap-len,0); if(n<=0)break; len+=(size_t)n; }\n");
+        sb_append(sb, "        resp[len]=0; if(ish)sub_tls_close(id); else close(id); if(len==0){free(resp);return NULL;}\n");
+        sb_append(sb, "        size_t sep=0, he=sub_https_find_hend(resp,len,&sep); if(he==SIZE_MAX){free(resp);return NULL;}\n");
+        sb_append(sb, "        size_t bo=he+sep; resp[he]=0; char* le=strchr(resp,'\\n'); char* hs=le?(le+1):(resp+he); if(le){if(le>resp&&le[-1]=='\\r')le[-1]=0;*le=0;}\n");
+        sb_append(sb, "        int status=0; char* spc=strchr(resp,' '); if(spc) status=atoi(spc+1);\n");
+        sb_append(sb, "        SubObject* rh=sub_object_new(); long long clen=-1; int is_ch=0; char loc[2048]=\"\"; char* cur=hs;\n");
+        sb_append(sb, "        while(cur<resp+he&&*cur){ char* nl=strchr(cur,'\\n'); char* nc=nl?(nl+1):(resp+he); if(nl){if(nl>cur&&nl[-1]=='\\r')nl[-1]=0;*nl=0;}\n");
+        sb_append(sb, "            char* c=strchr(cur,':'); if(c){ *c=0; char* k=cur; while(*k==' '||*k=='\\t')k++; size_t kl=strlen(k); while(kl>0&&(k[kl-1]==' '||k[kl-1]=='\\t'))k[--kl]=0; for(size_t i=0;i<kl;i++)k[i]=(char)tolower((unsigned char)k[i]);\n");
+        sb_append(sb, "            char* v=c+1; while(*v==' '||*v=='\\t')v++; size_t vl=strlen(v); while(vl>0&&(v[vl-1]==' '||v[vl-1]=='\\t'||v[vl-1]=='\\r'))v[--vl]=0;\n");
+        sb_append(sb, "            sub_obj_set(rh,k,GEN_VK_STRING,(long long)(intptr_t)sub_strdup(v)); if(strcmp(k,\"content-length\")==0) clen=strtoll(v,NULL,10); if(strcmp(k,\"transfer-encoding\")==0&&strstr(v,\"chunked\")) is_ch=1; if(strcmp(k,\"location\")==0) snprintf(loc,sizeof loc,\"%%s\",v); }\n            if(!nl)break; cur=nc; }\n");
+        sb_append(sb, "        if ((status==301||status==302||status==303||status==307||status==308)&&loc[0]&&hop<5) {\n");
+        sb_append(sb, "            char nu[4096]; int xo=0; if (sub_https_resolve_redir(curl,loc,nu,sizeof nu,&xo)) {\n");
+        sb_append(sb, "                if (xo) sauth=1; if (status==303||((status==301||status==302)&&strcasecmp(sm,\"POST\")==0)){snprintf(sm,sizeof sm,\"GET\"); cbody=\"\";}\n");
+        sb_append(sb, "                snprintf(curl,sizeof curl,\"%%s\",nu); free(resp); continue; } }\n");
+        sb_append(sb, "        size_t rbl=(len>bo)?(len-bo):0; char* rb2=NULL;\n");
+        sb_append(sb, "        if (is_ch) { rb2=sub_https_dechunk(resp+bo,rbl,NULL); } else { if(clen>=0&&(size_t)clen<rbl)rbl=(size_t)clen; rb2=(char*)malloc(rbl+1); if(rbl>0)memcpy(rb2,resp+bo,rbl); rb2[rbl]=0; }\n");
+        sb_append(sb, "        free(resp); SubObject* out=sub_object_new();\n");
+        sb_append(sb, "        sub_obj_set(out,\"status\",GEN_VK_INT,(long long)status);\n");
+        sb_append(sb, "        sub_obj_set(out,\"ok\",GEN_VK_BOOL,(long long)(status>=200&&status<300));\n");
+        sb_append(sb, "        sub_obj_set(out,\"headers\",GEN_VK_OBJECT,(long long)(intptr_t)rh);\n");
+        sb_append(sb, "        sub_obj_set(out,\"body\",GEN_VK_STRING,(long long)(intptr_t)rb2);\n");
+        sb_append(sb, "        sub_obj_set(out,\"protocol\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(pr));\n");
+        sb_append(sb, "        sub_obj_set(out,\"cipher\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(ci)); return out;\n    }\n    return NULL;\n}\n");
+        sb_append(sb, "static SubObject* sub_https_dl_res(int ok, int st, long long bytes, const char* sha, const char* err) {\n");
+        sb_append(sb, "    SubObject* o=sub_object_new();\n");
+        sb_append(sb, "    sub_obj_set(o,\"ok\",GEN_VK_BOOL,(long long)(ok!=0)); sub_obj_set(o,\"status\",GEN_VK_INT,(long long)st);\n");
+        sb_append(sb, "    sub_obj_set(o,\"bytes\",GEN_VK_INT,bytes); sub_obj_set(o,\"sha256\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(sha?sha:\"\"));\n");
+        sb_append(sb, "    sub_obj_set(o,\"error\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(err?err:\"\")); return o;\n}\n");
+        sb_append(sb, "static SubObject* sub_https_download(const char* url, const char* dest, SubObject* hdrs, int ver, const char* ca) {\n");
+        sb_append(sb, "    if (!url||!*url) return sub_https_dl_res(0,0,0,\"\",\"empty URL\");\n");
+        sb_append(sb, "    if (!dest||!*dest) return sub_https_dl_res(0,0,0,\"\",\"empty destination path\");\n");
+        sb_append(sb, "    char curl[4096]; snprintf(curl,sizeof curl,\"%%s\",url); int sauth=0;\n");
+        sb_append(sb, "    for (int hop=0; hop<=5; hop++) {\n");
+        sb_append(sb, "        int ish=0, port=0; char hp[256], pa[2048]; if (!sub_https_parse_url(curl,&ish,hp,sizeof hp,&port,pa,sizeof pa)) return sub_https_dl_res(0,0,0,\"\",\"invalid URL\");\n");
+        sb_append(sb, "        char sp[2048]; sub_tls_san(pa,sp,sizeof sp);\n");
+        sb_append(sb, "        int id = ish ? (int)sub_tls_connect(hp,port,ver,ca) : sub_https_plain_conn(hp,port);\n");
+        sb_append(sb, "        if (id < (ish?1:0)) return sub_https_dl_res(0,0,0,\"\",ish&&g_tls_err[0]?g_tls_err:\"connect failed\");\n");
+        sb_append(sb, "        size_t rcap=1024, rlen=0; char* rb=(char*)malloc(rcap); int dp=ish?443:80;\n");
+        sb_append(sb, "        rlen=(size_t)snprintf(rb,rcap,port==dp?\"GET %%s HTTP/1.1\\r\\nHost: %%s\\r\\n\":\"GET %%s HTTP/1.1\\r\\nHost: %%s:%%d\\r\\n\",sp,hp,port);\n");
+        sb_append(sb, "        int hua=0, hco=0;\n");
+        sb_append(sb, "        if (hdrs) { for (long long i=0;i<hdrs->count;i++) {\n");
+        sb_append(sb, "            const char* k=hdrs->slots[i].key; if(!k||!*k)continue; char sk[256]; sub_tls_san(k,sk,sizeof sk);\n");
+        sb_append(sb, "            if(!sk[0]||strchr(sk,':')||strcasecmp(sk,\"Host\")==0)continue;\n");
+        sb_append(sb, "            if(sauth&&(strcasecmp(sk,\"Authorization\")==0||strcasecmp(sk,\"Proxy-Authorization\")==0||strcasecmp(sk,\"Cookie\")==0))continue;\n");
+        sb_append(sb, "            if(strcasecmp(sk,\"User-Agent\")==0)hua=1; if(strcasecmp(sk,\"Connection\")==0)hco=1;\n");
+        sb_append(sb, "            char* rv=sub_val_format(hdrs->slots[i].kind,hdrs->slots[i].val); size_t vl=strlen(rv); char* sv=(char*)malloc(vl+1); sub_tls_san(rv,sv,vl+1); free(rv);\n");
+        sb_append(sb, "            while(rlen+strlen(sk)+strlen(sv)+128>rcap){rcap*=2; rb=(char*)realloc(rb,rcap);}\n");
+        sb_append(sb, "            rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"%%s: %%s\\r\\n\",sk,sv); free(sv);\n        } }\n");
+        sb_append(sb, "        if(!hua) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"User-Agent: SUB-HTTPS/1.0\\r\\n\");\n");
+        sb_append(sb, "        if(!hco) rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"Connection: close\\r\\n\");\n");
+        sb_append(sb, "        rlen+=(size_t)snprintf(rb+rlen,rcap-rlen,\"\\r\\n\");\n");
+        sb_append(sb, "        long long w1 = ish ? sub_tls_write_raw(id,rb,rlen) : sub_https_plain_write(id,rb,rlen); free(rb);\n");
+        sb_append(sb, "        if (w1<0) { if(ish)sub_tls_close(id); else close(id); return sub_https_dl_res(0,0,0,\"\",\"send failed\"); }\n");
+        sb_append(sb, "        size_t cap=16384, len=0, mdl=64*1024*1024; char* resp=(char*)malloc(cap+1);\n");
+        sb_append(sb, "        for(;;){ if(len+8192>cap){ if(cap>=mdl)break; size_t nc=cap*2; if(nc>mdl)nc=mdl; resp=(char*)realloc(resp,nc+1); cap=nc; } long long n = ish ? sub_tls_read_raw(id,resp+len,cap-len) : (long long)recv(id,resp+len,cap-len,0); if(n<=0)break; len+=(size_t)n; }\n");
+        sb_append(sb, "        resp[len]=0; if(ish)sub_tls_close(id); else close(id); if(len==0){free(resp);return sub_https_dl_res(0,0,0,\"\",\"empty response\");}\n");
+        sb_append(sb, "        size_t sep=0, he=sub_https_find_hend(resp,len,&sep); if(he==SIZE_MAX){free(resp);return sub_https_dl_res(0,0,0,\"\",\"malformed HTTP\");}\n");
+        sb_append(sb, "        size_t bo=he+sep; resp[he]=0; char* le=strchr(resp,'\\n'); char* hs=le?(le+1):(resp+he); if(le){if(le>resp&&le[-1]=='\\r')le[-1]=0;*le=0;}\n");
+        sb_append(sb, "        int status=0; char* spc=strchr(resp,' '); if(spc) status=atoi(spc+1);\n");
+        sb_append(sb, "        long long clen=-1; int is_ch=0; char loc[2048]=\"\"; char* cur=hs;\n");
+        sb_append(sb, "        while(cur<resp+he&&*cur){ char* nl=strchr(cur,'\\n'); char* nc=nl?(nl+1):(resp+he); if(nl){if(nl>cur&&nl[-1]=='\\r')nl[-1]=0;*nl=0;}\n");
+        sb_append(sb, "            char* c=strchr(cur,':'); if(c){ *c=0; char* k=cur; while(*k==' '||*k=='\\t')k++; size_t kl=strlen(k); while(kl>0&&(k[kl-1]==' '||k[kl-1]=='\\t'))k[--kl]=0; for(size_t i=0;i<kl;i++)k[i]=(char)tolower((unsigned char)k[i]);\n");
+        sb_append(sb, "            char* v=c+1; while(*v==' '||*v=='\\t')v++; size_t vl=strlen(v); while(vl>0&&(v[vl-1]==' '||v[vl-1]=='\\t'||v[vl-1]=='\\r'))v[--vl]=0;\n");
+        sb_append(sb, "            if(strcmp(k,\"content-length\")==0) clen=strtoll(v,NULL,10); if(strcmp(k,\"transfer-encoding\")==0&&strstr(v,\"chunked\")) is_ch=1; if(strcmp(k,\"location\")==0) snprintf(loc,sizeof loc,\"%%s\",v); }\n            if(!nl)break; cur=nc; }\n");
+        sb_append(sb, "        if ((status==301||status==302||status==303||status==307||status==308)&&loc[0]&&hop<5) {\n");
+        sb_append(sb, "            char nu[4096]; int xo=0; if (sub_https_resolve_redir(curl,loc,nu,sizeof nu,&xo)) {\n");
+        sb_append(sb, "                if (xo) sauth=1; snprintf(curl,sizeof curl,\"%%s\",nu); free(resp); continue; } }\n");
+        sb_append(sb, "        if (status<200||status>=300) { free(resp); char em[64]; snprintf(em,sizeof em,\"HTTP status %%d\",status); return sub_https_dl_res(0,status,0,\"\",em); }\n");
+        sb_append(sb, "        size_t rbl=(len>bo)?(len-bo):0; const char* wp=resp+bo; size_t wl=rbl; char* dec=NULL;\n");
+        sb_append(sb, "        if (is_ch) { dec=sub_https_dechunk(resp+bo,rbl,&wl); wp=dec; } else if (clen>=0&&(size_t)clen<wl) wl=(size_t)clen;\n");
+        sb_append(sb, "        FILE* fp=fopen(dest,\"wb\"); if(!fp){free(dec);free(resp);return sub_https_dl_res(0,status,0,\"\",strerror(errno));}\n");
+        sb_append(sb, "        size_t wr=wl>0?fwrite(wp,1,wl,fp):0; int ce=fclose(fp);\n");
+        sb_append(sb, "        if(wr!=wl||ce!=0){free(dec);free(resp);return sub_https_dl_res(0,status,0,\"\",\"file write failed\");}\n");
+        sb_append(sb, "        char* sha=sub_sha256_bytes((const unsigned char*)(wl>0?wp:\"\"),wl);\n");
+        sb_append(sb, "        SubObject* res=sub_https_dl_res(1,status,(long long)wl,sha,\"\"); free(sha); free(dec); free(resp); return res;\n    }\n");
+        sb_append(sb, "    return sub_https_dl_res(0,0,0,\"\",\"too many redirects\");\n}\n");
         sb_append(sb, "#else\n");
         sb_append(sb, "static inline int sub_tls_available(void){return 0;} static inline const char* sub_tls_version(void){return \"\";} static inline const char* sub_tls_last_error(void){return \"TLS not supported on Windows\";}\n");
         sb_append(sb, "static inline long long sub_tls_listen(const char* h,int p,const char* c,const char* k,const char* a){(void)h;(void)p;(void)c;(void)k;(void)a;return -1;}\n");
@@ -4003,7 +4395,12 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "static inline long long sub_https_send_response(int id,int s,const char* c,const char* b){(void)id;(void)s;(void)c;(void)b;return -1;}\n");
         sb_append(sb, "static inline long long sub_https_respond(int id,int s,SubObject* h,const char* b){(void)id;(void)s;(void)h;(void)b;return -1;}\n");
         sb_append(sb, "static inline SubObject* sub_https_request(const char* m,const char* u,SubObject* h,const char* b,int v,const char* a){(void)m;(void)u;(void)h;(void)b;(void)v;(void)a;return NULL;}\n");
+        sb_append(sb, "static inline SubObject* sub_https_download(const char* u,const char* d,SubObject* h,int v,const char* a){(void)u;(void)d;(void)h;(void)v;(void)a; SubObject* o=sub_object_new(); sub_obj_set(o,\"ok\",GEN_VK_BOOL,0); sub_obj_set(o,\"status\",GEN_VK_INT,0); sub_obj_set(o,\"bytes\",GEN_VK_INT,0); sub_obj_set(o,\"sha256\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(\"\")); sub_obj_set(o,\"error\",GEN_VK_STRING,(long long)(intptr_t)sub_strdup(\"TLS not supported on Windows\")); return o;}\n");
         sb_append(sb, "#endif\n\n");
+    }
+
+    if (ast_uses_json_builtin(ast)) {
+        codegen_emit_json_runtime(sb_append_raw, sb);
     }
 
     if (ast_uses_db_builtin(ast)) {
@@ -4109,6 +4506,7 @@ static char* generate_c_code(ASTNode *ast) {
     if (ast && (ast->type == AST_PROGRAM || ast->type == AST_BLOCK)) {
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
             if (stmt->type == AST_FUNCTION_DECL) {
+                if (is_json_stdlib_fn(stmt->value)) continue;
                 ASTNode *prev_fn = infer_enter_function(stmt);
                 emit_c_fn_signature(sb, stmt);
                 sb_append(sb, ";\n");
@@ -4131,6 +4529,7 @@ static char* generate_c_code(ASTNode *ast) {
         int ffi_seq = 0;
         for (ASTNode *stmt = block_first(ast); stmt != NULL; stmt = stmt->next) {
             if (stmt->type == AST_FUNCTION_DECL) {
+                if (is_json_stdlib_fn(stmt->value)) continue;
                 generate_node(sb, stmt, 0);
             } else if (stmt->type == AST_FFI_DECL) {
                 int lid = ffi_seq++;

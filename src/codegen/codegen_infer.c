@@ -202,6 +202,7 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"db_driver", TYPE_STRING},
         {"ffi_error", TYPE_STRING}, {"ffi_call_str", TYPE_STRING},
         {"ffi_read_str", TYPE_STRING},
+        {"json_stringify", TYPE_STRING}, {"json_get_str", TYPE_STRING},
 
         {"int",       TYPE_INT},    {"len",       TYPE_INT},
         {"length",    TYPE_INT},    {"sizeof",    TYPE_INT},
@@ -221,6 +222,7 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"ffi_open", TYPE_INT},     {"ffi_sym", TYPE_INT},
         {"ffi_call_int", TYPE_INT}, {"ffi_alloc", TYPE_INT},
         {"ffi_write_bytes", TYPE_INT},
+        {"json_get_int", TYPE_INT},
 
         {"float",     TYPE_FLOAT},  {"sqrt",      TYPE_FLOAT},
         {"ffi_call_float", TYPE_FLOAT},
@@ -242,17 +244,21 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"db_sqlite_available", TYPE_BOOL}, {"db_close", TYPE_BOOL},
         {"db_begin", TYPE_BOOL},    {"db_commit", TYPE_BOOL},
         {"db_rollback", TYPE_BOOL},
-        {"ffi_close", TYPE_BOOL},
+        {"ffi_close", TYPE_BOOL},   {"json_get_bool", TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
         {"range",     TYPE_ARRAY},  {"keys",      TYPE_ARRAY},
         {"object_keys", TYPE_ARRAY}, {"args",     TYPE_ARRAY},
         {"list_dir",  TYPE_ARRAY},  {"read_bytes", TYPE_ARRAY},
-        {"db_query",  TYPE_ARRAY},
+        {"db_query",  TYPE_ARRAY},  {"json_parse_array", TYPE_ARRAY},
+        {"json_get_arr", TYPE_ARRAY},
 
-        {"exec",      TYPE_OBJECT}, {"http_read_request", TYPE_OBJECT},
+        {"exec",      TYPE_OBJECT}, {"exec_argv", TYPE_OBJECT},
+        {"http_read_request", TYPE_OBJECT},
         {"tls_info",  TYPE_OBJECT}, {"https_read_request", TYPE_OBJECT},
-        {"https_request", TYPE_OBJECT}, {"db_exec", TYPE_OBJECT},
+        {"https_request", TYPE_OBJECT}, {"https_download", TYPE_OBJECT},
+        {"db_exec", TYPE_OBJECT},   {"json_parse", TYPE_OBJECT},
+        {"json_get_obj", TYPE_OBJECT},
 
         {"print",     TYPE_VOID},   {"println",   TYPE_VOID},
         {"show",      TYPE_VOID},   {"eprint",    TYPE_VOID},
@@ -1423,10 +1429,24 @@ static void scan_param_usage(ASTNode *node, const char *pname, DataType *acc,
    Driver
    ---------------------------------------------------------------- */
 
+static int is_json_stdlib_fn_infer(const char *name) {
+    if (!name) return 0;
+    if (strncmp(name, "_json_", 6) == 0) return 1;
+    return strcmp(name, "json_parse") == 0 ||
+           strcmp(name, "json_parse_array") == 0 ||
+           strcmp(name, "json_stringify") == 0 ||
+           strcmp(name, "json_get_str") == 0 ||
+           strcmp(name, "json_get_int") == 0 ||
+           strcmp(name, "json_get_bool") == 0 ||
+           strcmp(name, "json_get_obj") == 0 ||
+           strcmp(name, "json_get_arr") == 0;
+}
+
 static void collect_functions(ASTNode *node, AstSet *seen) {
     WALK_ENTER(seen, node);
 
-    if (node->type == AST_FUNCTION_DECL && node->value && fn_lookup_index(node->value) < 0)
+    if (node->type == AST_FUNCTION_DECL && node->value &&
+        !is_json_stdlib_fn_infer(node->value) && fn_lookup_index(node->value) < 0)
         fn_register_infer(node);
 
     collect_functions(node->left, seen);
@@ -1440,6 +1460,7 @@ static void collect_functions(ASTNode *node, AstSet *seen) {
 
 static void record_props_at(ASTNode *node) {
     if (!node) return;
+    if (g_current_fn && is_json_stdlib_fn_infer(g_current_fn->value)) return;
     if (node->type == AST_VAR_DECL && node->right &&
         node->right->type == AST_OBJECT_LITERAL && node->value) {
         for (int i = 0; i < node->right->child_count; i++) {
@@ -1520,6 +1541,26 @@ static void record_props_at(ASTNode *node) {
         prop_record(NULL, "cipher", TYPE_STRING);
         prop_record(NULL, "peer", TYPE_STRING);
     }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "exec") == 0) {
+        prop_record(NULL, "code", TYPE_INT);
+        prop_record(NULL, "out", TYPE_STRING);
+    }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "exec_argv") == 0) {
+        prop_record(NULL, "code", TYPE_INT);
+        prop_record(NULL, "out", TYPE_STRING);
+        prop_record(NULL, "err", TYPE_STRING);
+        prop_record(NULL, "ok", TYPE_BOOL);
+    }
+    if (node->type == AST_CALL_EXPR && node->value &&
+        strcmp(node->value, "https_download") == 0) {
+        prop_record(NULL, "ok", TYPE_BOOL);
+        prop_record(NULL, "status", TYPE_INT);
+        prop_record(NULL, "bytes", TYPE_INT);
+        prop_record(NULL, "sha256", TYPE_STRING);
+        prop_record(NULL, "error", TYPE_STRING);
+    }
     if ((node->type == AST_VAR_DECL || node->type == AST_CONST_DECL) &&
         node->value && node->right) {
         record_instance_props(node->value, node->right);
@@ -1556,6 +1597,23 @@ static void record_props_at(ASTNode *node) {
             prop_record(node->value, "protocol", TYPE_STRING);
             prop_record(node->value, "cipher", TYPE_STRING);
             prop_record("headers", "*", TYPE_STRING);
+        } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
+                   strcmp(node->right->value, "https_download") == 0) {
+            prop_record(node->value, "ok", TYPE_BOOL);
+            prop_record(node->value, "status", TYPE_INT);
+            prop_record(node->value, "bytes", TYPE_INT);
+            prop_record(node->value, "sha256", TYPE_STRING);
+            prop_record(node->value, "error", TYPE_STRING);
+        } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
+                   strcmp(node->right->value, "exec") == 0) {
+            prop_record(node->value, "code", TYPE_INT);
+            prop_record(node->value, "out", TYPE_STRING);
+        } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
+                   strcmp(node->right->value, "exec_argv") == 0) {
+            prop_record(node->value, "code", TYPE_INT);
+            prop_record(node->value, "out", TYPE_STRING);
+            prop_record(node->value, "err", TYPE_STRING);
+            prop_record(node->value, "ok", TYPE_BOOL);
         } else if (node->right->type == AST_CALL_EXPR && node->right->value &&
                    strcmp(node->right->value, "tls_info") == 0) {
             prop_record(node->value, "protocol", TYPE_STRING);
@@ -1624,7 +1682,7 @@ static void infer_var_decls_pass(ASTNode *node, AstSet *seen, int allow_fallback
                              node->right->child_count == 0);
         if (node->right && !empty_literal &&
             infer_expr_type(node->right) == TYPE_ARRAY) {
-            DataType et = infer_elem_type(node->right);
+            DataType et = infer_elem_type_strict(node->right);
             if (!type_is_unresolved(et))
                 elem_record(node->value, et);
         }
@@ -1638,7 +1696,7 @@ static void infer_var_decls_pass(ASTNode *node, AstSet *seen, int allow_fallback
             if (!type_is_unresolved(rt) && rt != TYPE_VOID && rt != TYPE_NULL) {
                 var_record(node->left->value, rt);
                 if (rt == TYPE_ARRAY) {
-                    DataType et = infer_elem_type(node->right);
+                    DataType et = infer_elem_type_strict(node->right);
                     if (!type_is_unresolved(et))
                         elem_record(node->left->value, et);
                 }
@@ -1876,6 +1934,8 @@ static DataType infer_elem_type_impl(ASTNode *expr, int strict) {
             return TYPE_INT;
         if (fn && strcmp(fn, "db_query") == 0)
             return TYPE_OBJECT;
+        if (fn && (strcmp(fn, "json_get_arr") == 0 || strcmp(fn, "json_parse_array") == 0))
+            return TYPE_GENERIC;
         if (fn) {
             ASTNode *decl = fn_lookup(fn);
             if (decl && !type_is_unresolved(decl->elem_type))
@@ -1890,6 +1950,10 @@ static DataType infer_elem_type_impl(ASTNode *expr, int strict) {
 
 DataType infer_elem_type(ASTNode *expr) {
     return infer_elem_type_impl(expr, g_strict_elem_infer);
+}
+
+DataType infer_elem_type_strict(ASTNode *expr) {
+    return infer_elem_type_impl(expr, 1);
 }
 
 int exponent_is_negative(ASTNode *expr) {
