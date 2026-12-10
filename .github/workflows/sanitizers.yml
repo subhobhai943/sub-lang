@@ -49,13 +49,13 @@ jobs:
       ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:check_initialization_order=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install clang
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -96,7 +96,7 @@ jobs:
       ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build warning-free with -funsigned-char (ARM signedness check on x86-64)
         run: |
@@ -166,7 +166,7 @@ jobs:
     name: Rust runtime (cargo test, clippy, rustfmt)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain with clippy & rustfmt
         run: |

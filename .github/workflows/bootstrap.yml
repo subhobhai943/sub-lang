@@ -39,7 +39,7 @@ jobs:
     name: Bootstrap Gates (G0 / G1a / G1) & subpkg Readiness
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Run bootstrap gate suite (tools/bootstrap_gate.sh)
         run: |

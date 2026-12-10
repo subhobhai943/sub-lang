@@ -37,7 +37,7 @@ jobs:
     name: Runtime & Compile-Time Benchmarks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain for production fast-kernel build
         run: rustup toolchain install stable --profile minimal --no-self-update
@@ -172,7 +172,7 @@ jobs:
           PY
 
       - name: Upload benchmark artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
           path: |

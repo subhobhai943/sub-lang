@@ -47,7 +47,7 @@ jobs:
             opt: -O2
             use_rust: '1'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install clang
         if: matrix.cc == 'clang'
@@ -99,7 +99,7 @@ jobs:
     name: Staged make install & uninstall verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build and install into DESTDIR staging root
         run: |
@@ -146,7 +146,7 @@ jobs:
     name: Full 6-arch ELF, Windows PE32+ & Android verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: make -j"$(nproc)" all
       - run: python3 tests/test_native_asm.py
       - run: python3 tests/test_native_all_arches.py
