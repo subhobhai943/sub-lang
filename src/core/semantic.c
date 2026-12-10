@@ -1365,7 +1365,7 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
         case AST_BLOCK:
             enter_scope(table);
             {
-                ASTNode *child = node->body ? node->body : (node->children ? node->children[0] : NULL);
+                ASTNode *child = node->body ? node->body : ((node->children && node->child_count > 0) ? node->children[0] : NULL);
                 while (child) {
                     check_statement_type(child, table, current_function);
                     child = child->next;
@@ -1377,7 +1377,7 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
         case AST_PROGRAM:
             {
                 predeclare_program_symbols(node, table);
-                ASTNode *stmt = node->body ? node->body : (node->children ? node->children[0] : NULL);
+                ASTNode *stmt = node->body ? node->body : ((node->children && node->child_count > 0) ? node->children[0] : NULL);
                 while (stmt) {
                     check_statement_type(stmt, table, current_function);
                     stmt = stmt->next;

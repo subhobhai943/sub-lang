@@ -3970,11 +3970,6 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "            sub_obj_set(hdrs, k, GEN_VK_STRING, (long long)(intptr_t)sub_strdup(v));\n");
         sb_append(sb, "            if (strcmp(k, \"content-length\") == 0) { clen = strtoll(v, NULL, 10); if (clen < 0) clen = 0; if (clen > 16*1024*1024) clen = 16*1024*1024; }\n");
         sb_append(sb, "        }\n        if (!nl) break; cur = ncur;\n    }\n");
-        sb_append(sb, "    size_t need = body_off + (size_t)clen;\n");
-        sb_append(sb, "    if (need > cap) { char* nb = (char*)realloc(buf, need + 1); if (!nb) { free(raw_path); free(buf); return NULL; } buf = nb; cap = need; }\n");
-        sb_append(sb, "    while (len < need) { ssize_t n; for (;;) { n = recv(fd, buf + len, need - len, 0); if (n < 0 && errno == EINTR) continue; break; } if (n <= 0) break; len += (size_t)n; }\n");
-        sb_append(sb, "    size_t hb = (len > body_off) ? (len - body_off) : 0; if (hb > (size_t)clen) hb = (size_t)clen;\n");
-        sb_append(sb, "    char* body = (char*)malloc(hb + 1); if (hb > 0) memcpy(body, buf + body_off, hb); body[hb] = 0;\n");
         sb_append(sb, "    SubObject* req = sub_object_new();\n");
         sb_append(sb, "    sub_obj_set(req, \"method\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(method));\n");
         sb_append(sb, "    sub_obj_set(req, \"path\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(target));\n");
@@ -3982,6 +3977,11 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    sub_obj_set(req, \"query\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(query));\n");
         sb_append(sb, "    sub_obj_set(req, \"version\", GEN_VK_STRING, (long long)(intptr_t)sub_strdup(ver));\n");
         sb_append(sb, "    sub_obj_set(req, \"headers\", GEN_VK_OBJECT, (long long)(intptr_t)hdrs);\n");
+        sb_append(sb, "    size_t need = body_off + (size_t)clen;\n");
+        sb_append(sb, "    if (need > cap) { char* nb = (char*)realloc(buf, need + 1); if (!nb) { free(buf); return NULL; } buf = nb; cap = need; }\n");
+        sb_append(sb, "    while (len < need) { ssize_t n; for (;;) { n = recv(fd, buf + len, need - len, 0); if (n < 0 && errno == EINTR) continue; break; } if (n <= 0) break; len += (size_t)n; }\n");
+        sb_append(sb, "    size_t hb = (len > body_off) ? (len - body_off) : 0; if (hb > (size_t)clen) hb = (size_t)clen;\n");
+        sb_append(sb, "    char* body = (char*)malloc(hb + 1); if (hb > 0) memcpy(body, buf + body_off, hb); body[hb] = 0;\n");
         sb_append(sb, "    sub_obj_set(req, \"body\", GEN_VK_STRING, (long long)(intptr_t)body);\n");
         sb_append(sb, "    free(buf); return req;\n}\n");
         sb_append(sb, "static long long sub_http_send_response(int fd, int st, const char* ctype, const char* body) {\n");

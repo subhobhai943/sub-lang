@@ -86,6 +86,22 @@ jobs:
         if: runner.os == 'Linux'
         run: CC=${{ matrix.cc }} python3 tests/test_tls_https.py
 
+      - name: Database support tests (SQLite3 & PostgreSQL Wire v3.0)
+        if: runner.os == 'Linux'
+        run: CC=${{ matrix.cc }} python3 tests/test_db.py
+
+      - name: Global and local package system tests
+        if: runner.os == 'Linux'
+        run: CC=${{ matrix.cc }} python3 tests/test_global_packages.py
+
+      - name: Standalone subpkg readiness tests
+        if: runner.os == 'Linux'
+        run: CC=${{ matrix.cc }} python3 tests/test_subpkg_ready.py
+
+      - name: Native assembly kernels & optimization tests
+        if: runner.os == 'Linux' && matrix.os == 'ubuntu-latest'
+        run: python3 tests/test_native_asm.py
+
       - name: Conformance (targets available on every runner)
         # python3 and a C/C++ compiler are present everywhere; the full
         # multi-language sweep runs once, in the `conformance` job.
@@ -178,7 +194,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '22'
 
       - uses: actions/setup-go@v5
         with:
@@ -231,7 +247,7 @@ jobs:
         # The harness skips a target whose toolchain is missing, so print the
         # roster: a shrinking target list should be visible, not silent.
         run: |
-          for t in python3 node ruby gcc g++ rustc go java kotlinc swiftc; do
+          for t in python3 node ruby gcc g++ as rustc go java kotlinc swiftc; do
             printf '%-8s %s\n' "$t" "$(command -v $t || echo MISSING)"
           done
 
@@ -245,12 +261,16 @@ jobs:
         run: python3 tests/conformance.py python
       - name: Conformance - javascript
         run: python3 tests/conformance.py javascript
+      - name: Conformance - typescript
+        run: python3 tests/conformance.py typescript
       - name: Conformance - ruby
         run: python3 tests/conformance.py ruby
       - name: Conformance - c
         run: python3 tests/conformance.py c
       - name: Conformance - cpp
         run: python3 tests/conformance.py cpp
+      - name: Conformance - assembly
+        run: python3 tests/conformance.py assembly
       - name: Conformance - rust
         run: python3 tests/conformance.py rust
       - name: Conformance - go
@@ -270,6 +290,9 @@ jobs:
           else
             echo "::warning::swiftc is not installed on this runner - the swift backend was not executed"
           fi
+
+      - name: Transpiler targets (Assembly, CSS3, TypeScript, Web, Android, iOS)
+        run: python3 tests/test_transpiler_targets.py
 
       - name: Native backend needs no toolchain
         run: python3 tests/native_backend.py

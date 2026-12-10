@@ -1,0 +1,144 @@
+name: VS Code Extension
+
+# Validates the VS Code language support extension (.vscode-extension/),
+# checks grammar/lexer keyword parity, packages a .vsix artifact on every PR
+# and push, and attaches the .vsix to published GitHub Releases.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.vscode-extension/**'
+      - 'src/core/lexer.c'
+      - 'tests/grammar_keywords.py'
+      - '.github/workflows/vscode-extension.yml'
+  pull_request:
+    paths:
+      - '.vscode-extension/**'
+      - 'src/core/lexer.c'
+      - 'tests/grammar_keywords.py'
+      - '.github/workflows/vscode-extension.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: vscode-extension-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-validate:
+    name: Validate & package .vsix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Validate extension manifest, JSON files & asset paths
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          ext_dir = ".vscode-extension"
+          json_files = [
+              "package.json",
+              "language-configuration.json",
+              "syntaxes/sub.tmLanguage.json",
+              "snippets/sub.json",
+          ]
+          parsed = {}
+          for rel in json_files:
+              p = os.path.join(ext_dir, rel)
+              if not os.path.isfile(p):
+                  print(f"::error::Missing required extension file: {p}")
+                  sys.exit(1)
+              with open(p, encoding="utf-8") as f:
+                  parsed[rel] = json.load(f)
+
+          pkg = parsed["package.json"]
+          for key in ("name", "displayName", "version", "publisher", "engines", "contributes"):
+              assert key in pkg, f"package.json missing '{key}'"
+
+          # Check referenced icon and contribution files exist
+          paths_to_check = []
+          if "icon" in pkg:
+              paths_to_check.append(pkg["icon"])
+          if "main" in pkg:
+              paths_to_check.append(pkg["main"])
+          contributes = pkg["contributes"]
+          for lang in contributes.get("languages", []):
+              if "configuration" in lang:
+                  paths_to_check.append(lang["configuration"])
+              icon = lang.get("icon")
+              if isinstance(icon, dict):
+                  paths_to_check.extend(icon.values())
+          for g in contributes.get("grammars", []):
+              if "path" in g:
+                  paths_to_check.append(g["path"])
+          for s in contributes.get("snippets", []):
+              if "path" in s:
+                  paths_to_check.append(s["path"])
+
+          for rel in paths_to_check:
+              full = os.path.normpath(os.path.join(ext_dir, rel))
+              if not os.path.isfile(full):
+                  print(f"::error::package.json references missing file: {rel} ({full})")
+                  sys.exit(1)
+
+          print(f"Validated {pkg['name']} v{pkg['version']} ({len(paths_to_check)} asset references OK)")
+          PY
+
+      - name: Check TextMate grammar matches lexer keywords
+        run: python3 tests/grammar_keywords.py
+
+      - name: Package .vsix with @vscode/vsce
+        working-directory: .vscode-extension
+        run: |
+          npx --yes @vscode/vsce package --no-dependencies --out ../sub-language-support.vsix
+          ls -lh ../sub-language-support.vsix
+          # Verify the VSIX is a valid ZIP containing extension/package.json and grammar
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("../sub-language-support.vsix") as zf:
+              names = set(zf.namelist())
+              for req in (
+                  "extension/package.json",
+                  "extension/syntaxes/sub.tmLanguage.json",
+                  "extension/snippets/sub.json",
+                  "extension/language-configuration.json",
+              ):
+                  assert req in names, f"VSIX missing {req}"
+              print(f"VSIX archive verified ({len(names)} entries)")
+          PY
+
+      - name: Upload .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sub-language-support-vsix
+          path: sub-language-support.vsix
+          retention-days: 30
+
+  attach-to-release:
+    name: Attach .vsix to GitHub Release
+    needs: build-and-validate
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download .vsix artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sub-language-support-vsix
+
+      - name: Upload .vsix to release ${{ github.event.release.tag_name }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" sub-language-support.vsix --clobber

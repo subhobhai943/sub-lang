@@ -7025,14 +7025,22 @@ static SubVal sub_http_read_request(int fd) {
         cur = next_cur;
     }
 
+    SubVal req = make_object_val();
+    object_set(req.obj, "method", make_str(method));
+    object_set(req.obj, "path", make_str(target));
+    object_set(req.obj, "raw_path", make_str(raw_path));
+    object_set(req.obj, "query", make_str(query));
+    object_set(req.obj, "version", make_str(version));
+    object_set(req.obj, "headers", headers_val);
+    free(raw_path);
+
     /* Read remaining body bytes if Content-Length > what we already buffered */
     size_t need_total = body_off + (size_t)content_len;
     if (need_total > cap) {
         char *nb = realloc(buf, need_total + 1);
         if (!nb) {
-            free(raw_path);
             free(buf);
-            val_free(headers_val);
+            val_free(req);
             return NULL_VAL;
         }
         buf = nb;
@@ -7052,24 +7060,15 @@ static SubVal sub_http_read_request(int fd) {
     if (have_body > (size_t)content_len) have_body = (size_t)content_len;
     char *body = malloc(have_body + 1);
     if (!body) {
-        free(raw_path);
         free(buf);
-        val_free(headers_val);
+        val_free(req);
         return NULL_VAL;
     }
     if (have_body > 0) memcpy(body, buf + body_off, have_body);
     body[have_body] = '\0';
 
-    SubVal req = make_object_val();
-    object_set(req.obj, "method", make_str(method));
-    object_set(req.obj, "path", make_str(target));
-    object_set(req.obj, "raw_path", make_str(raw_path));
-    object_set(req.obj, "query", make_str(query));
-    object_set(req.obj, "version", make_str(version));
-    object_set(req.obj, "headers", headers_val);
     object_set(req.obj, "body", (SubVal){VAL_STRING, {.sv = body}, NULL});
 
-    free(raw_path);
     free(buf);
     return req;
 }

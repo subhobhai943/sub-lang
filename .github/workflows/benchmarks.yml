@@ -1,0 +1,181 @@
+name: Benchmarks
+
+# Tracks interpreter, native machine-code, via-C, and compile-time performance.
+# Publishes a Markdown summary table directly on the GitHub Actions run page
+# and uploads machine-readable JSON results as a build artifact.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'bench/**'
+      - 'Makefile'
+      - 'Cargo.toml'
+      - '.github/workflows/benchmarks.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'bench/**'
+      - 'Makefile'
+      - 'Cargo.toml'
+      - '.github/workflows/benchmarks.yml'
+  schedule:
+    # Weekly Sunday 05:00 UTC benchmark snapshot
+    - cron: '0 5 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Runtime & Compile-Time Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain for production fast-kernel build
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Build production binaries (with Rust runtime)
+        run: |
+          make clean
+          make -j"$(nproc)" USE_RUST=1 all
+
+      - name: Run benchmark suite & generate summary report
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile, time
+
+          def measure(cmd, runs=1):
+              best = None
+              for _ in range(runs):
+                  t0 = time.perf_counter()
+                  r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                  dt = time.perf_counter() - t0
+                  if r.returncode != 0:
+                      raise RuntimeError(f"Command {cmd} failed ({r.returncode}): {r.stderr.decode('utf-8', 'replace')}")
+                  if best is None or dt < best:
+                      best = dt
+              return best
+
+          # Load saved interpreter baseline times if present
+          baseline = {}
+          if os.path.isfile("bench/baseline.txt"):
+              for line in open("bench/baseline.txt", encoding="utf-8"):
+                  parts = line.strip().split()
+                  if len(parts) == 2:
+                      baseline[parts[0]] = float(parts[1])
+
+          interp_benches = [
+              ("fib", "bench/fib.sb"),
+              ("loop20m", "bench/loop20m.sb"),
+              ("string_ops", "bench/string_ops.sb"),
+              ("array_ops", "bench/array_ops.sb"),
+              ("object_ops", "bench/object_ops.sb"),
+              ("func_calls", "bench/func_calls.sb"),
+          ]
+
+          results = {"interpreter": {}, "native_compare": {}, "compile_latency": {}}
+
+          print("=== Interpreter Benchmarks ===")
+          for name, path in interp_benches:
+              dt = measure(["./subi", path])
+              base = baseline.get(name)
+              ratio = (dt / base) if base else None
+              results["interpreter"][name] = {
+                  "seconds": round(dt, 4),
+                  "baseline_seconds": base,
+                  "ratio_vs_baseline": round(ratio, 3) if ratio is not None else None,
+              }
+              print(f"  {name:12s}: {dt:.4f}s" + (f" (vs baseline {base:.4f}s -> {ratio:.2f}x)" if base else ""))
+
+          print("\n=== Backend Execution Comparison (subi vs subc --native vs subc --via-c) ===")
+          with tempfile.TemporaryDirectory() as td:
+              for name, path in [("fib", "bench/fib.sb"), ("loop20m", "bench/loop20m.sb")]:
+                  nat_bin = os.path.join(td, f"{name}_native")
+                  c_bin = os.path.join(td, f"{name}_viac")
+                  t_nat_compile = measure(["./subc", path, "--native", "-o", nat_bin])
+                  t_c_compile = measure(["./subc", path, "--via-c", "-o", c_bin])
+                  t_nat_run = measure([nat_bin], runs=2)
+                  t_c_run = measure([c_bin], runs=2)
+                  t_subi = results["interpreter"][name]["seconds"]
+                  results["native_compare"][name] = {
+                      "subi_s": round(t_subi, 4),
+                      "native_compile_s": round(t_nat_compile, 4),
+                      "native_run_s": round(t_nat_run, 4),
+                      "viac_compile_s": round(t_c_compile, 4),
+                      "viac_run_s": round(t_c_run, 4),
+                      "native_speedup_vs_subi": round(t_subi / max(t_nat_run, 1e-6), 1),
+                  }
+                  print(
+                      f"  {name:10s}: subi={t_subi:.4f}s | "
+                      f"native={t_nat_run:.4f}s (compile {t_nat_compile:.4f}s) | "
+                      f"via-c={t_c_run:.4f}s (compile {t_c_compile:.4f}s)"
+                  )
+
+              # 1000-function compile-time stress test
+              big_sb = os.path.join(td, "funcs1000.sb")
+              with open(big_sb, "w", encoding="utf-8") as f:
+                  for i in range(1000):
+                      f.write(f"fn f{i}(x) {{ return x + 1 }}\n")
+                  f.write("print(f999(999))\n")
+              big_out = os.path.join(td, "funcs1000")
+              t_1k = measure(["./subc", big_sb, "--native", "-o", big_out])
+              results["compile_latency"]["funcs_1000_native_s"] = round(t_1k, 4)
+              print(f"\n=== Compile-Time Stress ===\n  1000 functions (--native): {t_1k:.4f}s")
+
+          with open("benchmark-results.json", "w", encoding="utf-8") as f:
+              json.dump(results, f, indent=2)
+
+          lines = [
+              "## SUB Performance Benchmark Report",
+              "",
+              "### Interpreter (`subi` + Rust fast kernels)",
+              "| Benchmark | Time (s) | Baseline (s) | Ratio |",
+              "| :--- | ---: | ---: | ---: |",
+          ]
+          for name, d in results["interpreter"].items():
+              base_s = f"{d['baseline_seconds']:.4f}" if d["baseline_seconds"] is not None else "n/a"
+              ratio_s = f"{d['ratio_vs_baseline']:.2f}x" if d["ratio_vs_baseline"] is not None else "n/a"
+              lines.append(f"| `{name}` | {d['seconds']:.4f} | {base_s} | {ratio_s} |")
+
+          lines += [
+              "",
+              "### Native vs Via-C vs Interpreter",
+              "| Benchmark | `subi` (s) | `subc --native` run (s) | `subc --native` compile (s) | `subc --via-c` run (s) | Native Speedup |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          for name, d in results["native_compare"].items():
+              lines.append(
+                  f"| `{name}` | {d['subi_s']:.4f} | {d['native_run_s']:.4f} | "
+                  f"{d['native_compile_s']:.4f} | {d['viac_run_s']:.4f} | **{d['native_speedup_vs_subi']}x** |"
+              )
+
+          lines += [
+              "",
+              f"**1000-function native compile time (`subc --native`):** `{results['compile_latency']['funcs_1000_native_s']:.4f}s`",
+          ]
+          report = "\n".join(lines) + "\n"
+          with open("benchmark-report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(report)
+          PY
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            benchmark-results.json
+            benchmark-report.md
+          retention-days: 30

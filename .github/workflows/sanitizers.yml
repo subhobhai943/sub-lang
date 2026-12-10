@@ -1,0 +1,190 @@
+name: Sanitizers, Fuzzing & Code Quality
+
+# Memory safety, undefined-behaviour checks, portability, and fuzz smoke tests.
+#
+# Standard release builds can silently survive heap-use-after-free, buffer
+# over-reads, signed overflow, and signed-char assumptions. This workflow
+# exercises the compiler, interpreter, transpiler, networking, database, and
+# native backends under AddressSanitizer + UndefinedBehaviorSanitizer.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'stdlib/**'
+      - 'tests/**'
+      - 'Makefile'
+      - 'Cargo.toml'
+      - '.github/workflows/sanitizers.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'stdlib/**'
+      - 'tests/**'
+      - 'Makefile'
+      - 'Cargo.toml'
+      - '.github/workflows/sanitizers.yml'
+  schedule:
+    # Weekly Monday 03:00 UTC full sweep even when no code changed.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:check_initialization_order=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install clang
+        if: matrix.cc == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Build with ASan + UBSan
+        run: |
+          make clean
+          make -j"$(nproc)" CC=${{ matrix.cc }} USE_RUST=0 \
+            EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" all
+
+      - name: Regression suite (ASan + UBSan)
+        run: python3 tests/run_tests.py
+
+      - name: Conformance core targets (ASan + UBSan)
+        run: python3 tests/conformance.py native native-c c python assembly
+
+      - name: Transpiler targets (ASan + UBSan)
+        run: python3 tests/test_transpiler_targets.py
+
+      - name: HTTP server, TCP socket & FFI tests (ASan + UBSan)
+        run: CC=${{ matrix.cc }} python3 tests/test_server_ffi.py
+
+      - name: TLS 1.2/1.3 & HTTPS tests (ASan + UBSan)
+        run: CC=${{ matrix.cc }} python3 tests/test_tls_https.py
+
+      - name: Database support tests (ASan + UBSan)
+        run: CC=${{ matrix.cc }} python3 tests/test_db.py
+
+      - name: Global & local package system tests (ASan + UBSan)
+        run: CC=${{ matrix.cc }} python3 tests/test_global_packages.py
+
+      - name: Standalone subpkg readiness tests (ASan + UBSan)
+        run: CC=${{ matrix.cc }} python3 tests/test_subpkg_ready.py
+
+  portability-and-fuzz:
+    name: Unsigned-char portability & fuzz crash-resistance
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build warning-free with -funsigned-char (ARM signedness check on x86-64)
+        run: |
+          make clean
+          make -j"$(nproc)" USE_RUST=0 EXTRA_CFLAGS="-Werror -funsigned-char" all
+          python3 tests/run_tests.py
+
+      - name: Build instrumented binaries for fuzz smoke test
+        run: |
+          make clean
+          make -j"$(nproc)" USE_RUST=0 \
+            EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" all
+
+      - name: Malformed-input crash-resistance sweep (subi, subc, all transpilers)
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys, tempfile
+
+          edge_inputs = [
+              "",
+              "\n\n\n",
+              "let x = ",
+              'let s = "unterminated',
+              "(((((((((((((((((((())))))))))))))))))))",
+              "{{{{{{{{{{}}}}}}}}}}",
+              "fn f(a, b, c { return a + }",
+              "let a = [1, 2, 3]\nprintln(a[0].prop)\n",
+              "let x = 999999999999999999999999999999999999999\n",
+              "#embed css { .btn { color: red; } }\n",
+              "class A { fn m() { return 1 } }\n",
+              "switch x { case 1: break default: break }\n",
+              "/* unterminated comment",
+              '"escaped \\" \\n \\t \\\\"',
+              "let a = [1, [2, [3, [4]]]]\n",
+              "0xDEADBEEF + 0b101010 + 1e309\n",
+              "import \"\"\nimport \"../../../etc/passwd\"\n",
+              "for i in range(0, 0, 0) { break }\n",
+          ]
+          targets = ["c", "python", "js", "ts", "css", "asm", "web", "android", "ios"]
+          crashes = []
+
+          with tempfile.TemporaryDirectory() as td:
+              for idx, src in enumerate(edge_inputs):
+                  sb = os.path.join(td, f"fuzz_{idx}.sb")
+                  with open(sb, "w", encoding="utf-8") as f:
+                      f.write(src)
+                  for cmd in (
+                      ["./subi", sb],
+                      ["./subc", sb, "--native", "-o", os.path.join(td, f"out_{idx}")],
+                  ):
+                      r = subprocess.run(cmd, capture_output=True, timeout=10)
+                      if r.returncode < 0 or b"ERROR: AddressSanitizer" in r.stderr or b"runtime error:" in r.stderr:
+                          crashes.append((cmd, idx, r.returncode, r.stderr.decode("utf-8", "replace")[:400]))
+                  for t in targets:
+                      outp = os.path.join(td, f"t_{idx}_{t}")
+                      r = subprocess.run(["./sub", sb, t, "-o", outp], capture_output=True, timeout=10)
+                      if r.returncode < 0 or b"ERROR: AddressSanitizer" in r.stderr or b"runtime error:" in r.stderr:
+                          crashes.append((["./sub", t], idx, r.returncode, r.stderr.decode("utf-8", "replace")[:400]))
+
+          for cmd, idx, rc, err in crashes:
+              print(f"::error::Crash on input #{idx} with {cmd} (rc={rc}): {err}")
+          print(f"Fuzz smoke sweep: {len(edge_inputs)} inputs x (subi + subc + {len(targets)} targets) -> {len(crashes)} crashes")
+          sys.exit(1 if crashes else 0)
+          PY
+
+  rust-runtime-quality:
+    name: Rust runtime (cargo test, clippy, rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain with clippy & rustfmt
+        run: |
+          rustup toolchain install stable --component clippy --component rustfmt --no-self-update
+
+      - name: Run Rust unit tests
+        run: cargo test --verbose
+
+      - name: Verify C + Rust staticlib integration
+        run: |
+          make clean
+          make -j"$(nproc)" USE_RUST=1 EXTRA_CFLAGS=-Werror all
+          ./subi tests/test_fast_kernels.sb
+
+      - name: Run cargo clippy
+        continue-on-error: true
+        run: cargo clippy --all-targets -- -W clippy::all
+
+      - name: Check rustfmt formatting
+        continue-on-error: true
+        run: cargo fmt -- --check

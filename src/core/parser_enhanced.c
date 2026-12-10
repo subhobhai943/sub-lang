@@ -1521,6 +1521,7 @@ static ASTNode* parse_clause_body(ParserState *state, int braced) {
     if (block->child_count > 0 &&
         block->children[block->child_count - 1]->type == AST_BREAK_STMT) {
         ASTNode *tail = block->children[--block->child_count];
+        block->children[block->child_count] = NULL;
         if (first_stmt == tail) {
             first_stmt = NULL;
         } else {

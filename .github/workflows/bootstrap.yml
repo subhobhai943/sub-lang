@@ -1,0 +1,67 @@
+name: Bootstrap & Self-Hosting Gates
+
+# Tracks SUB's self-hosting and standalone pure-SUB tooling readiness:
+# - G0 / G1a / G1 bootstrap gate harness (`tools/bootstrap_gate.sh`)
+# - Standalone compiled pure-SUB `subpkg` readiness (`tests/test_subpkg_ready.py`)
+# - Zero-GCC cross-architecture native verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'stdlib/**'
+      - 'tests/bootstrap/**'
+      - 'tests/test_subpkg_ready.py'
+      - 'tools/bootstrap_gate.sh'
+      - 'Makefile'
+      - '.github/workflows/bootstrap.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'stdlib/**'
+      - 'tests/bootstrap/**'
+      - 'tests/test_subpkg_ready.py'
+      - 'tools/bootstrap_gate.sh'
+      - 'Makefile'
+      - '.github/workflows/bootstrap.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: bootstrap-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap-gates:
+    name: Bootstrap Gates (G0 / G1a / G1) & subpkg Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run bootstrap gate suite (tools/bootstrap_gate.sh)
+        run: |
+          set -o pipefail
+          bash tools/bootstrap_gate.sh | tee bootstrap-gate.log
+
+      - name: Verify pure-SUB standalone subpkg compilation readiness
+        run: python3 tests/test_subpkg_ready.py | tee subpkg-ready.log
+
+      - name: Publish gate status to step summary
+        if: always()
+        run: |
+          {
+            echo "## SUB Bootstrap & Self-Hosting Gate Report"
+            echo ""
+            echo "### Bootstrap Gate Results"
+            echo '```text'
+            cat bootstrap-gate.log 2>/dev/null || echo "(no bootstrap log)"
+            echo '```'
+            echo ""
+            echo "### Standalone subpkg Readiness"
+            echo '```text'
+            cat subpkg-ready.log 2>/dev/null || echo "(no subpkg log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

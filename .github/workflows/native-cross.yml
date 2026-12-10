@@ -5,12 +5,19 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: native-cross-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   aarch64-qemu:
     name: AArch64 Linux under qemu (no C compiler)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install qemu-user
         run: sudo apt-get update && sudo apt-get install -y qemu-user
       - name: Build
@@ -33,11 +40,25 @@ jobs:
           print("all", len(files), "binaries are static AArch64 ELF")
           PY
 
+  all-arches-and-platforms:
+    name: All 6 CPU arches + Windows PE32+ & Android ELF (zero GCC/NDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Standalone .S assembly kernels & baseline portability audit
+        run: python3 tests/test_native_asm.py
+      - name: All 6 Linux CPU architectures (x86-64, AArch64, ARM32, RISC-V 64/32, x86-32)
+        run: python3 tests/test_native_all_arches.py
+      - name: Windows x86-64 PE32+ (ASLR+W^X) & Android 16KB ELF targets
+        run: python3 tests/test_native_win_android.py
+
   x86_64-regression:
     name: x86-64 native still toolchain-free
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: make -j"$(nproc)"
       - run: python3 tests/native_backend.py
 
@@ -45,10 +66,12 @@ jobs:
     name: AArch64 on a real arm64 runner
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: make -j"$(nproc)"
       - name: subc auto-selects AArch64 on this host
         run: |
           printf 'print(6 * 7)\n' > hello.sb
           ./subc hello.sb --native -o hello
           test "$(./hello)" = "42"
+      - name: Native backend suite on real arm64 hardware
+        run: python3 tests/native_backend.py

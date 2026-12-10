@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, master]
     paths: ['web/**']
+  pull_request:
+    paths: ['web/**']
   workflow_dispatch:
 
 permissions:
@@ -12,17 +14,70 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  validate:
+    name: Validate website assets & internal links
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check required files and internal HTML links
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          web_dir = "web"
+          required = ["index.html", "changelog.html", "security.html", "robots.txt", "sitemap.xml", "CNAME"]
+          for r in required:
+              p = os.path.join(web_dir, r)
+              if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                  print(f"::error::Missing or empty required website file: {p}")
+                  sys.exit(1)
+
+          broken = []
+          html_count = 0
+          for root, _, files in os.walk(web_dir):
+              for fn in sorted(files):
+                  if not fn.endswith(".html"):
+                      continue
+                  html_count += 1
+                  fp = os.path.join(root, fn)
+                  html = open(fp, encoding="utf-8", errors="replace").read()
+                  for attr, target in re.findall(r'\b(href|src)="([^"]+)"', html):
+                      if target.startswith(("http://", "https://", "mailto:", "#", "javascript:", "data:")):
+                          continue
+                      clean = target.split("#", 1)[0].split("?", 1)[0]
+                      if not clean:
+                          continue
+                      cand = (
+                          os.path.normpath(os.path.join(web_dir, clean.lstrip("/")))
+                          if clean.startswith("/")
+                          else os.path.normpath(os.path.join(root, clean))
+                      )
+                      if not (os.path.isfile(cand) or os.path.isdir(cand)):
+                          broken.append((fp, target, cand))
+
+          for fp, target, cand in broken:
+              print(f"::error file={fp}::Broken internal link/asset '{target}' (resolved: {cand})")
+
+          print(f"Validated {html_count} HTML files in web/: {len(broken)} broken links")
+          sys.exit(1 if broken else 0)
+          PY
+
   deploy:
+    name: Deploy to GitHub Pages
+    needs: validate
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
