@@ -247,95 +247,187 @@ static void print_help(const char *prog) {
     printf("    assembly / asm   x86-64 Assembly\n");
     printf("    css              CSS Stylesheet\n\n");
     printf("  Global & local polyglot package manager (local .sub_pkgs/ or global ~/.sub_pkgs/):\n");
-    printf("    %s install [-g|--global] sb:<path|url>  # Install native SUB (.sb) package\n", prog);
-    printf("    %s install [-g|--global] python:<pkg>   # Install PyTorch, TensorFlow, NumPy, etc.\n", prog);
-    printf("    %s install [-g|--global] js:<pkg>       # Install npm packages (lodash, express, ...)\n", prog);
-    printf("    %s install [-g|--global] rust:<crate>   # Build & link Rust crate (candle-core, ...)\n", prog);
-    printf("    %s install [-g|--global] c:<lib>        # Install native C shared library (.so/.dylib/.dll)\n", prog);
-    printf("    %s uninstall [-g|--global] <lang>:<pkg> # Remove an installed package\n", prog);
-    printf("    %s packages  |  %s install list       # Show local & global installed packages\n", prog, prog);
-    printf("    (Override global package root with SUB_HOME=/path/to/pkgs)\n\n");
+    printf("    %s install [-g|--global] sb:<path|url> [...]   # Install native SUB (.sb) package(s)\n", prog);
+    printf("    %s install [-g|--global] python:<pkg> [...]    # Install Python pkg(s) (uses uv when available, falls back to pip)\n", prog);
+    printf("    %s install [-g|--global] js:<pkg> [...]        # Install npm package(s) (lodash, express, ...)\n", prog);
+    printf("    %s install [-g|--global] rust:<crate> [...]    # Build & link Rust crate(s) (candle-core, ...)\n", prog);
+    printf("    %s install [-g|--global] c:<lib> [...]         # Install native C shared library (.so/.dylib/.dll)\n", prog);
+    printf("    %s update  [-g|--global] <lang>:<pkg> [...]    # Upgrade installed package(s) (alias: upgrade)\n", prog);
+    printf("    %s uninstall [-g|--global] <lang>:<pkg> [...]  # Remove installed package(s) (alias: remove)\n", prog);
+    printf("    %s packages [-g|--global|-l|--local|--json|--path]  # List installed packages or print global root\n", prog);
+    printf("    (Env overrides: SUB_HOME=/path/to/pkgs, SUB_PYTHON_INSTALLER=uv|pip, SUB_UV=/path/to/uv)\n\n");
     printf("Examples:\n");
     printf("  %s hello.sb                    # Compile for Linux (hello.c)\n", prog);
     printf("  %s hello.sb android            # Compile for Android (SubProgram.java)\n", prog);
     printf("  %s hello.sb python             # Transpile to Python (hello.py)\n", prog);
     printf("  %s hello.sb rust               # Transpile to Rust (hello.rs)\n", prog);
     printf("  %s hello.sb js                 # Transpile to JavaScript (hello.js)\n", prog);
-    printf("  %s install -g python:torch     # Globally install PyTorch for `import \"python:torch\"`\n", prog);
+    printf("  %s install -g python:torch     # Globally install PyTorch via uv/pip for `import \"python:torch\"`\n", prog);
     printf("  %s install -g sb:./mylib.sb    # Globally install a SUB module for `import \"mylib\"`\n", prog);
     printf("  %s hello.sb --help             # Show this help message\n\n", prog);
 }
 
-static int parse_pkg_command(int argc, char *argv[], int start_idx, int is_uninstall) {
+typedef enum {
+    PKG_OP_INSTALL   = 0,
+    PKG_OP_UNINSTALL = 1,
+    PKG_OP_UPDATE    = 2
+} PkgOp;
+
+static int is_known_pkg_lang(const char *s) {
+    if (!s) return 0;
+    return strcmp(s, "sb") == 0 || strcmp(s, "sub") == 0 ||
+           strcmp(s, "python") == 0 || strcmp(s, "py") == 0 ||
+           strcmp(s, "js") == 0 || strcmp(s, "node") == 0 ||
+           strcmp(s, "javascript") == 0 || strcmp(s, "npm") == 0 ||
+           strcmp(s, "rust") == 0 || strcmp(s, "rs") == 0 || strcmp(s, "cargo") == 0 ||
+           strcmp(s, "c") == 0 || strcmp(s, "cpp") == 0 ||
+           strcmp(s, "native") == 0 || strcmp(s, "ffi") == 0;
+}
+
+static void split_pkg_arg(const char *arg, const char *default_lang,
+                          char *lang_out, size_t lang_sz, const char **spec_out) {
+    const char *colon = strchr(arg, ':');
+    /* Distinguish "<lang>:<pkg>" from URLs (https://...) and Windows drive paths (C:\...) */
+#ifdef _WIN32
+    int is_drive = (colon == arg + 1 && (arg[2] == '\\' || arg[2] == '/') &&
+                    ((arg[0] >= 'A' && arg[0] <= 'Z') ||
+                     (arg[0] != 'c' && arg[0] >= 'a' && arg[0] <= 'z')));
+#else
+    int is_drive = 0;
+#endif
+    int is_url_or_drive = (strncmp(arg, "https://", 8) == 0 ||
+                           strncmp(arg, "http://", 7) == 0 ||
+                           strncmp(arg, "git@", 4) == 0 ||
+                           strncmp(arg, "ssh://", 6) == 0 ||
+                           is_drive);
+    if (colon && colon > arg && colon[1] && !is_url_or_drive) {
+        size_t llen = (size_t)(colon - arg);
+        if (llen >= lang_sz) llen = lang_sz - 1;
+        memcpy(lang_out, arg, llen);
+        lang_out[llen] = '\0';
+        *spec_out = colon + 1;
+    } else {
+        snprintf(lang_out, lang_sz, "%s", default_lang && *default_lang ? default_lang : "sb");
+        *spec_out = arg;
+    }
+}
+
+static int parse_packages_list_command(int argc, char *argv[], int start_idx) {
+    int scope_mode = 0; /* 0 = both, 1 = local, 2 = global */
+    int as_json = 0;
+    int print_path = 0;
+    for (int i = start_idx; i < argc; i++) {
+        if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--global") == 0) {
+            scope_mode = 2;
+        } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--local") == 0) {
+            scope_mode = 1;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = 1;
+        } else if (strcmp(argv[i], "--path") == 0 || strcmp(argv[i], "--root") == 0) {
+            print_path = 1;
+        } else {
+            fprintf(stderr, "Error: unknown option '%s' for `sub packages`\n", argv[i]);
+            return 1;
+        }
+    }
+    if (print_path) {
+        char gdir[1024];
+        if (!foreign_global_pkgs_dir(gdir, sizeof(gdir))) {
+            fprintf(stderr, "Error: cannot determine global packages directory (set HOME or SUB_HOME)\n");
+            return 1;
+        }
+        printf("%s\n", gdir);
+        return 0;
+    }
+    return foreign_list_pkgs_ex(scope_mode, as_json) ? 0 : 1;
+}
+
+static int parse_pkg_command(int argc, char *argv[], int start_idx, PkgOp op) {
     int is_global = 0;
-    const char *pos[4];
+    const char *pos[64];
     int npos = 0;
     for (int i = start_idx; i < argc; i++) {
         if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--global") == 0) {
             is_global = 1;
-        } else if (npos < 4) {
+        } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--local") == 0) {
+            is_global = 0;
+        } else if (npos < 64) {
             pos[npos++] = argv[i];
         }
     }
+    const char *verb = (op == PKG_OP_UNINSTALL) ? "uninstall" :
+                       (op == PKG_OP_UPDATE)    ? "update" : "install";
     if (npos == 0) {
-        fprintf(stderr, "Usage: %s %s [-g|--global] <lang>:<package>%s\n",
-                argv[0], is_uninstall ? "uninstall" : "install",
-                is_uninstall ? "" : " | list");
-        fprintf(stderr, "  e.g. %s %s -g sb:./mylib.sb\n", argv[0], is_uninstall ? "uninstall" : "install");
-        fprintf(stderr, "       %s %s -g python:numpy\n", argv[0], is_uninstall ? "uninstall" : "install");
-        fprintf(stderr, "       %s %s -g js:lodash\n", argv[0], is_uninstall ? "uninstall" : "install");
-        fprintf(stderr, "       %s %s -g rust:candle-core\n", argv[0], is_uninstall ? "uninstall" : "install");
+        fprintf(stderr, "Usage: %s %s [-g|--global] <lang>:<package> [...]%s\n",
+                argv[0], verb, op == PKG_OP_INSTALL ? " | list" : "");
+        fprintf(stderr, "  e.g. %s %s -g sb:./mylib.sb\n", argv[0], verb);
+        fprintf(stderr, "       %s %s -g python:numpy python:requests\n", argv[0], verb);
+        fprintf(stderr, "       %s %s -g js:lodash\n", argv[0], verb);
+        fprintf(stderr, "       %s %s -g rust:candle-core\n", argv[0], verb);
         return 1;
     }
-    if (!is_uninstall && strcmp(pos[0], "list") == 0) {
-        return foreign_list_pkgs() ? 0 : 1;
+    if (op == PKG_OP_INSTALL && strcmp(pos[0], "list") == 0) {
+        /* Pass any flags after `install list` (including -g/-l/--json/--path) */
+        int list_idx = start_idx;
+        for (int i = start_idx; i < argc; i++) {
+            if (strcmp(argv[i], "list") == 0) { list_idx = i + 1; break; }
+        }
+        if (is_global) {
+            int as_json = 0;
+            for (int i = list_idx; i < argc; i++)
+                if (strcmp(argv[i], "--json") == 0) as_json = 1;
+            return foreign_list_pkgs_ex(2, as_json) ? 0 : 1;
+        }
+        return parse_packages_list_command(argc, argv, list_idx);
     }
 
-    char lang[32] = "";
-    const char *spec = NULL;
-    if (npos >= 2 && strchr(pos[0], ':') == NULL) {
-        /* sub install [-g] python torch */
-        snprintf(lang, sizeof(lang), "%.31s", pos[0]);
-        spec = pos[1];
-    } else {
-        const char *arg = pos[0];
-        const char *colon = strchr(arg, ':');
-        /* Distinguish "<lang>:<pkg>" from URLs (https://...) and Windows drive paths (C:\...) */
-#ifdef _WIN32
-        int is_drive = (colon == arg + 1 && (arg[2] == '\\' || arg[2] == '/') &&
-                        ((arg[0] >= 'A' && arg[0] <= 'Z') ||
-                         (arg[0] != 'c' && arg[0] >= 'a' && arg[0] <= 'z')));
-#else
-        int is_drive = 0;
-#endif
-        int is_url_or_drive = (strncmp(arg, "https://", 8) == 0 ||
-                               strncmp(arg, "http://", 7) == 0 ||
-                               strncmp(arg, "git@", 4) == 0 ||
-                               strncmp(arg, "ssh://", 6) == 0 ||
-                               is_drive);
-        if (colon && colon > arg && colon[1] && !is_url_or_drive) {
-            size_t llen = (size_t)(colon - arg);
-            if (llen >= sizeof(lang)) llen = sizeof(lang) - 1;
-            memcpy(lang, arg, llen);
-            lang[llen] = '\0';
-            spec = colon + 1;
+    const char *shared_lang = NULL;
+    int first_spec = 0;
+    if (npos >= 2 && strchr(pos[0], ':') == NULL && is_known_pkg_lang(pos[0])) {
+        /* e.g. `sub install -g python numpy requests` */
+        shared_lang = pos[0];
+        first_spec = 1;
+    }
+
+    int all_ok = 1;
+    for (int i = first_spec; i < npos; i++) {
+        char lang[32] = "";
+        const char *spec = NULL;
+        split_pkg_arg(pos[i], shared_lang ? shared_lang : "sb", lang, sizeof(lang), &spec);
+        int ok = 0;
+        if (op == PKG_OP_UNINSTALL) {
+            ok = foreign_uninstall_pkg(lang, spec, is_global);
+        } else if (op == PKG_OP_UPDATE) {
+            ok = foreign_update_pkg(lang, spec, is_global);
         } else {
-            /* Default unprefixed local file/dir/URL/name to native SUB (.sb) package */
-            snprintf(lang, sizeof(lang), "sb");
-            spec = arg;
+            ok = foreign_install_pkg_ex(lang, spec, is_global);
+        }
+        if (!ok) all_ok = 0;
+    }
+    return all_ok ? 0 : 1;
+}
+
+static int is_quiet_machine_cmd(int argc, char *argv[]) {
+    if (argc < 2) return 0;
+    if (strcmp(argv[1], "packages") == 0 || strcmp(argv[1], "pkgs") == 0 ||
+        strcmp(argv[1], "install") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0 ||
+                strcmp(argv[i], "--path") == 0 ||
+                strcmp(argv[i], "--root") == 0) {
+                return 1;
+            }
         }
     }
-
-    if (is_uninstall) {
-        return foreign_uninstall_pkg(lang, spec, is_global) ? 0 : 1;
-    }
-    return foreign_install_pkg_ex(lang, spec, is_global) ? 0 : 1;
+    return 0;
 }
 
 // Main function
 int main(int argc, char *argv[]) {
     sub_console_init_utf8();
-    printf(SUB_LOGO);
+    if (!is_quiet_machine_cmd(argc, argv)) {
+        printf(SUB_LOGO);
+    }
 
     // Check for --help / --version anywhere in argv. Without the version
     // check, `sub --version` was treated as an input filename.
@@ -356,17 +448,21 @@ int main(int argc, char *argv[]) {
     }
 
     // Global & local polyglot package manager:
-    //   sub install [-g|--global] sb:./mylib.sb | python:<pkg> | js:<pkg> | rust:<crate> | c:<lib>
-    //   sub uninstall [-g|--global] <lang>:<pkg>
-    //   sub packages | sub install list
+    //   sub install [-g|--global] sb:./mylib.sb | python:<pkg> | js:<pkg> | rust:<crate> | c:<lib> [...]
+    //   sub update  [-g|--global] <lang>:<pkg> [...]
+    //   sub uninstall [-g|--global] <lang>:<pkg> [...]
+    //   sub packages [-g|--global|-l|--local|--json|--path]
     if (strcmp(argv[1], "install") == 0) {
-        return parse_pkg_command(argc, argv, 2, 0);
+        return parse_pkg_command(argc, argv, 2, PKG_OP_INSTALL);
+    }
+    if (strcmp(argv[1], "update") == 0 || strcmp(argv[1], "upgrade") == 0) {
+        return parse_pkg_command(argc, argv, 2, PKG_OP_UPDATE);
     }
     if (strcmp(argv[1], "uninstall") == 0 || strcmp(argv[1], "remove") == 0) {
-        return parse_pkg_command(argc, argv, 2, 1);
+        return parse_pkg_command(argc, argv, 2, PKG_OP_UNINSTALL);
     }
     if (strcmp(argv[1], "packages") == 0 || strcmp(argv[1], "pkgs") == 0) {
-        return foreign_list_pkgs() ? 0 : 1;
+        return parse_packages_list_command(argc, argv, 2);
     }
 
     const char *input_file = argv[1];

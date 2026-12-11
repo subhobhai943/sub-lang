@@ -211,8 +211,52 @@ static char *try_dir(const char *dir, const char *name, char **tried) {
     return NULL;
 }
 
-/* Try a package root (`<dir>/<name>`, `<dir>/<name>.sb`, `<dir>/<name>/mod.sb`,
-   `<dir>/<name>/index.sb`, `<dir>/<name>/<name>.sb`). */
+/* Extract top-level "entry" string from a package's sub.json manifest if valid
+   and strictly relative (no leading separator, drive prefix, or ".." segment). */
+static int read_sub_json_entry(const char *pkg_sub, char *out, size_t sz) {
+    if (!pkg_sub || !out || sz < 4) return 0;
+    char *manifest = join_path(pkg_sub, "sub.json");
+    if (!manifest) return 0;
+    char *text = module_read(manifest);
+    free(manifest);
+    if (!text) return 0;
+
+    int found = 0;
+    const char *p = text;
+    while ((p = strstr(p, "\"entry\"")) != NULL) {
+        p += 7;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != '"') continue;
+        p++;
+        size_t n = 0;
+        while (*p && *p != '"' && n + 1 < sz) {
+            if (*p == '\\' && p[1]) {
+                p++;
+                if (*p == '"' || *p == '\\' || *p == '/') out[n++] = *p++;
+                else { n = 0; break; }
+            } else {
+                out[n++] = *p++;
+            }
+        }
+        if (*p == '"' && n > 0) {
+            out[n] = '\0';
+            /* Reject absolute paths, drive letters, and parent traversal */
+            if (!is_sep(out[0]) && !strstr(out, "..") && !strchr(out, ':')) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(text);
+    return found;
+}
+
+/* Try a package root (`<dir>/<name>`, `<dir>/<name>.sb`, sub.json entry,
+   `<dir>/<name>/mod.sb`, `<dir>/<name>/index.sb`, `<dir>/<name>/src/mod.sb`,
+   `<dir>/<name>/src/index.sb`, `<dir>/<name>/<name>.sb`). */
 static char *try_pkg_dir(const char *dir, const char *name, char **tried) {
     char *hit = try_dir(dir, name, tried);
     if (hit) return hit;
@@ -220,8 +264,20 @@ static char *try_pkg_dir(const char *dir, const char *name, char **tried) {
     char *pkg_sub = join_path(dir, name);
     if (!pkg_sub) return NULL;
 
-    hit = try_dir(pkg_sub, "mod.sb", tried);
+    char entry[256];
+    if (read_sub_json_entry(pkg_sub, entry, sizeof(entry))) {
+        hit = try_dir(pkg_sub, entry, tried);
+    }
+    if (!hit) hit = try_dir(pkg_sub, "mod.sb", tried);
     if (!hit) hit = try_dir(pkg_sub, "index.sb", tried);
+    if (!hit) {
+        char *src_sub = join_path(pkg_sub, "src");
+        if (src_sub) {
+            hit = try_dir(src_sub, "mod.sb", tried);
+            if (!hit) hit = try_dir(src_sub, "index.sb", tried);
+            free(src_sub);
+        }
+    }
     if (!hit) {
         const char *leaf = name;
         for (const char *p = name; *p; p++)

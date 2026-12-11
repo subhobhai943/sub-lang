@@ -19,6 +19,8 @@
 #  undef VOID
 #  undef interface
 #  include <direct.h>
+#  include <io.h>
+#  include <process.h>
 #  define sub_mkdir(p) _mkdir(p)
 #  define SUB_DYLIB_EXT ".dll"
 #  ifdef _MSC_VER
@@ -42,6 +44,7 @@
 
 #ifndef _WIN32
 #  include <unistd.h>
+#  include <fcntl.h>
 #  include <signal.h>
 #  include <dlfcn.h>
 #  include <sys/types.h>
@@ -547,7 +550,7 @@ static SubVal json_to_subval(const char *json, ForeignLang lang) {
    ================================================================ */
 
 static const char *PYTHON_WORKER_SCRIPT =
-"import sys, os, glob, json, importlib, traceback\n"
+"import sys, os, glob, site, json, importlib, traceback\n"
 "_groot = os.environ.get('SUB_HOME') or os.path.expanduser('~/.sub_pkgs')\n"
 "_extra_paths = [\n"
 "    '.sub_pkgs/python_site',\n"
@@ -556,11 +559,19 @@ static const char *PYTHON_WORKER_SCRIPT =
 "    os.path.join(_groot, 'python_site'),\n"
 "    os.path.join(_groot, 'python', 'Lib', 'site-packages'),\n"
 "] + sorted(glob.glob(os.path.join(_groot, 'python', 'lib', 'python*', 'site-packages')))\n"
-"for _p in reversed(_extra_paths):\n"
+"_before = list(sys.path)\n"
+"_added = []\n"
+"for _p in _extra_paths:\n"
 "    if os.path.isdir(_p):\n"
 "        _ap = os.path.abspath(_p)\n"
-"        if _ap not in sys.path:\n"
-"            sys.path.insert(0, _ap)\n"
+"        _prev = len(sys.path)\n"
+"        site.addsitedir(_ap)\n"
+"        for _item in sys.path[_prev:]:\n"
+"            if _item not in _added:\n"
+"                _added.append(_item)\n"
+"        if _ap not in _added:\n"
+"            _added.append(_ap)\n"
+"sys.path[:] = _added + [_p for _p in _before if _p not in _added]\n"
 "HANDLES = {}\n"
 "NEXT_ID = 1\n"
 "def box(v):\n"
@@ -1334,9 +1345,11 @@ static SubVal open_native_foreign(ForeignLang lang, const char *spec) {
         snprintf(candidates[ncand++], sizeof(candidates[0]), "%.1023s", spec);
 #endif
     } else {
-        snprintf(candidates[ncand++], sizeof(candidates[0]), "%.1023s", spec);
+        int has_sep = (strchr(spec, '/') != NULL || strchr(spec, '\\') != NULL);
+        if (has_sep) {
+            snprintf(candidates[ncand++], sizeof(candidates[0]), "%.1023s", spec);
+        } else {
 #ifdef _WIN32
-        if (!strchr(spec, '/') && !strchr(spec, '\\')) {
             snprintf(candidates[ncand++], sizeof(candidates[0]), ".sub_pkgs\\c\\%.500s", spec);
             if (!strstr(spec, ".dll"))
                 snprintf(candidates[ncand++], sizeof(candidates[0]), ".sub_pkgs\\c\\%.500s.dll", spec);
@@ -1345,9 +1358,8 @@ static SubVal open_native_foreign(ForeignLang lang, const char *spec) {
                 if (!strstr(spec, ".dll"))
                     snprintf(candidates[ncand++], sizeof(candidates[0]), "%.512s\\c\\%.300s.dll", gdir, spec);
             }
-        }
+            snprintf(candidates[ncand++], sizeof(candidates[0]), "%.1023s", spec);
 #else
-        if (!strchr(spec, '/')) {
             snprintf(candidates[ncand++], sizeof(candidates[0]), ".sub_pkgs/c/%.500s", spec);
             if (!strstr(spec, ".so") && !strstr(spec, ".dylib"))
                 snprintf(candidates[ncand++], sizeof(candidates[0]), ".sub_pkgs/c/lib%.500s%s", spec, SUB_DYLIB_EXT);
@@ -1356,12 +1368,13 @@ static SubVal open_native_foreign(ForeignLang lang, const char *spec) {
                 if (!strstr(spec, ".so") && !strstr(spec, ".dylib"))
                     snprintf(candidates[ncand++], sizeof(candidates[0]), "%.512s/c/lib%.300s%s", gdir, spec, SUB_DYLIB_EXT);
             }
+            snprintf(candidates[ncand++], sizeof(candidates[0]), "%.1023s", spec);
             if (!strstr(spec, ".so") && !strstr(spec, ".dylib")) {
                 snprintf(candidates[ncand++], sizeof(candidates[0]), "lib%.500s%s", spec, SUB_DYLIB_EXT);
                 snprintf(candidates[ncand++], sizeof(candidates[0]), "./lib%.500s%s", spec, SUB_DYLIB_EXT);
             }
-        }
 #endif
+        }
     }
 
     void *dl = NULL;
@@ -1899,6 +1912,380 @@ static int resolve_pkg_root(int is_global, char *root, size_t sz) {
     return 1;
 }
 
+/* Execute an external command directly via argv (no shell interpolation). */
+static int run_argv_ex(const char *const argv[], int quiet) {
+    if (!argv || !argv[0]) return -1;
+#ifdef _WIN32
+    /* Quote arguments containing spaces/quotes for Windows _spawnvp. */
+    const char *qargs[32];
+    char *owned[32];
+    int n = 0;
+    while (argv[n] && n < 31) {
+        const char *a = argv[n];
+        int need_q = (*a == '\0');
+        for (const char *p = a; *p; p++) {
+            if (*p == ' ' || *p == '\t' || *p == '"') { need_q = 1; break; }
+        }
+        if (!need_q) {
+            qargs[n] = a;
+            owned[n] = NULL;
+        } else {
+            size_t cap = strlen(a) * 2 + 4;
+            char *buf = (char *)malloc(cap);
+            size_t j = 0;
+            buf[j++] = '"';
+            for (const char *p = a; *p; p++) {
+                if (*p == '"') buf[j++] = '\\';
+                buf[j++] = *p;
+            }
+            buf[j++] = '"';
+            buf[j] = '\0';
+            qargs[n] = buf;
+            owned[n] = buf;
+        }
+        n++;
+    }
+    qargs[n] = NULL;
+    int saved_out = -1, saved_err = -1;
+    if (quiet) {
+        FILE *nul = fopen("NUL", "wb");
+        if (nul) {
+            saved_out = _dup(1);
+            saved_err = _dup(2);
+            _dup2(_fileno(nul), 1);
+            _dup2(_fileno(nul), 2);
+            fclose(nul);
+        }
+    }
+    int rc = (int)_spawnvp(_P_WAIT, argv[0], qargs);
+    if (saved_out >= 0) { _dup2(saved_out, 1); _close(saved_out); }
+    if (saved_err >= 0) { _dup2(saved_err, 2); _close(saved_err); }
+    for (int i = 0; i < n; i++) free(owned[i]);
+    return rc;
+#else
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (quiet) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+#endif
+}
+
+static int run_argv(const char *const argv[]) {
+    return run_argv_ex(argv, 0);
+}
+
+static int is_exec_file(const char *path) {
+    if (!path || !*path || !is_reg_path(path)) return 0;
+#ifdef _WIN32
+    return 1;
+#else
+    return access(path, X_OK) == 0;
+#endif
+}
+
+static int find_tool_in_path(const char *tool, char *out, size_t sz) {
+    if (!tool || !*tool || !out || sz < 8) return 0;
+    const char *path_env = getenv("PATH");
+    if (!path_env || !*path_env) return 0;
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    const char *p = path_env;
+    while (*p) {
+        const char *q = strchr(p, sep);
+        size_t dlen = q ? (size_t)(q - p) : strlen(p);
+        if (dlen > 0 && dlen + strlen(tool) + 8 < sz) {
+            char dir[1024];
+            if (dlen < sizeof(dir)) {
+                memcpy(dir, p, dlen);
+                dir[dlen] = '\0';
+                while (dlen > 1 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\'))
+                    dir[--dlen] = '\0';
+                char cand[2048];
+#ifdef _WIN32
+                int w1 = snprintf(cand, sizeof(cand), "%s\\%s.exe", dir, tool);
+                if (w1 > 0 && (size_t)w1 < sz && is_exec_file(cand)) {
+                    memcpy(out, cand, (size_t)w1 + 1);
+                    return 1;
+                }
+                int w2 = snprintf(cand, sizeof(cand), "%s\\%s", dir, tool);
+                if (w2 > 0 && (size_t)w2 < sz && is_exec_file(cand)) {
+                    memcpy(out, cand, (size_t)w2 + 1);
+                    return 1;
+                }
+#else
+                int w = snprintf(cand, sizeof(cand), "%s/%s", dir, tool);
+                if (w > 0 && (size_t)w < sz && is_exec_file(cand)) {
+                    memcpy(out, cand, (size_t)w + 1);
+                    return 1;
+                }
+#endif
+            }
+        }
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+/* Locate `uv` unless explicitly disabled with SUB_PYTHON_INSTALLER=pip.
+   Checks SUB_UV, PATH, and standard user install locations (~/.local/bin, ~/.cargo/bin). */
+static int find_uv_exe(char *out, size_t sz) {
+    if (!out || sz < 8) return 0;
+    const char *pref = getenv("SUB_PYTHON_INSTALLER");
+    if (pref && strcmp(pref, "pip") == 0) return 0;
+
+    const char *env_uv = getenv("SUB_UV");
+    if (env_uv && *env_uv) {
+        if (is_exec_file(env_uv)) {
+            snprintf(out, sz, "%s", env_uv);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (find_tool_in_path("uv", out, sz)) return 1;
+
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || !*home) home = getenv("HOME");
+    if (home && *home) {
+        snprintf(out, sz, "%s\\.local\\bin\\uv.exe", home);
+        if (is_exec_file(out)) return 1;
+        snprintf(out, sz, "%s\\.cargo\\bin\\uv.exe", home);
+        if (is_exec_file(out)) return 1;
+    }
+#else
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        snprintf(out, sz, "%s/.local/bin/uv", home);
+        if (is_exec_file(out)) return 1;
+        snprintf(out, sz, "%s/.cargo/bin/uv", home);
+        if (is_exec_file(out)) return 1;
+    }
+#endif
+    return 0;
+}
+
+const char *foreign_python_installer_name(void) {
+    char uv_exe[1024];
+    return find_uv_exe(uv_exe, sizeof(uv_exe)) ? "uv" : "pip";
+}
+
+/* Extract the distribution/module base name from a PEP 508 spec (e.g. "numpy>=1.24" -> "numpy"). */
+static void extract_python_base_name(const char *pkg_spec, char *out, size_t sz) {
+    size_t j = 0;
+    if (pkg_spec) {
+        for (const char *p = pkg_spec; *p && j + 1 < sz; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (isalnum(c) || c == '-' || c == '_' || c == '.') {
+                out[j++] = (char)(c == '-' ? '_' : tolower(c));
+            } else {
+                break;
+            }
+        }
+    }
+    out[j] = '\0';
+}
+
+/* Read top-level "name" from <dir>/sub.json if present and safe. */
+static int read_sub_json_name(const char *dir, char *out, size_t sz) {
+    if (!dir || !out || sz < 4) return 0;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/sub.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    const char *p = buf;
+    while ((p = strstr(p, "\"name\"")) != NULL) {
+        p += 6;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != '"') continue;
+        p++;
+        size_t len = 0;
+        while (*p && *p != '"' && len + 1 < sz) out[len++] = *p++;
+        if (*p == '"' && len > 0) {
+            out[len] = '\0';
+            if (safe_simple_name(out)) return 1;
+        }
+    }
+    return 0;
+}
+
+static void get_py_venv_paths(const char *root, char *venv_dir, size_t vsz,
+                              char *py_exe, size_t psz, char *pip_exe, size_t pipsz,
+                              char *site_dir, size_t ssz) {
+#ifdef _WIN32
+    snprintf(venv_dir, vsz, "%s\\python", root);
+    snprintf(py_exe, psz, "%s\\Scripts\\python.exe", venv_dir);
+    snprintf(pip_exe, pipsz, "%s\\Scripts\\pip.exe", venv_dir);
+    snprintf(site_dir, ssz, "%s\\python_site", root);
+#else
+    snprintf(venv_dir, vsz, "%s/python", root);
+    snprintf(py_exe, psz, "%s/bin/python3", venv_dir);
+    if (!file_exists_path(py_exe)) {
+        snprintf(py_exe, psz, "%s/bin/python", venv_dir);
+    }
+    snprintf(pip_exe, pipsz, "%s/bin/pip", venv_dir);
+    snprintf(site_dir, ssz, "%s/python_site", root);
+#endif
+}
+
+static void ensure_js_manifest(const char *js_dir) {
+    ensure_dir(js_dir);
+    char pj[1300];
+    snprintf(pj, sizeof(pj), "%s/package.json", js_dir);
+    if (!file_exists_path(pj)) {
+        FILE *f = fopen(pj, "wb");
+        if (f) {
+            fputs("{\"name\":\"sub-pkgs-js\",\"version\":\"1.0.0\",\"private\":true}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+static int install_or_update_python_pkg(const char *root, const char *scope,
+                                        const char *pkg_spec, int upgrade) {
+    ensure_dir(root);
+    char venv_dir[1200], py_exe[1300], pip_exe[1300], site_dir[1200];
+    get_py_venv_paths(root, venv_dir, sizeof(venv_dir), py_exe, sizeof(py_exe),
+                      pip_exe, sizeof(pip_exe), site_dir, sizeof(site_dir));
+    const char *verb = upgrade ? "Updating" : "Installing";
+    const char *tag  = upgrade ? "sub update" : "sub install";
+
+    char uv_exe[1024];
+    if (find_uv_exe(uv_exe, sizeof(uv_exe))) {
+        if (!file_exists_path(py_exe)) {
+            printf("[%s] Creating %s Python environment in %s (via uv)...\n",
+                   tag, scope, venv_dir);
+            const char *venv_argv[] = { uv_exe, "venv", venv_dir, NULL };
+            int vrc = run_argv(venv_argv);
+            if (vrc == 0) {
+                get_py_venv_paths(root, venv_dir, sizeof(venv_dir), py_exe, sizeof(py_exe),
+                                  pip_exe, sizeof(pip_exe), site_dir, sizeof(site_dir));
+            }
+        }
+        if (file_exists_path(py_exe)) {
+            printf("[%s] %s %s Python package '%s' into %s (via uv)...\n",
+                   tag, verb, scope, pkg_spec, venv_dir);
+            const char *inst_argv[8];
+            int k = 0;
+            inst_argv[k++] = uv_exe;
+            inst_argv[k++] = "pip";
+            inst_argv[k++] = "install";
+            if (upgrade) inst_argv[k++] = "--upgrade";
+            inst_argv[k++] = "--python";
+            inst_argv[k++] = py_exe;
+            inst_argv[k++] = pkg_spec;
+            inst_argv[k]   = NULL;
+            int rc = run_argv(inst_argv);
+            if (rc == 0) return 1;
+            if (rc != 127 && rc >= 0) return 0;
+        } else {
+            ensure_dir(site_dir);
+            printf("[%s] %s %s Python package '%s' into %s (via uv --target)...\n",
+                   tag, verb, scope, pkg_spec, site_dir);
+            const char *tgt_argv[8];
+            int k = 0;
+            tgt_argv[k++] = uv_exe;
+            tgt_argv[k++] = "pip";
+            tgt_argv[k++] = "install";
+            if (upgrade) tgt_argv[k++] = "--upgrade";
+            tgt_argv[k++] = "--target";
+            tgt_argv[k++] = site_dir;
+            tgt_argv[k++] = pkg_spec;
+            tgt_argv[k]   = NULL;
+            int rc = run_argv(tgt_argv);
+            if (rc == 0) return 1;
+            if (rc != 127 && rc >= 0) return 0;
+        }
+        /* Fall through to pip only if uv failed to launch. */
+    }
+
+#ifdef _WIN32
+    const char *sys_py = "python";
+#else
+    const char *sys_py = "python3";
+#endif
+
+    if (!file_exists_path(pip_exe)) {
+        if (file_exists_path(py_exe)) {
+            /* Venv may have been created by uv without pip; try python -m pip directly. */
+            const char *m_argv[7];
+            int k = 0;
+            m_argv[k++] = py_exe;
+            m_argv[k++] = "-m";
+            m_argv[k++] = "pip";
+            m_argv[k++] = "install";
+            if (upgrade) m_argv[k++] = "--upgrade";
+            m_argv[k++] = pkg_spec;
+            m_argv[k]   = NULL;
+            printf("[%s] %s %s Python package '%s' into %s (via pip)...\n",
+                   tag, verb, scope, pkg_spec, venv_dir);
+            if (run_argv(m_argv) == 0) return 1;
+        } else {
+            const char *mk_argv[] = { sys_py, "-m", "venv", venv_dir, NULL };
+            run_argv_ex(mk_argv, 1);
+            get_py_venv_paths(root, venv_dir, sizeof(venv_dir), py_exe, sizeof(py_exe),
+                              pip_exe, sizeof(pip_exe), site_dir, sizeof(site_dir));
+        }
+    }
+
+    if (file_exists_path(pip_exe)) {
+        printf("[%s] %s %s Python package '%s' into %s (via pip)...\n",
+               tag, verb, scope, pkg_spec, venv_dir);
+        const char *p_argv[5];
+        int k = 0;
+        p_argv[k++] = pip_exe;
+        p_argv[k++] = "install";
+        if (upgrade) p_argv[k++] = "--upgrade";
+        p_argv[k++] = pkg_spec;
+        p_argv[k]   = NULL;
+        return run_argv(p_argv) == 0;
+    }
+
+    ensure_dir(site_dir);
+    printf("[%s] %s %s Python package '%s' into %s (via pip --target)...\n",
+           tag, verb, scope, pkg_spec, site_dir);
+    const char *t_argv[9];
+    int k = 0;
+    t_argv[k++] = sys_py;
+    t_argv[k++] = "-m";
+    t_argv[k++] = "pip";
+    t_argv[k++] = "install";
+    if (upgrade) t_argv[k++] = "--upgrade";
+    t_argv[k++] = "--target";
+    t_argv[k++] = site_dir;
+    t_argv[k++] = pkg_spec;
+    t_argv[k]   = NULL;
+    return run_argv(t_argv) == 0;
+}
+
 int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_global) {
     if (!lang_name || !*lang_name || !pkg_spec || !*pkg_spec) {
         fprintf(stderr, "Error: invalid package specification '%s:%s'\n",
@@ -1927,9 +2314,26 @@ int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_g
             }
         }
         if (!pkg_name[0]) {
-            if (!derive_pkg_name(source, pkg_name, sizeof(pkg_name))) {
-                fprintf(stderr, "Error: cannot derive valid SUB package name from '%s'\n", source);
-                return 0;
+            if (is_dir_path(source) && read_sub_json_name(source, pkg_name, sizeof(pkg_name))) {
+                /* Prefer declared package name from sub.json */
+            } else if (!derive_pkg_name(source, pkg_name, sizeof(pkg_name))) {
+                /* Handle "." / "./" by resolving current working directory basename */
+                char resolved[1024] = "";
+#ifdef _WIN32
+                if (_fullpath(resolved, source, sizeof(resolved)) &&
+                    derive_pkg_name(resolved, pkg_name, sizeof(pkg_name))) {
+                    /* resolved */
+                } else
+#else
+                if (realpath(source, resolved) &&
+                    derive_pkg_name(resolved, pkg_name, sizeof(pkg_name))) {
+                    /* resolved */
+                } else
+#endif
+                {
+                    fprintf(stderr, "Error: cannot derive valid SUB package name from '%s'\n", source);
+                    return 0;
+                }
             }
         } else if (!safe_simple_name(pkg_name)) {
             fprintf(stderr, "Error: invalid SUB package name '%s'\n", pkg_name);
@@ -1945,13 +2349,13 @@ int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_g
                 fprintf(stderr, "Error: unsafe characters in git URL '%s'\n", source);
                 return 0;
             }
-            char dst[1400], cmd[2048];
+            char dst[1400];
             snprintf(dst, sizeof(dst), "%s/%s", sb_root, pkg_name);
             if (file_exists_path(dst)) remove_path_recursive(dst);
             printf("[sub install] Cloning %s SUB package '%s' from %s into %s...\n",
                    scope, pkg_name, source, dst);
-            snprintf(cmd, sizeof(cmd), "git clone --depth 1 \"%s\" \"%s\"", source, dst);
-            return system(cmd) == 0;
+            const char *git_argv[] = { "git", "clone", "--depth", "1", source, dst, NULL };
+            return run_argv(git_argv) == 0;
         }
 
         if (is_reg_path(source)) {
@@ -2008,49 +2412,18 @@ int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_g
         return 0;
     }
 
-    char cmd[2048];
     if (lang == FOREIGN_PYTHON) {
-        ensure_dir(root);
-        char venv_dir[1200], pip_path[1300], site_dir[1200];
-        snprintf(venv_dir, sizeof(venv_dir), "%s/python", root);
-        snprintf(site_dir, sizeof(site_dir), "%s/python_site", root);
-        printf("[sub install] Installing %s Python package '%s' into %s...\n",
-               scope, pkg_spec, venv_dir);
-#ifdef _WIN32
-        snprintf(pip_path, sizeof(pip_path), "%s\\Scripts\\pip.exe", venv_dir);
-        if (!file_exists_path(pip_path)) {
-            snprintf(cmd, sizeof(cmd), "python -m venv \"%s\"", venv_dir);
-            if (system(cmd) != 0 || !file_exists_path(pip_path)) {
-                ensure_dir(site_dir);
-                snprintf(cmd, sizeof(cmd), "python -m pip install --target \"%s\" \"%s\"", site_dir, pkg_spec);
-                return system(cmd) == 0;
-            }
-        }
-        snprintf(cmd, sizeof(cmd), "\"%s\" install \"%s\"", pip_path, pkg_spec);
-        return system(cmd) == 0;
-#else
-        snprintf(pip_path, sizeof(pip_path), "%s/bin/pip", venv_dir);
-        if (!file_exists_path(pip_path)) {
-            snprintf(cmd, sizeof(cmd), "python3 -m venv \"%s\" 2>/dev/null", venv_dir);
-            if (system(cmd) != 0 || !file_exists_path(pip_path)) {
-                ensure_dir(site_dir);
-                snprintf(cmd, sizeof(cmd), "python3 -m pip install --target \"%s\" \"%s\"", site_dir, pkg_spec);
-                return system(cmd) == 0;
-            }
-        }
-        snprintf(cmd, sizeof(cmd), "\"%s\" install \"%s\"", pip_path, pkg_spec);
-        return system(cmd) == 0;
-#endif
+        return install_or_update_python_pkg(root, scope, pkg_spec, 0);
     }
 
     if (lang == FOREIGN_JS) {
         char js_dir[1200];
         snprintf(js_dir, sizeof(js_dir), "%s/js", root);
-        ensure_dir(js_dir);
+        ensure_js_manifest(js_dir);
         printf("[sub install] Installing %s npm package '%s' into %s...\n",
                scope, pkg_spec, js_dir);
-        snprintf(cmd, sizeof(cmd), "npm install --prefix \"%s\" \"%s\"", js_dir, pkg_spec);
-        return system(cmd) == 0;
+        const char *npm_argv[] = { "npm", "install", "--prefix", js_dir, pkg_spec, NULL };
+        return run_argv(npm_argv) == 0;
     }
 
     if (lang == FOREIGN_RUST) {
@@ -2110,8 +2483,8 @@ int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_g
         }
         printf("[sub install] Building %s Rust cdylib bridge for '%s' (%s) in %s...\n",
                scope, crate, ver, dir);
-        snprintf(cmd, sizeof(cmd), "cargo build --release --manifest-path \"%s\"", toml_path);
-        return system(cmd) == 0;
+        const char *cargo_argv[] = { "cargo", "build", "--release", "--manifest-path", toml_path, NULL };
+        return run_argv(cargo_argv) == 0;
     }
 
     return 0;
@@ -2119,6 +2492,141 @@ int foreign_install_pkg_ex(const char *lang_name, const char *pkg_spec, int is_g
 
 int foreign_install_pkg(const char *lang_name, const char *pkg_spec) {
     return foreign_install_pkg_ex(lang_name, pkg_spec, 0);
+}
+
+int foreign_update_pkg(const char *lang_name, const char *pkg_spec, int is_global) {
+    if (!lang_name || !*lang_name || !pkg_spec || !*pkg_spec) {
+        fprintf(stderr, "Error: invalid package specification for update\n");
+        return 0;
+    }
+    char root[1024];
+    if (!resolve_pkg_root(is_global, root, sizeof(root))) return 0;
+    const char *scope = is_global ? "global" : "local";
+
+    if (strcmp(lang_name, "sb") == 0 || strcmp(lang_name, "sub") == 0) {
+        char name[128];
+        snprintf(name, sizeof(name), "%.127s", pkg_spec);
+        size_t n = strlen(name);
+        if (n > 3 && strcmp(name + n - 3, ".sb") == 0) name[n - 3] = '\0';
+        if (!safe_simple_name(name)) {
+            fprintf(stderr, "Error: invalid SUB package name '%s'\n", pkg_spec);
+            return 0;
+        }
+        char dir[1400], git_dir[1420];
+        snprintf(dir, sizeof(dir), "%s/sb/%s", root, name);
+        snprintf(git_dir, sizeof(git_dir), "%s/.git", dir);
+        if (is_dir_path(git_dir)) {
+            printf("[sub update] Updating %s SUB git package '%s' in %s...\n", scope, name, dir);
+            const char *git_argv[] = { "git", "-C", dir, "pull", "--ff-only", NULL };
+            return run_argv(git_argv) == 0;
+        }
+        fprintf(stderr, "Error: %s SUB package '%s' is not a git-installed package (reinstall from source with `sub install`)\n",
+                scope, name);
+        return 0;
+    }
+
+    ForeignLang lang = parse_lang(lang_name);
+    if (!lang || !safe_pkg_token(pkg_spec)) {
+        fprintf(stderr, "Error: invalid package specification '%s:%s'\n", lang_name, pkg_spec);
+        return 0;
+    }
+
+    if (lang == FOREIGN_PYTHON) {
+        return install_or_update_python_pkg(root, scope, pkg_spec, 1);
+    }
+
+    if (lang == FOREIGN_JS) {
+        char js_dir[1200];
+        snprintf(js_dir, sizeof(js_dir), "%s/js", root);
+        ensure_js_manifest(js_dir);
+        printf("[sub update] Updating %s npm package '%s' in %s...\n", scope, pkg_spec, js_dir);
+        const char *npm_argv[] = { "npm", "update", "--prefix", js_dir, pkg_spec, NULL };
+        return run_argv(npm_argv) == 0;
+    }
+
+    if (lang == FOREIGN_RUST) {
+        char mod[128];
+        snprintf(mod, sizeof(mod), "%.127s", pkg_spec);
+        for (char *p = mod; *p; p++) if (*p == '-') *p = '_';
+        if (!safe_simple_name(mod)) return 0;
+        char toml_path[1400];
+        snprintf(toml_path, sizeof(toml_path), "%s/rust/%s/Cargo.toml", root, mod);
+        if (!file_exists_path(toml_path)) {
+            fprintf(stderr, "Error: %s Rust package '%s' is not installed\n", scope, mod);
+            return 0;
+        }
+        printf("[sub update] Updating %s Rust crate '%s'...\n", scope, mod);
+        const char *upd_argv[] = { "cargo", "update", "--manifest-path", toml_path, NULL };
+        if (run_argv(upd_argv) != 0) return 0;
+        const char *bld_argv[] = { "cargo", "build", "--release", "--manifest-path", toml_path, NULL };
+        return run_argv(bld_argv) == 0;
+    }
+
+    fprintf(stderr, "Error: `sub update` is not applicable for C libraries (reinstall with `sub install`)\n");
+    return 0;
+}
+
+static int ascii_prefix_eq_ci(const char *s, const char *prefix, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!s[i]) return 0;
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) return 0;
+    }
+    return 1;
+}
+
+static int remove_python_site_pkg(const char *root, const char *pkg_spec) {
+    char mod[128];
+    extract_python_base_name(pkg_spec, mod, sizeof(mod));
+    if (!safe_simple_name(mod)) return 0;
+
+    char site_dir[1200], p1[1400], p2[1400];
+    snprintf(site_dir, sizeof(site_dir), "%s/python_site", root);
+    snprintf(p1, sizeof(p1), "%s/%s", site_dir, mod);
+    snprintf(p2, sizeof(p2), "%s/%s.py", site_dir, mod);
+    int removed = 0;
+    if (remove_path_recursive(p1)) removed = 1;
+    if (remove_path_recursive(p2)) removed = 1;
+
+    /* Clean matching .dist-info / .egg-info metadata directories in python_site */
+    if (is_dir_path(site_dir)) {
+        size_t mlen = strlen(mod);
+#ifdef _WIN32
+        char pat[1300];
+        snprintf(pat, sizeof(pat), "%s\\*", site_dir);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                const char *n = fd.cFileName;
+                if ((strstr(n, ".dist-info") || strstr(n, ".egg-info")) &&
+                    ascii_prefix_eq_ci(n, mod, mlen) &&
+                    (n[mlen] == '-' || n[mlen] == '.')) {
+                    char mp[1400];
+                    snprintf(mp, sizeof(mp), "%s\\%s", site_dir, n);
+                    if (remove_path_recursive(mp)) removed = 1;
+                }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+#else
+        DIR *d = opendir(site_dir);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                const char *n = ent->d_name;
+                if ((strstr(n, ".dist-info") || strstr(n, ".egg-info")) &&
+                    ascii_prefix_eq_ci(n, mod, mlen) &&
+                    (n[mlen] == '-' || n[mlen] == '.')) {
+                    char mp[2048];
+                    int w = snprintf(mp, sizeof(mp), "%s/%s", site_dir, n);
+                    if (w > 0 && (size_t)w < sizeof(mp) && remove_path_recursive(mp)) removed = 1;
+                }
+            }
+            closedir(d);
+        }
+#endif
+    }
+    return removed;
 }
 
 int foreign_uninstall_pkg(const char *lang_name, const char *pkg_spec, int is_global) {
@@ -2187,38 +2695,32 @@ int foreign_uninstall_pkg(const char *lang_name, const char *pkg_spec, int is_gl
         return 0;
     }
 
-    char cmd[2048];
     if (lang == FOREIGN_JS) {
         char js_dir[1200];
         snprintf(js_dir, sizeof(js_dir), "%s/js", root);
         printf("[sub uninstall] Removing %s npm package '%s' from %s...\n", scope, pkg_spec, js_dir);
-        snprintf(cmd, sizeof(cmd), "npm uninstall --prefix \"%s\" \"%s\"", js_dir, pkg_spec);
-        return system(cmd) == 0;
+        const char *npm_argv[] = { "npm", "uninstall", "--prefix", js_dir, pkg_spec, NULL };
+        return run_argv(npm_argv) == 0;
     }
 
     if (lang == FOREIGN_PYTHON) {
-        char pip_path[1300];
-#ifdef _WIN32
-        snprintf(pip_path, sizeof(pip_path), "%s\\python\\Scripts\\pip.exe", root);
-#else
-        snprintf(pip_path, sizeof(pip_path), "%s/python/bin/pip", root);
-#endif
-        if (file_exists_path(pip_path)) {
-            printf("[sub uninstall] Removing %s Python package '%s'...\n", scope, pkg_spec);
-            snprintf(cmd, sizeof(cmd), "\"%s\" uninstall -y \"%s\"", pip_path, pkg_spec);
-            return system(cmd) == 0;
+        char venv_dir[1200], py_exe[1300], pip_exe[1300], site_dir[1200];
+        get_py_venv_paths(root, venv_dir, sizeof(venv_dir), py_exe, sizeof(py_exe),
+                          pip_exe, sizeof(pip_exe), site_dir, sizeof(site_dir));
+        char uv_exe[1024];
+        if (file_exists_path(py_exe) && find_uv_exe(uv_exe, sizeof(uv_exe))) {
+            printf("[sub uninstall] Removing %s Python package '%s' (via uv)...\n", scope, pkg_spec);
+            const char *uv_argv[] = { uv_exe, "pip", "uninstall", "--python", py_exe, pkg_spec, NULL };
+            if (run_argv(uv_argv) == 0) return 1;
         }
-        char mod[128];
-        snprintf(mod, sizeof(mod), "%.127s", pkg_spec);
-        for (char *p = mod; *p; p++) if (*p == '-') *p = '_';
-        if (safe_simple_name(mod)) {
-            char p1[1400], p2[1400];
-            snprintf(p1, sizeof(p1), "%s/python_site/%s", root, mod);
-            snprintf(p2, sizeof(p2), "%s/python_site/%s.py", root, mod);
-            if (remove_path_recursive(p1) || remove_path_recursive(p2)) {
-                printf("[sub uninstall] Removed %s Python package '%s'\n", scope, pkg_spec);
-                return 1;
-            }
+        if (file_exists_path(pip_exe)) {
+            printf("[sub uninstall] Removing %s Python package '%s' (via pip)...\n", scope, pkg_spec);
+            const char *pip_argv[] = { pip_exe, "uninstall", "-y", pkg_spec, NULL };
+            if (run_argv(pip_argv) == 0) return 1;
+        }
+        if (remove_python_site_pkg(root, pkg_spec)) {
+            printf("[sub uninstall] Removed %s Python package '%s'\n", scope, pkg_spec);
+            return 1;
         }
         fprintf(stderr, "Error: %s Python package '%s' is not installed\n", scope, pkg_spec);
         return 0;
@@ -2227,13 +2729,46 @@ int foreign_uninstall_pkg(const char *lang_name, const char *pkg_spec, int is_gl
     return 0;
 }
 
-static void list_dir_entries(const char *dir, const char *label, int skip_meta) {
-    printf("  %-14s ", label);
-    if (!is_dir_path(dir)) {
-        printf("(none)\n");
-        return;
+typedef struct {
+    char **items;
+    int    count;
+    int    cap;
+} StrList;
+
+static void sl_push(StrList *sl, const char *s) {
+    if (!s || !*s) return;
+    for (int i = 0; i < sl->count; i++) {
+        if (strcmp(sl->items[i], s) == 0) return;
     }
-    int count = 0;
+    if (sl->count >= sl->cap) {
+        int nc = sl->cap ? sl->cap * 2 : 16;
+        char **grown = (char **)realloc(sl->items, (size_t)nc * sizeof(char *));
+        if (!grown) return;
+        sl->items = grown;
+        sl->cap = nc;
+    }
+    sl->items[sl->count++] = strdup(s);
+}
+
+static void sl_free(StrList *sl) {
+    for (int i = 0; i < sl->count; i++) free(sl->items[i]);
+    free(sl->items);
+    sl->items = NULL;
+    sl->count = sl->cap = 0;
+}
+
+static int sl_cmp(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void sl_sort(StrList *sl) {
+    if (sl->count > 1) qsort(sl->items, (size_t)sl->count, sizeof(char *), sl_cmp);
+}
+
+static void collect_dir_entries(const char *dir, int skip_meta, StrList *out) {
+    if (!is_dir_path(dir)) return;
 #ifdef _WIN32
     char pat[1200];
     snprintf(pat, sizeof(pat), "%s\\*", dir);
@@ -2245,9 +2780,7 @@ static void list_dir_entries(const char *dir, const char *label, int skip_meta) 
             if (n[0] == '.') continue;
             if (skip_meta && (strstr(n, ".dist-info") || strstr(n, ".egg-info") || strcmp(n, "__pycache__") == 0))
                 continue;
-            if (count > 0) printf(", ");
-            printf("%s", n);
-            count++;
+            sl_push(out, n);
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
@@ -2260,15 +2793,127 @@ static void list_dir_entries(const char *dir, const char *label, int skip_meta) 
             if (n[0] == '.') continue;
             if (skip_meta && (strstr(n, ".dist-info") || strstr(n, ".egg-info") || strcmp(n, "__pycache__") == 0))
                 continue;
-            if (count > 0) printf(", ");
-            printf("%s", n);
-            count++;
+            sl_push(out, n);
         }
         closedir(d);
     }
 #endif
-    if (count == 0) printf("(none)");
+    sl_sort(out);
+}
+
+static void collect_site_packages_dists(const char *sp_dir, StrList *out) {
+    if (!is_dir_path(sp_dir)) return;
+    int found_dist = 0;
+#ifdef _WIN32
+    char pat[1300];
+    snprintf(pat, sizeof(pat), "%s\\*", sp_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const char *n = fd.cFileName;
+            const char *di = strstr(n, ".dist-info");
+            if (di && di[10] == '\0') {
+                size_t len = (size_t)(di - n);
+                if (len > 0 && len < 200) {
+                    char label[220];
+                    memcpy(label, n, len);
+                    label[len] = '\0';
+                    char *dash = strrchr(label, '-');
+                    if (dash && dash > label && dash[1]) {
+                        char fmt[240];
+                        *dash = '\0';
+                        snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
+                        sl_push(out, fmt);
+                    } else {
+                        sl_push(out, label);
+                    }
+                    found_dist = 1;
+                }
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(sp_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *n = ent->d_name;
+            const char *di = strstr(n, ".dist-info");
+            if (di && di[10] == '\0') {
+                size_t len = (size_t)(di - n);
+                if (len > 0 && len < 200) {
+                    char label[220];
+                    memcpy(label, n, len);
+                    label[len] = '\0';
+                    char *dash = strrchr(label, '-');
+                    if (dash && dash > label && dash[1]) {
+                        char fmt[240];
+                        *dash = '\0';
+                        snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
+                        sl_push(out, fmt);
+                    } else {
+                        sl_push(out, label);
+                    }
+                    found_dist = 1;
+                }
+            }
+        }
+        closedir(d);
+    }
+#endif
+    if (!found_dist) {
+        collect_dir_entries(sp_dir, 1, out);
+    } else {
+        sl_sort(out);
+    }
+}
+
+static void collect_python_venv_pkgs(const char *venv_dir, StrList *out) {
+    if (!is_dir_path(venv_dir)) return;
+#ifdef _WIN32
+    char sp[1300];
+    snprintf(sp, sizeof(sp), "%s\\Lib\\site-packages", venv_dir);
+    collect_site_packages_dists(sp, out);
+#else
+    char lib_dir[1300];
+    snprintf(lib_dir, sizeof(lib_dir), "%s/lib", venv_dir);
+    DIR *d = opendir(lib_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strncmp(ent->d_name, "python", 6) == 0) {
+                char sp[2048];
+                int w = snprintf(sp, sizeof(sp), "%s/%s/site-packages", lib_dir, ent->d_name);
+                if (w > 0 && (size_t)w < sizeof(sp)) collect_site_packages_dists(sp, out);
+            }
+        }
+        closedir(d);
+    }
+#endif
+}
+
+static void print_str_list(const char *label, const StrList *sl) {
+    printf("  %-14s ", label);
+    if (sl->count == 0) {
+        printf("(none)\n");
+        return;
+    }
+    for (int i = 0; i < sl->count; i++) {
+        if (i > 0) printf(", ");
+        printf("%s", sl->items[i]);
+    }
     printf("\n");
+}
+
+static void append_json_str_list(JBuf *jb, const StrList *sl) {
+    jbuf_append_n(jb, "[", 1);
+    for (int i = 0; i < sl->count; i++) {
+        if (i > 0) jbuf_append_n(jb, ",", 1);
+        jbuf_append_json_str(jb, sl->items[i]);
+    }
+    jbuf_append_n(jb, "]", 1);
 }
 
 static void list_pkg_scope(const char *title, const char *root) {
@@ -2280,22 +2925,115 @@ static void list_pkg_scope(const char *title, const char *root) {
     snprintf(p_rs,  sizeof(p_rs),  "%s/rust", root);
     snprintf(p_c,   sizeof(p_c),   "%s/c", root);
 
+    StrList sb = {0}, pyv = {0}, pys = {0}, js = {0}, rs = {0}, c = {0};
+    collect_dir_entries(p_sb, 0, &sb);
+    collect_python_venv_pkgs(p_pyv, &pyv);
+    collect_dir_entries(p_pys, 1, &pys);
+    collect_dir_entries(p_js, 0, &js);
+    collect_dir_entries(p_rs, 0, &rs);
+    collect_dir_entries(p_c, 0, &c);
+
     printf("%s (%s):\n", title, root);
-    list_dir_entries(p_sb, "SUB (.sb):", 0);
-    printf("  %-14s %s\n", "Python venv:",
-           is_dir_path(p_pyv) ? "active" : "(none)");
-    list_dir_entries(p_pys, "Python site:", 1);
-    list_dir_entries(p_js, "Node.js/npm:", 0);
-    list_dir_entries(p_rs, "Rust crates:", 0);
-    list_dir_entries(p_c, "Native C:", 0);
+    print_str_list("SUB (.sb):", &sb);
+    if (!is_dir_path(p_pyv)) {
+        printf("  %-14s (none)\n", "Python venv:");
+    } else if (pyv.count == 0) {
+        printf("  %-14s active (empty)\n", "Python venv:");
+    } else {
+        printf("  %-14s active: ", "Python venv:");
+        for (int i = 0; i < pyv.count; i++) {
+            if (i > 0) printf(", ");
+            printf("%s", pyv.items[i]);
+        }
+        printf("\n");
+    }
+    print_str_list("Python site:", &pys);
+    print_str_list("Node.js/npm:", &js);
+    print_str_list("Rust crates:", &rs);
+    print_str_list("Native C:", &c);
+
+    sl_free(&sb); sl_free(&pyv); sl_free(&pys);
+    sl_free(&js); sl_free(&rs);  sl_free(&c);
 }
 
-int foreign_list_pkgs(void) {
-    list_pkg_scope("Local SUB Packages", ".sub_pkgs");
-    char gdir[1024];
-    if (foreign_global_pkgs_dir(gdir, sizeof(gdir))) {
-        printf("\n");
+static void append_scope_json(JBuf *jb, const char *root) {
+    char p_sb[1200], p_pyv[1200], p_pys[1200], p_js[1200], p_rs[1200], p_c[1200];
+    snprintf(p_sb,  sizeof(p_sb),  "%s/sb", root);
+    snprintf(p_pyv, sizeof(p_pyv), "%s/python", root);
+    snprintf(p_pys, sizeof(p_pys), "%s/python_site", root);
+    snprintf(p_js,  sizeof(p_js),  "%s/js/node_modules", root);
+    snprintf(p_rs,  sizeof(p_rs),  "%s/rust", root);
+    snprintf(p_c,   sizeof(p_c),   "%s/c", root);
+
+    StrList sb = {0}, pyv = {0}, pys = {0}, js = {0}, rs = {0}, c = {0};
+    collect_dir_entries(p_sb, 0, &sb);
+    collect_python_venv_pkgs(p_pyv, &pyv);
+    collect_dir_entries(p_pys, 1, &pys);
+    collect_dir_entries(p_js, 0, &js);
+    collect_dir_entries(p_rs, 0, &rs);
+    collect_dir_entries(p_c, 0, &c);
+
+    jbuf_append(jb, "{\"root\":");
+    jbuf_append_json_str(jb, root);
+    jbuf_append(jb, ",\"sb\":");
+    append_json_str_list(jb, &sb);
+    jbuf_append(jb, ",\"python_venv_active\":");
+    jbuf_append(jb, is_dir_path(p_pyv) ? "true" : "false");
+    jbuf_append(jb, ",\"python_venv\":");
+    append_json_str_list(jb, &pyv);
+    jbuf_append(jb, ",\"python_site\":");
+    append_json_str_list(jb, &pys);
+    jbuf_append(jb, ",\"js\":");
+    append_json_str_list(jb, &js);
+    jbuf_append(jb, ",\"rust\":");
+    append_json_str_list(jb, &rs);
+    jbuf_append(jb, ",\"c\":");
+    append_json_str_list(jb, &c);
+    jbuf_append_n(jb, "}", 1);
+
+    sl_free(&sb); sl_free(&pyv); sl_free(&pys);
+    sl_free(&js); sl_free(&rs);  sl_free(&c);
+}
+
+int foreign_list_pkgs_ex(int scope_mode, int as_json) {
+    char gdir[1024] = "";
+    int has_global = foreign_global_pkgs_dir(gdir, sizeof(gdir));
+    const char *py_inst = foreign_python_installer_name();
+
+    if (as_json) {
+        JBuf jb;
+        jbuf_init(&jb);
+        jbuf_append(&jb, "{\"python_installer\":");
+        jbuf_append_json_str(&jb, py_inst);
+        jbuf_append(&jb, ",\"global_root\":");
+        jbuf_append_json_str(&jb, has_global ? gdir : "");
+        if (scope_mode == 0 || scope_mode == 1) {
+            jbuf_append(&jb, ",\"local\":");
+            append_scope_json(&jb, ".sub_pkgs");
+        }
+        if ((scope_mode == 0 || scope_mode == 2) && has_global) {
+            jbuf_append(&jb, ",\"global\":");
+            append_scope_json(&jb, gdir);
+        }
+        jbuf_append(&jb, "}\n");
+        fputs(jb.data, stdout);
+        free(jb.data);
+        return 1;
+    }
+
+    printf("Python installer: %s%s\n\n", py_inst,
+           strcmp(py_inst, "uv") == 0 ? " (fast mode)" : " (install uv for faster Python packages)");
+
+    if (scope_mode == 0 || scope_mode == 1) {
+        list_pkg_scope("Local SUB Packages", ".sub_pkgs");
+    }
+    if ((scope_mode == 0 || scope_mode == 2) && has_global) {
+        if (scope_mode == 0) printf("\n");
         list_pkg_scope("Global SUB Packages", gdir);
     }
     return 1;
+}
+
+int foreign_list_pkgs(void) {
+    return foreign_list_pkgs_ex(0, 0);
 }
