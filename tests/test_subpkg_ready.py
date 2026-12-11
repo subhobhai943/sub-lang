@@ -257,6 +257,15 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
           "json_parse rejects malformed JSON in subc",
           f"comp={bc.returncode} rc={br.returncode if br else None} err={br.stderr if br else None!r}")
 
+    json_src = os.path.join(workdir, "test_json.sb")
+    a64 = subprocess.run(
+        [SUBC, json_src, "--target", "aarch64-linux", "-o", os.path.join(workdir, "test_json_a64")],
+        cwd=ROOT, capture_output=True, text=True, timeout=30
+    )
+    check(a64.returncode != 0 and "C backend" in (a64.stdout + a64.stderr),
+          "subc --target aarch64-linux declines json stdlib so auto mode falls back to C backend",
+          f"rc={a64.returncode} out={a64.stdout!r} err={a64.stderr!r}")
+
 
 def test_semver_fs_cli(workdir):
     print("\n[3] import \"semver\" + \"fs\" + \"path\" + \"cli\" (subi + subc)")

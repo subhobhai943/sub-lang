@@ -950,40 +950,44 @@ static int try_gen_builtin(LowerCtx *L, ASTNode *n, DataType *out_t) {
         *out_t = TYPE_VOID; return 1;
     }
 
-    if (!strcmp(name, "ffi_open") || !strcmp(name, "ffi_sym") ||
-        !strcmp(name, "ffi_close") || !strcmp(name, "ffi_error") ||
-        !strcmp(name, "ffi_call") || !strcmp(name, "ffi_call_int") ||
-        !strcmp(name, "ffi_call_float") || !strcmp(name, "ffi_call_str") ||
-        !strcmp(name, "ffi_call_void") || !strcmp(name, "ffi_alloc") ||
-        !strcmp(name, "ffi_free") || !strcmp(name, "ffi_read_str") ||
-        !strcmp(name, "ffi_write_bytes") ||
-        !strcmp(name, "tls_available") || !strcmp(name, "tls_version") ||
-        !strcmp(name, "tls_last_error") || !strcmp(name, "tls_listen") ||
-        !strcmp(name, "tls_accept") || !strcmp(name, "tls_connect") ||
-        !strcmp(name, "tls_read") || !strcmp(name, "tls_write") ||
-        !strcmp(name, "tls_close") || !strcmp(name, "tls_port") ||
-        !strcmp(name, "tls_peer") || !strcmp(name, "tls_info") ||
-        !strcmp(name, "https_read_request") || !strcmp(name, "https_send_response") ||
-        !strcmp(name, "https_respond") || !strcmp(name, "https_request") ||
-        !strcmp(name, "https_download") ||
-        !strcmp(name, "exec") || !strcmp(name, "exec_argv") ||
-        !strcmp(name, "json_parse") || !strcmp(name, "json_parse_array") ||
-        !strcmp(name, "json_stringify") || !strcmp(name, "json_get_str") ||
-        !strcmp(name, "json_get_int") || !strcmp(name, "json_get_bool") ||
-        !strcmp(name, "json_get_obj") || !strcmp(name, "json_get_arr") ||
-        !strcmp(name, "db_sqlite_available") || !strcmp(name, "db_sqlite_version") ||
-        !strcmp(name, "db_last_error") || !strcmp(name, "db_open") ||
-        !strcmp(name, "sqlite_open") || !strcmp(name, "pg_connect") ||
-        !strcmp(name, "db_close") || !strcmp(name, "db_driver") ||
-        !strcmp(name, "db_exec") || !strcmp(name, "db_query") ||
-        !strcmp(name, "db_begin") || !strcmp(name, "db_commit") ||
-        !strcmp(name, "db_rollback")) {
-        l_fail(L, "%s requires dynamic linking (C backend) (line %d)", name, n->line);
-        *out_t = TYPE_INT;
-        return 1;
-    }
-
     return 0;
+}
+
+/* Builtins & stdlib wrappers that require dynamic linking or dynamic runtime
+   types (C backend). Checked BEFORE user/stdlib function lookup so that
+   stdlib/json.sb (which defines json_parse/json_get_* in SUB using dynamic
+   type()) cannot bypass the C-backend fallback on non-x64 native targets
+   such as aarch64-linux. */
+static int is_c_backend_only_fn(const char *name) {
+    if (!name) return 0;
+    return !strcmp(name, "ffi_open") || !strcmp(name, "ffi_sym") ||
+           !strcmp(name, "ffi_close") || !strcmp(name, "ffi_error") ||
+           !strcmp(name, "ffi_call") || !strcmp(name, "ffi_call_int") ||
+           !strcmp(name, "ffi_call_float") || !strcmp(name, "ffi_call_str") ||
+           !strcmp(name, "ffi_call_void") || !strcmp(name, "ffi_alloc") ||
+           !strcmp(name, "ffi_free") || !strcmp(name, "ffi_read_str") ||
+           !strcmp(name, "ffi_write_bytes") ||
+           !strcmp(name, "tls_available") || !strcmp(name, "tls_version") ||
+           !strcmp(name, "tls_last_error") || !strcmp(name, "tls_listen") ||
+           !strcmp(name, "tls_accept") || !strcmp(name, "tls_connect") ||
+           !strcmp(name, "tls_read") || !strcmp(name, "tls_write") ||
+           !strcmp(name, "tls_close") || !strcmp(name, "tls_port") ||
+           !strcmp(name, "tls_peer") || !strcmp(name, "tls_info") ||
+           !strcmp(name, "https_read_request") || !strcmp(name, "https_send_response") ||
+           !strcmp(name, "https_respond") || !strcmp(name, "https_request") ||
+           !strcmp(name, "https_download") ||
+           !strcmp(name, "exec") || !strcmp(name, "exec_argv") ||
+           !strcmp(name, "json_parse") || !strcmp(name, "json_parse_array") ||
+           !strcmp(name, "json_stringify") || !strcmp(name, "json_get_str") ||
+           !strcmp(name, "json_get_int") || !strcmp(name, "json_get_bool") ||
+           !strcmp(name, "json_get_obj") || !strcmp(name, "json_get_arr") ||
+           !strcmp(name, "db_sqlite_available") || !strcmp(name, "db_sqlite_version") ||
+           !strcmp(name, "db_last_error") || !strcmp(name, "db_open") ||
+           !strcmp(name, "sqlite_open") || !strcmp(name, "pg_connect") ||
+           !strcmp(name, "db_close") || !strcmp(name, "db_driver") ||
+           !strcmp(name, "db_exec") || !strcmp(name, "db_query") ||
+           !strcmp(name, "db_begin") || !strcmp(name, "db_commit") ||
+           !strcmp(name, "db_rollback");
 }
 
 /* ------------------------------------------------------------------------
@@ -1261,6 +1265,10 @@ static DataType gen_expr(LowerCtx *L, ASTNode *n) {
     case AST_CALL_EXPR: {
         DataType mt = TYPE_INT;
         if (try_gen_method_call(L, n, &mt)) return mt;
+        if (is_c_backend_only_fn(n->value)) {
+            l_fail(L, "%s requires dynamic linking (C backend) (line %d)", n->value, n->line);
+            return TYPE_INT;
+        }
         /* User-defined function takes precedence if defined; else builtin */
         NFn *fn = fn_find(L, n->value);
         if (!fn) {
