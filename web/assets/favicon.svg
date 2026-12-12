@@ -1,12 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7c5cff"/>
-      <stop offset="1" stop-color="#2fd4c4"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="#0b0d12"/>
-  <text x="32" y="44" font-family="ui-monospace, Menlo, Consolas, monospace"
-        font-size="34" font-weight="800" text-anchor="middle" fill="url(#g)">S</text>
-  <rect x="14" y="52" width="36" height="4" rx="2" fill="url(#g)" opacity="0.85"/>
+  <rect width="64" height="64" rx="14" fill="#101c2e"/>
+  <rect x="3" y="3" width="58" height="58" rx="11" fill="none" stroke="#38bdf8" stroke-width="2" opacity="0.55"/>
+  <text x="32" y="43" font-family="Georgia, 'Times New Roman', serif"
+        font-size="34" font-weight="700" text-anchor="middle" fill="#f8fafc">S</text>
+  <rect x="16" y="50" width="32" height="3.5" rx="1.75" fill="#eab308"/>
 </svg>

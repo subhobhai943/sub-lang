@@ -3,324 +3,601 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SUB — Simple Universal Builder</title>
-<meta name="description" content="SUB (Simple Universal Builder) is a small language toolchain: a native x86-64 compiler, a direct AST interpreter, and a 13-target transpiler.">
+<title>SUB Programming Language</title>
+<meta name="description" content="SUB (Simple Universal Builder) is a portable programming language with a zero-GCC 6-architecture native compiler, computed-goto bytecode VM, 13-language transpiler, built-in HTTP/TLS, SQLite, C FFI, and LSP tooling.">
 <meta name="author" content="Subhadip Sarkar">
-<meta name="theme-color" content="#0a0e12">
+<meta name="theme-color" content="#101c2e">
 <link rel="canonical" href="https://lang.subhobhai943.xyz/">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="SUB Language">
-<meta property="og:title" content="SUB — Simple Universal Builder">
-<meta property="og:description" content="One language, compiled to native x86-64, interpreted live, and transpiled to 13 languages.">
+<meta property="og:site_name" content="SUB Programming Language">
+<meta property="og:title" content="SUB Programming Language">
+<meta property="og:description" content="One language for zero-dependency native binaries across 6 architectures, rapid scripts on a bytecode VM, and clean transpilation to 13 languages.">
 <meta property="og:url" content="https://lang.subhobhai943.xyz/">
 <meta property="og:image" content="https://lang.subhobhai943.xyz/assets/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SUB Language — Simple Universal Builder social card">
+<meta property="og:image:alt" content="SUB Programming Language social card">
 <meta property="og:image:type" content="image/png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="SUB — Simple Universal Builder">
-<meta name="twitter:description" content="Native x86-64 compiler, direct AST interpreter, and a 13-target transpiler in one small toolchain.">
+<meta name="twitter:title" content="SUB Programming Language">
+<meta name="twitter:description" content="Zero-GCC 6-architecture native compiler, bytecode VM, and 13-target transpiler in one portable toolchain.">
 <meta name="twitter:image" content="https://lang.subhobhai943.xyz/assets/og-card.png">
-<meta name="twitter:image:alt" content="SUB Language — Simple Universal Builder social card">
+<meta name="twitter:image:alt" content="SUB Programming Language social card">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/sub-lang-logo-mark.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap">
 <link rel="stylesheet" href="assets/style.css">
 <link rel="sitemap" type="application/xml" href="sitemap.xml">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SUB Language","applicationCategory":"DeveloperApplication","operatingSystem":"Linux, macOS, Windows, FreeBSD","description":"A small language toolchain: native x86-64 compiler, direct AST interpreter, and 13-target transpiler.","author":{"@type":"Person","name":"Subhadip Sarkar"},"url":"https://lang.subhobhai943.xyz/"}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SUB Programming Language","softwareVersion":"1.0.12","applicationCategory":"DeveloperApplication","operatingSystem":"Linux, macOS, Windows, FreeBSD","license":"https://opensource.org/licenses/MIT","description":"Portable programming language toolchain with a zero-GCC 6-architecture native compiler, bytecode VM interpreter, and 13-target transpiler.","author":{"@type":"Person","name":"Subhadip Sarkar"},"url":"https://lang.subhobhai943.xyz/"}
 </script>
 </head>
 <body>
-<a class="skip-link" href="#top">Skip to content</a>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
+<!-- Strict 3-Zone Top Bar -->
 <header class="site-header">
   <div class="container header-inner">
-    <a class="brand" href="#top">
-      <img src="assets/sub-lang-logo-mark.png" alt="" width="26" height="26">
+    <a class="brand" href="./">
+      <img src="assets/sub-lang-logo-mark.png" alt="SUB logo" width="28" height="28">
       <span>SUB</span>
     </a>
-    <nav class="site-nav" id="siteNav">
+
+    <nav class="site-nav" id="siteNav" aria-label="Primary navigation">
       <a href="docs/getting-started.html">Docs</a>
       <a href="docs/stdlib.html">Stdlib</a>
       <a href="examples/">Examples</a>
-      <a href="#download">Download</a>
+      <a href="#targets">Targets</a>
       <a href="community/">Community</a>
-      <a class="nav-gh" href="https://github.com/subhobhai943/sub-lang" target="_blank" rel="noopener">GitHub</a>
     </nav>
-    <button class="nav-toggle" id="navToggle" aria-label="Toggle menu" aria-expanded="false" aria-controls="siteNav">
-      <span></span><span></span>
+
+    <a class="header-cta" href="#download">Download</a>
+
+    <button class="nav-toggle" id="navToggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="siteNav">
+      <span></span>
+      <span></span>
     </button>
   </div>
 </header>
 
-<main id="top">
+<main id="main-content">
 
-  <!-- Hero -->
-  <section class="hero">
-    <canvas id="matrixRain" aria-hidden="true"></canvas>
-    <div class="container hero-inner">
-      <h1>SUB — Simple Universal Builder</h1>
-      <p class="hero-sub">
-        A small language toolchain: one <code>.sb</code> source, compiled to native x86-64
-        machine code, interpreted live, or transpiled to 13 languages.
-      </p>
-      <div class="install-row">
-        <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh</code>
-        <button class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy install command">Copy</button>
-      </div>
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/subhobhai943/sub-lang/releases" target="_blank" rel="noopener">Get the tools</a>
-        <a class="btn btn-quiet" href="https://github.com/subhobhai943/sub-lang#readme" target="_blank" rel="noopener">Read the docs</a>
-      </div>
-      <div class="terminal-demo" aria-hidden="true">
-        <div class="term-bar"><span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span><span class="term-title">sub@dev: ~</span></div>
-        <div class="term-body"><pre id="termType"></pre><span class="term-cursor"></span></div>
-      </div>
-    </div>
-  </section>
+  <!-- Band 1: Institutional Split Hero -->
+  <section class="hero" aria-labelledby="hero-heading">
+    <div class="container hero-grid">
+      <div class="hero-copy">
+        <div class="hero-meta">
+          <strong data-sub-version>v1.0.12</strong>
+          <span class="sep" aria-hidden="true">·</span>
+          <span>MIT License</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span>Linux, macOS, Windows &amp; FreeBSD</span>
+        </div>
 
-  <!-- Features -->
-  <section class="section" id="features">
-    <div class="container">
-      <h2>Features</h2>
-      <p class="section-lead">Three tools in one toolchain. Real compilation, real interpretation, real transpilation — no wrappers.</p>
-      <div class="feature-grid">
-        <div class="feature">
-          <h3>Native compiler — <code>subc</code></h3>
-          <p>Emits x86-64 machine code and writes the ELF executable itself. No assembler, no linker, no libc — a compiled SUB program is a self-contained static binary a few kilobytes in size.</p>
-        </div>
-        <div class="feature">
-          <h3>Direct interpreter — <code>subi</code></h3>
-          <p>Runs <code>.sb</code> programs instantly, with an interactive REPL. The interpreter is the specification every backend agrees with, and CI diffs each backend against it.</p>
-        </div>
-        <div class="feature">
-          <h3>13-target transpiler — <code>sub</code></h3>
-          <p>One command generates idiomatic Python, JavaScript, TypeScript, C, C++, Rust, Go, Java, Kotlin, Swift, Ruby, x86-64 Assembly, and CSS from a single AST.</p>
-        </div>
-        <div class="feature">
-          <h3>Classes &amp; objects</h3>
-          <p>Clean OOP with <code>class</code>, fields, <code>.new</code> construction and member access — lowered idiomatically on every backend.</p>
-        </div>
-        <div class="feature">
-          <h3>Pattern matching</h3>
-          <p><code>switch</code>/<code>case</code> over ints, strings and floats with multi-value clauses and no fall-through — a case runs its body and nothing else.</p>
-        </div>
-        <div class="feature">
-          <h3>Standard library</h3>
-          <p>Four modules — <code>math</code>, <code>arrays</code>, <code>strings</code>, <code>io</code> — written in SUB, verified through every backend, loaded with <code>import</code>.</p>
-        </div>
-        <div class="feature">
-          <h3>Declarative UI tree</h3>
-          <p>First-class <code>ui.*</code> syntax for windows, labels, buttons and inputs — one tree, many renderers.</p>
-        </div>
-        <div class="feature">
-          <h3>Packages everywhere</h3>
-          <p>Windows <code>.msi</code>, Linux <code>.deb</code>/<code>.rpm</code>, macOS <code>.pkg</code>, FreeBSD pkg, Arch, Alpine, AppImage — and a universal <code>curl | sh</code>.</p>
-        </div>
-      </div>
-    </div>
-  </section>
+        <h1 id="hero-heading">One language for native binaries, rapid scripts, and thirteen targets.</h1>
 
-  <!-- Downloads -->
-  <section class="section section-alt" id="download">
-    <div class="container">
-      <h2>Download <span class="dl-version" id="dlVersion"></span></h2>
-      <p class="section-lead">Direct links to the latest release. <span id="dlDetect">Your platform has been highlighted.</span></p>
-      <div class="dl-grid">
-        <div class="dl-card" data-os="windows">
-          <h3>Windows</h3>
-          <p>x86_64 · MSI installer</p>
-          <a class="btn btn-primary dl-btn" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-v1.0.12-windows-x86_64.msi">Download .msi</a>
-        </div>
-        <div class="dl-card" data-os="macos">
-          <h3>macOS</h3>
-          <p>Apple Silicon · .pkg installer</p>
-          <a class="btn btn-primary dl-btn" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-macos-arm64.pkg">Download .pkg</a>
-          <a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-macos-arm64.tar.gz">tar.gz</a>
-        </div>
-        <div class="dl-card" data-os="linux">
-          <h3>Linux</h3>
-          <p>Debian/Ubuntu · .deb</p>
-          <a class="btn btn-primary dl-btn" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang_1.0.12_amd64.deb">Download .deb</a>
-          <span class="dl-alt-row"><a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang_1.0.12_arm64.deb">deb arm64</a> <a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-1.x86_64.rpm">.rpm</a> <a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-1.aarch64.rpm">rpm arm64</a> <a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-linux-x86_64.tar.gz">tar.gz</a></span>
-        </div>
-        <div class="dl-card" data-os="freebsd">
-          <h3>FreeBSD</h3>
-          <p>pkg(8) package · amd64</p>
-          <a class="btn btn-primary dl-btn" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-amd64.pkg">Download .pkg</a>
-          <a class="dl-alt" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-freebsd-x86_64.tar.gz">tar.gz</a>
-        </div>
-      </div>
-      <p class="dl-foot"><a href="https://github.com/subhobhai943/sub-lang/releases/latest">All assets &amp; release notes</a> · <a href="https://github.com/subhobhai943/sub-lang/releases/latest/download/checksums-sha256.txt">SHA-256 checksums</a></p>
-    </div>
-  </section>
+        <p class="hero-lead">
+          SUB is a portable programming language built around a single clean syntax.
+          Emit zero-dependency native machine code across six CPU architectures with <code>subc</code>,
+          run immediately on the bytecode VM with <code>subi</code>, or transpile cleanly to thirteen
+          languages with <code>sub</code>.
+        </p>
 
-  <!-- Code examples -->
-  <section class="section section-alt" id="examples">
-    <div class="container">
-      <h2>Code examples</h2>
-      <p class="section-lead">One canonical spelling: <code>let</code>, <code>fn</code>, <code>null</code>, brace-delimited blocks. Older spellings still compile, with a deprecation note.</p>
-      <div class="code-tabs" id="codeTabs">
-        <div class="tab-list" role="tablist" aria-label="Code examples">
-          <button class="tab active" data-tab="hello" role="tab" aria-selected="true">Hello</button>
-          <button class="tab" data-tab="switch" role="tab" aria-selected="false">Switch</button>
-          <button class="tab" data-tab="classes" role="tab" aria-selected="false">Classes</button>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="docs/getting-started.html">Get Started</a>
+          <a class="btn btn-secondary-dark" href="#download">Download <span data-sub-version>v1.0.12</span></a>
         </div>
-        <div class="tab-panel active" data-panel="hello">
-          <div class="code-block">
-            <div class="code-head"><span>hello.sb</span><button class="copy-btn" aria-label="Copy code">Copy</button></div>
-<pre class="code-body"><code class="lang-sb">let name = "World"
-let greeting = "Hello, " + name
 
-println(greeting)
-
-fn add(a, b) {
-    return a + b
-}
-
-println(add(10, 20))</code></pre>
-            <div class="code-out">$ subc hello.sb &amp;&amp; ./hello
-Hello, World
-30</div>
+        <div class="quick-install" aria-label="Quick installation command">
+          <div class="quick-install-bar">
+            <div class="segmented-dark" role="group" aria-label="Select install platform">
+              <button type="button" class="seg-btn active" data-install-os="unix" aria-pressed="true">Linux / macOS / BSD</button>
+              <button type="button" class="seg-btn" data-install-os="windows" aria-pressed="false">Windows</button>
+            </div>
+            <button type="button" class="copy-btn" id="installCopyBtn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy install command">Copy</button>
+          </div>
+          <div class="quick-install-row">
+            <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh</code>
+          </div>
+          <div class="quick-install-foot">
+            <span id="installNote">Installs sub, subc, subi, stdlib &amp; man pages on Linux, macOS, and FreeBSD.</span>
+            <a href="docs/installation.html">All install options</a>
           </div>
         </div>
-        <div class="tab-panel" data-panel="switch">
-          <div class="code-block">
-            <div class="code-head"><span>switch.sb</span><button class="copy-btn" aria-label="Copy code">Copy</button></div>
-<pre class="code-body"><code class="lang-sb">let choice = 2
+      </div>
 
-switch choice {
-    case 1:
-        println("First choice")
-    case 2, 3:            # one clause, several values
-        println("Second choice")
-    default:
-        println("Other choice")
-}</code></pre>
-            <div class="code-out">$ subi switch.sb
-Second choice</div>
+      <!-- Interactive Code & Transpilation Showcase -->
+      <div class="showcase" aria-label="Interactive SUB code examples">
+        <div class="showcase-tabs" role="tablist" aria-label="SUB language examples">
+          <button type="button" class="showcase-tab active" role="tab" aria-selected="true" data-example="native">Native CLI</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-example="http">HTTP &amp; TLS</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-example="db">SQLite &amp; Tx</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-example="ffi">C FFI</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-example="transpile">Transpile</button>
+        </div>
+
+        <div class="showcase-meta">
+          <span class="showcase-file" id="showcaseFile">fib.sb</span>
+          <div class="showcase-controls">
+            <div class="segmented-dark" role="group" aria-label="Toggle output view">
+              <button type="button" class="seg-btn active" data-output-mode="output" aria-pressed="true">Output</button>
+              <button type="button" class="seg-btn" data-output-mode="transpile" aria-pressed="false">Transpiled</button>
+            </div>
+            <button type="button" class="copy-btn" id="showcaseCopyBtn" aria-label="Copy example code">Copy</button>
           </div>
         </div>
-        <div class="tab-panel" data-panel="classes">
-          <div class="code-block">
-            <div class="code-head"><span>point.sb</span><button class="copy-btn" aria-label="Copy code">Copy</button></div>
-<pre class="code-body"><code class="lang-sb">class Point {
-    let x = 0
-    let y = 0
-}
 
-let p = Point.new
-p.x = 10
-p.y = 20
+        <pre class="showcase-code"><code id="showcaseCode"></code></pre>
 
-println(p.x)  # 10
-println(p.y)  # 20</code></pre>
-            <div class="code-out">$ subi point.sb
-10
-20</div>
+        <div class="showcase-output">
+          <div class="showcase-output-head">
+            <span class="showcase-output-label" id="showcaseOutLabel">Terminal — Zero-GCC native ELF64 binary</span>
           </div>
+          <pre><code id="showcaseOutCode"></code></pre>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Targets -->
-  <section class="section" id="targets">
+  <!-- Band 2: Why SUB? (3-Pillar Editorial Argument + Quantitative Proof Strip) -->
+  <section class="section" id="why-sub" aria-labelledby="why-heading">
     <div class="container">
-      <h2>Transpilation targets</h2>
-      <p class="section-lead">Ten of the thirteen targets are executed and diffed against the interpreter in CI, on every push.</p>
-      <ul class="target-grid">
-        <li><span>Python</span><em>verified in CI</em></li>
-        <li><span>JavaScript</span><em>verified in CI</em></li>
-        <li><span>TypeScript</span><em>verified in CI</em></li>
-        <li><span>C</span><em>verified in CI</em></li>
-        <li><span>C++</span><em>verified in CI</em></li>
-        <li><span>Rust</span><em>verified in CI</em></li>
-        <li><span>Go</span><em>verified in CI</em></li>
-        <li><span>Java</span><em>verified in CI</em></li>
-        <li><span>Kotlin</span><em>verified in CI</em></li>
-        <li><span>Swift</span><em>verified in CI</em></li>
-        <li><span>Ruby</span><em>verified in CI</em></li>
-        <li><span>x86-64 Assembly</span><em>generated</em></li>
-        <li><span>CSS</span><em>generated</em></li>
-      </ul>
-      <div class="code-block targets-cmd">
-        <div class="code-head"><span>transpile</span></div>
-<pre class="code-body"><code class="lang-sh">$ sub program.sb rust    # -> program.rs
-$ sub program.sb go      # -> program.go
-$ sub program.sb python  # -> program.py</code></pre>
+      <div class="section-head">
+        <h2 id="why-heading">Why SUB?</h2>
+        <p class="section-lead">
+          Designed for engineers who want the iteration speed of a scripting language,
+          the distribution simplicity of a static native binary, and an escape hatch to existing ecosystems.
+        </p>
+      </div>
+
+      <div class="pillars">
+        <article class="pillar">
+          <span class="pillar-index">01</span>
+          <h3>Zero-Dependency Native Binaries</h3>
+          <p>
+            <code>subc</code> compiles <code>.sb</code> directly to static ELF32/ELF64 and Windows PE32+
+            executables across six CPU architectures without invoking GCC, an assembler, or a linker.
+            Its retargetable NIR optimizer strips dead runtime code for 62–88% smaller cross binaries
+            and up to 10× faster execution.
+          </p>
+        </article>
+
+        <article class="pillar">
+          <span class="pillar-index">02</span>
+          <h3>Bytecode VM &amp; CI Parity</h3>
+          <p>
+            <code>subi</code> executes programs immediately on a computed-goto bytecode VM with
+            inline object caches and an interactive REPL. Every backend—native and transpiled—is
+            continuously diffed against <code>subi</code> in CI so program semantics remain identical everywhere.
+          </p>
+        </article>
+
+        <article class="pillar">
+          <span class="pillar-index">03</span>
+          <h3>Polyglot Transpilation &amp; Interop</h3>
+          <p>
+            A shared type-inference pass lets <code>sub</code> emit idiomatic, readable code in
+            Python, TypeScript, C, C++, Rust, Go, Java, Kotlin, Swift, Ruby, JavaScript, Assembly,
+            or CSS—while declarative <code>ffi</code> blocks and global package tooling bridge C,
+            Python (<code>uv</code>), and Node libraries.
+          </p>
+        </article>
+      </div>
+
+      <div class="proof-strip" aria-label="Toolchain specifications">
+        <div class="proof-item">
+          <strong class="tabular">6</strong>
+          <span>Native CPU architectures</span>
+          <small>x86-64, ARM64, ARM32, RISC-V 64, RISC-V 32, and x86</small>
+        </div>
+        <div class="proof-item">
+          <strong class="tabular">13</strong>
+          <span>Transpilation targets</span>
+          <small>11 targets executed and diffed against subi on every push</small>
+        </div>
+        <div class="proof-item">
+          <strong class="tabular">4</strong>
+          <span>First-class operating systems</span>
+          <small>Native installers for Linux, macOS, Windows, and FreeBSD</small>
+        </div>
+        <div class="proof-item">
+          <strong class="tabular">0</strong>
+          <span>Required external toolchains</span>
+          <small>Self-contained machine-code emission with automatic C fallback</small>
+        </div>
       </div>
     </div>
   </section>
 
-  <!-- Quick start -->
-  <section class="section section-alt" id="start">
+  <!-- Band 3: Build it in SUB (2x2 Real Capability Domains) -->
+  <section class="section section-alt" id="domains" aria-labelledby="domains-heading">
     <div class="container">
-      <h2>Quick start</h2>
-      <p class="section-lead">Up and running in under a minute.</p>
-      <ol class="steps">
-        <li>
-          <h3>Install</h3>
-          <p>Grab a release for your platform, or use the universal installer:</p>
-          <div class="install-row install-sm">
-            <code>curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh</code>
-            <button class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy install command">Copy</button>
+      <div class="section-head">
+        <h2 id="domains-heading">Build it in SUB</h2>
+        <p class="section-lead">
+          Batteries included for real-world software—from single-file system utilities
+          to TLS-encrypted services, embedded databases, and IDE-backed team codebases.
+        </p>
+      </div>
+
+      <div class="domain-grid">
+        <article class="domain-card">
+          <span class="domain-kicker">Systems &amp; CLI</span>
+          <h3>Portable Command-Line Tools</h3>
+          <p>
+            Ship single-file static executables with filesystem helpers, argument parsing,
+            process execution via <code>exec_argv</code>, and a 9-module standard library
+            including <code>path</code>, <code>io</code>, <code>format</code>, and <code>testing</code>.
+          </p>
+          <div class="domain-snippet">subc deploy.sb --target aarch64-linux -o deploy</div>
+          <a class="domain-link" href="docs/native-compilation.html">Read native compilation guide</a>
+        </article>
+
+        <article class="domain-card">
+          <span class="domain-kicker">Web &amp; Networking</span>
+          <h3>TCP, HTTP/1.1 &amp; TLS 1.3 Services</h3>
+          <p>
+            Build concurrent-ready servers and API clients with built-in sockets
+            (<code>tcp_listen</code>, <code>tls_listen</code>), HTTP request parsing, JSON responses,
+            and outbound HTTPS requests with native OS certificate discovery.
+          </p>
+          <div class="domain-snippet">let srv = tls_listen("0.0.0.0", 8443, "cert.pem", "key.pem")</div>
+          <a class="domain-link" href="docs/stdlib.html">Browse standard library reference</a>
+        </article>
+
+        <article class="domain-card">
+          <span class="domain-kicker">Data &amp; Storage</span>
+          <h3>SQLite, PostgreSQL &amp; Transactions</h3>
+          <p>
+            Query embedded SQLite databases or connect to PostgreSQL using parameterized
+            statements and first-class <code>tx { ... }</code> atomic transaction blocks that
+            roll back automatically on failure.
+          </p>
+          <div class="domain-snippet">tx { db_exec(db, "UPDATE accounts SET bal = bal - ?", [50]) }</div>
+          <a class="domain-link" href="examples/">Explore runnable examples</a>
+        </article>
+
+        <article class="domain-card">
+          <span class="domain-kicker">Ecosystem &amp; Tooling</span>
+          <h3>LSP 3.17, VS Code &amp; C FFI</h3>
+          <p>
+            Edit with full IntelliSense, live compiler diagnostics, go-to-definition, rename,
+            and formatting via the bundled <code>sub-lsp</code> server and VS Code extension,
+            and call native shared libraries directly through <code>ffi</code> blocks.
+          </p>
+          <div class="domain-snippet">sub pkg install requests  # global uv package store</div>
+          <a class="domain-link" href="docs/language-reference.html">Read language reference</a>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Band 4: Interactive Compilation & Transpilation Matrix -->
+  <section class="section" id="targets" aria-labelledby="targets-heading">
+    <div class="container">
+      <div class="section-head">
+        <h2 id="targets-heading">Targets &amp; Architectures</h2>
+        <p class="section-lead">
+          Compile directly to bare machine code or emit clean source code in another language.
+          Select any target below to inspect its CLI invocation.
+        </p>
+      </div>
+
+      <div class="matrix-toolbar">
+        <div class="segmented-light" role="group" aria-label="Filter compilation targets">
+          <button type="button" class="filter-btn active" data-target-filter="all" aria-pressed="true">All Targets</button>
+          <button type="button" class="filter-btn" data-target-filter="native" aria-pressed="false">Native Binaries</button>
+          <button type="button" class="filter-btn" data-target-filter="verified" aria-pressed="false">CI-Verified Transpilers</button>
+          <button type="button" class="filter-btn" data-target-filter="generated" aria-pressed="false">Codegen</button>
+        </div>
+        <span class="matrix-count" id="matrixCount">Showing 21 of 21 targets</span>
+      </div>
+
+      <div class="target-matrix" id="targetMatrix" aria-label="Target architecture and language grid"></div>
+
+      <div class="command-preview" aria-live="polite">
+        <div class="command-preview-left">
+          <span class="command-preview-label" id="targetCmdLabel">Linux x86-64 · Direct ELF64</span>
+          <code id="targetCmdCode">$ subc app.sb --target x86_64-linux -o app</code>
+        </div>
+        <button type="button" class="copy-btn" id="targetCmdCopy" data-copy="subc app.sb --target x86_64-linux -o app" aria-label="Copy target command">Copy command</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Band 5: Platform-Aware Downloads & Installation (Deep Navy Contrast Band) -->
+  <section class="section section-dark" id="download" aria-labelledby="download-heading">
+    <div class="container">
+      <div class="dl-header">
+        <div>
+          <h2 id="download-heading">Install SUB</h2>
+          <p class="section-lead">
+            Every package installs <code>sub</code>, <code>subc</code>, <code>subi</code>, the standard library,
+            and manual pages. <span id="dlDetect">Choose your operating system below.</span>
+          </p>
+        </div>
+        <span class="dl-version-meta">Latest stable: <strong id="dlVersion">v1.0.12</strong></span>
+      </div>
+
+      <div class="os-tabs" role="tablist" aria-label="Operating system installers">
+        <button type="button" class="os-tab active" role="tab" aria-selected="true" data-os="linux">Linux</button>
+        <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="macos">macOS</button>
+        <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="windows">Windows</button>
+        <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="freebsd">FreeBSD</button>
+        <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="source">From Source</button>
+      </div>
+
+      <!-- Linux -->
+      <div class="os-panel active" data-os-panel="linux" role="tabpanel">
+        <div class="dl-primary-box">
+          <h3>SUB for Linux</h3>
+          <p>Native Debian/Ubuntu (<code>.deb</code>), Fedora/RHEL (<code>.rpm</code>), Arch, Alpine, AppImage, and portable tarballs for x86-64 and ARM64.</p>
+          <div class="dl-cta-row">
+            <a class="btn btn-primary" data-asset-slot="0" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang_1.0.12_amd64.deb">Download .deb (x86-64)</a>
+            <a class="btn btn-secondary-dark" data-asset-slot="2" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-1.x86_64.rpm">Download .rpm (x86-64)</a>
           </div>
-          <p class="steps-alt">Or build from source: <code>make</code>.</p>
-        </li>
-        <li>
-          <h3>Run it</h3>
-          <p>Interpret a script, or drop into the REPL:</p>
-          <div class="code-block">
-<pre class="code-body"><code class="lang-sh">$ echo 'println("hello")' > hello.sb
-$ subi hello.sb
-hello</code></pre>
+          <div class="dl-alt-links">
+            <a data-asset-slot="1" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang_1.0.12_arm64.deb">.deb (ARM64)</a>
+            <a data-asset-slot="3" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-1.aarch64.rpm">.rpm (ARM64)</a>
+            <a data-asset-slot="4" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-linux-x86_64.tar.gz">tar.gz (x86-64)</a>
+            <a data-asset-slot="5" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-linux-arm64.tar.gz">tar.gz (ARM64)</a>
           </div>
-        </li>
-        <li>
-          <h3>Go native</h3>
-          <p>Compile straight to machine code, or out to any target:</p>
-          <div class="code-block">
-<pre class="code-body"><code class="lang-sh">$ subc hello.sb -o hello
-$ ./hello
-$ sub hello.sb rust</code></pre>
+        </div>
+        <div class="dl-cmd-box">
+          <div class="dl-cmd-head">
+            <span>Universal Linux installer</span>
+            <button type="button" class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy Linux install command">Copy</button>
           </div>
-        </li>
-      </ol>
-      <div class="doc-links">
-        <a class="btn btn-quiet" href="docs/getting-started.html">Getting started</a>
-        <a class="btn btn-quiet" href="docs/language-reference.html">Language reference</a>
-        <a class="btn btn-quiet" href="docs/stdlib.html">Standard library</a>
-        <a class="btn btn-quiet" href="docs/installation.html">Installation guide</a>
+          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh
+$ sub --version
+sub 1.0.12</code></pre>
+        </div>
+      </div>
+
+      <!-- macOS -->
+      <div class="os-panel" data-os-panel="macos" role="tabpanel">
+        <div class="dl-primary-box">
+          <h3>SUB for macOS</h3>
+          <p>Double-click <code>.pkg</code> installer for Apple Silicon (arm64) or install via the universal shell script. Places tools in <code>/usr/local/bin</code> with man pages.</p>
+          <div class="dl-cta-row">
+            <a class="btn btn-primary" data-asset-slot="0" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-macos-arm64.pkg">Download .pkg (Apple Silicon)</a>
+          </div>
+          <div class="dl-alt-links">
+            <a data-asset-slot="1" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-macos-arm64.tar.gz">Portable tar.gz (arm64)</a>
+            <a href="docs/installation.html">macOS installation notes</a>
+          </div>
+        </div>
+        <div class="dl-cmd-box">
+          <div class="dl-cmd-head">
+            <span>Terminal install</span>
+            <button type="button" class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy macOS install command">Copy</button>
+          </div>
+          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh
+$ subc hello.sb -o hello &amp;&amp; ./hello</code></pre>
+        </div>
+      </div>
+
+      <!-- Windows -->
+      <div class="os-panel" data-os-panel="windows" role="tabpanel">
+        <div class="dl-primary-box">
+          <h3>SUB for Windows</h3>
+          <p>Guided <code>.msi</code> installer for Windows x86-64. Adds <code>sub</code>, <code>subc</code>, and <code>subi</code> to <code>PATH</code> and associates <code>.sb</code> files automatically.</p>
+          <div class="dl-cta-row">
+            <a class="btn btn-primary" data-asset-slot="0" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-v1.0.12-windows-x86_64.msi">Download .msi (x86-64)</a>
+          </div>
+          <div class="dl-alt-links">
+            <a href="docs/installation.html">MSYS2 / MinGW64 build guide</a>
+            <a href="https://github.com/subhobhai943/sub-lang/releases/latest" target="_blank" rel="noopener">All Windows assets</a>
+          </div>
+        </div>
+        <div class="dl-cmd-box">
+          <div class="dl-cmd-head">
+            <span>Verify after installing .msi</span>
+            <button type="button" class="copy-btn" data-copy="sub --version" aria-label="Copy Windows verification command">Copy</button>
+          </div>
+          <pre class="dl-cmd-body"><code class="lang-sh">$ sub --version
+sub 1.0.12
+$ subc hello.sb -o hello.exe
+$ .\hello.exe</code></pre>
+        </div>
+      </div>
+
+      <!-- FreeBSD -->
+      <div class="os-panel" data-os-panel="freebsd" role="tabpanel">
+        <div class="dl-primary-box">
+          <h3>SUB for FreeBSD</h3>
+          <p>Native <code>pkg(8)</code> package built on FreeBSD 14 with base Clang, plus a standalone tarball for manual or universal-script installations.</p>
+          <div class="dl-cta-row">
+            <a class="btn btn-primary" data-asset-slot="0" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-1.0.12-amd64.pkg">Download pkg(8) (amd64)</a>
+          </div>
+          <div class="dl-alt-links">
+            <a data-asset-slot="1" href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-freebsd-x86_64.tar.gz">Portable tar.gz (x86-64)</a>
+            <a href="docs/installation.html">FreeBSD build instructions</a>
+          </div>
+        </div>
+        <div class="dl-cmd-box">
+          <div class="dl-cmd-head">
+            <span>Install with pkg(8)</span>
+            <button type="button" class="copy-btn" data-copy="sudo pkg install ./sub-lang-1.0.12-amd64.pkg" aria-label="Copy FreeBSD pkg command">Copy</button>
+          </div>
+          <pre class="dl-cmd-body"><code class="lang-sh">$ sudo pkg install ./sub-lang-1.0.12-amd64.pkg
+$ subi --version
+subi 1.0.12</code></pre>
+        </div>
+      </div>
+
+      <!-- From Source -->
+      <div class="os-panel" data-os-panel="source" role="tabpanel">
+        <div class="dl-primary-box">
+          <h3>Build from Source</h3>
+          <p>SUB is written in portable C99 with zero external build dependencies beyond a C compiler (GCC or Clang) and GNU Make.</p>
+          <div class="dl-cta-row">
+            <a class="btn btn-primary" href="https://github.com/subhobhai943/sub-lang" target="_blank" rel="noopener">View Repository on GitHub</a>
+          </div>
+          <div class="dl-alt-links">
+            <a href="community/">Contributing guide</a>
+            <a href="docs/installation.html">Platform build notes</a>
+          </div>
+        </div>
+        <div class="dl-cmd-box">
+          <div class="dl-cmd-head">
+            <span>Clone, build, and test</span>
+            <button type="button" class="copy-btn" data-copy="git clone https://github.com/subhobhai943/sub-lang.git && cd sub-lang && make && python3 tests/run_tests.py" aria-label="Copy build from source commands">Copy</button>
+          </div>
+          <pre class="dl-cmd-body"><code class="lang-sh">$ git clone https://github.com/subhobhai943/sub-lang.git
+$ cd sub-lang &amp;&amp; make
+$ python3 tests/run_tests.py</code></pre>
+        </div>
+      </div>
+
+      <div class="dl-footer-row">
+        <div class="dl-footer-links">
+          <a href="https://github.com/subhobhai943/sub-lang/releases/latest" target="_blank" rel="noopener">All release assets &amp; notes</a>
+          <a href="https://github.com/subhobhai943/sub-lang/releases/latest/download/checksums-sha256.txt" target="_blank" rel="noopener">SHA-256 checksums</a>
+          <a href="https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-language-support.vsix" target="_blank" rel="noopener">VS Code Extension (.vsix)</a>
+        </div>
+        <span>Verify downloads with <code>sha256sum -c checksums-sha256.txt</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Band 6: Documentation, Release Notes & Community Hub -->
+  <section class="section" aria-labelledby="hub-heading">
+    <div class="container">
+      <div class="section-head">
+        <h2 id="hub-heading">Documentation &amp; Ecosystem</h2>
+        <p class="section-lead">
+          Everything you need to learn the language, inspect the compiler architecture, or contribute to the toolchain.
+        </p>
+      </div>
+
+      <div class="hub-grid">
+        <div class="hub-col">
+          <h3>Learn &amp; Reference</h3>
+          <ul class="hub-list">
+            <li>
+              <a href="docs/getting-started.html">Getting Started</a>
+              <span>Install the toolchain, write your first program, and explore the REPL in five minutes.</span>
+            </li>
+            <li>
+              <a href="docs/language-reference.html">Language Reference</a>
+              <span>Complete specification of syntax, types, classes, pattern matching, error handling, and FFI.</span>
+            </li>
+            <li>
+              <a href="docs/stdlib.html">Standard Library</a>
+              <span>Portable modules for math, arrays, strings, I/O, paths, formatting, encoding, and testing.</span>
+            </li>
+            <li>
+              <a href="docs/transpilation.html">Transpilation &amp; Native Guide</a>
+              <span>How shared type inference and the retargetable NIR optimizer target 13 languages and 6 CPUs.</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="hub-col">
+          <h3>Latest Release</h3>
+          <div class="release-summary">
+            <span class="release-meta">v1.0.12 · Toolchain Release</span>
+            <p>
+              Introduces zero-GCC native compilation across six CPU architectures, the NIR dead-code
+              optimizer, a computed-goto bytecode VM for <code>subi</code>, and broadened Windows and FreeBSD support.
+            </p>
+            <ul class="release-highlights">
+              <li>Direct static ELF emission for x86-64, ARM64, ARM32, RISC-V 64/32, and x86</li>
+              <li>Windows PE32+ native codegen &amp; FreeBSD pkg(8) CI verification</li>
+              <li>Bundled LSP 3.17 server (<code>sub-lsp</code>) and VS Code extension</li>
+            </ul>
+            <a class="domain-link" href="changelog.html">Read full changelog</a>
+          </div>
+        </div>
+
+        <div class="hub-col">
+          <h3>Community &amp; Project</h3>
+          <ul class="hub-list">
+            <li>
+              <a href="community/">Contributing Guide</a>
+              <span>Build from source, run the conformance test suite, and submit pull requests.</span>
+            </li>
+            <li>
+              <a href="community/roadmap.html">Language Roadmap</a>
+              <span>Track completed milestones, in-progress runtime features, and upcoming targets.</span>
+            </li>
+            <li>
+              <a href="security.html">Security Policy</a>
+              <span>Responsible disclosure process, supported release policy, and supply-chain verification.</span>
+            </li>
+            <li>
+              <a href="https://github.com/subhobhai943/sub-lang/issues" target="_blank" rel="noopener">GitHub Issues &amp; Discussions</a>
+              <span>Report compiler bugs, request language features, and discuss proposals openly.</span>
+            </li>
+          </ul>
+        </div>
       </div>
     </div>
   </section>
 
 </main>
 
+<!-- Institutional Multi-Column Footer -->
 <footer class="site-footer">
-  <div class="container footer-inner">
-    <div class="footer-brand">
-      <img src="assets/sub-lang-logo-mark.png" alt="" width="32" height="32">
-      <div>
-        <strong>SUB Language</strong>
-        <span>Simple Universal Builder · <span id="footerVersion">v1.0.12</span> · MIT License</span>
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-brand-block">
+        <div class="footer-brand">
+          <img src="assets/sub-lang-logo-mark.png" alt="SUB logo" width="32" height="32">
+          <div>
+            <strong>SUB Language</strong>
+            <span>Simple Universal Builder · <span id="footerVersion">v1.0.12</span></span>
+          </div>
+        </div>
+        <p class="footer-desc">
+          An open-source compiled, interpreted, and multi-target transpiled programming language licensed under MIT.
+        </p>
+      </div>
+
+      <div class="footer-col">
+        <h4>Documentation</h4>
+        <ul>
+          <li><a href="docs/getting-started.html">Getting Started</a></li>
+          <li><a href="docs/language-reference.html">Language Reference</a></li>
+          <li><a href="docs/stdlib.html">Standard Library</a></li>
+          <li><a href="docs/installation.html">Installation</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>Toolchain</h4>
+        <ul>
+          <li><a href="docs/native-compilation.html">Native Compiler (subc)</a></li>
+          <li><a href="docs/transpilation.html">Transpiler (sub)</a></li>
+          <li><a href="examples/">Examples Gallery</a></li>
+          <li><a href="changelog.html">Release Notes</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>Community &amp; Legal</h4>
+        <ul>
+          <li><a href="https://github.com/subhobhai943/sub-lang" target="_blank" rel="noopener">GitHub Repository</a></li>
+          <li><a href="community/">Contributing</a></li>
+          <li><a href="community/roadmap.html">Roadmap</a></li>
+          <li><a href="security.html">Security Policy</a></li>
+        </ul>
       </div>
     </div>
-    <ul class="footer-links">
-      <li><a href="https://github.com/subhobhai943/sub-lang" target="_blank" rel="noopener">GitHub</a></li>
-      <li><a href="https://github.com/subhobhai943/sub-lang/releases" target="_blank" rel="noopener">Releases</a></li>
-      <li><a href="community/">Contributing</a></li>
-      <li><a href="security.html">Security</a></li>
-      <li><a href="changelog.html">Changelog</a></li>
-    </ul>
-    <p class="footer-note">© 2026 <a href="https://github.com/subhobhai943" target="_blank" rel="noopener">Subhadip Sarkar</a></p>
+
+    <div class="footer-bottom">
+      <span>© 2026 <a href="https://github.com/subhobhai943" target="_blank" rel="noopener">Subhadip Sarkar</a> · Released under the MIT License.</span>
+      <span>Built for speed, clarity, and portability.</span>
+    </div>
   </div>
 </footer>
 
+<script src="assets/site-logic.js"></script>
 <script src="assets/highlight.js"></script>
-<script src="assets/matrix.js"></script>
+<script src="assets/showcase.js"></script>
 <script src="assets/dl.js"></script>
 <script src="assets/main.js"></script>
 </body>
