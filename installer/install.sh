@@ -3,8 +3,8 @@
 # SUB-LANG Universal Installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --yes --prefix=$HOME/.local
+#   curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash
+#   curl -fsSL https://lang.subhobhai943.xyz/install.sh | sh -s -- --yes --prefix=$HOME/.local
 #
 
 set -e

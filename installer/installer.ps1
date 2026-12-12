@@ -5,10 +5,10 @@
 
 .DESCRIPTION
     Usage:
-      irm https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.ps1 | iex
+      irm https://lang.subhobhai943.xyz/install.ps1 | iex
 
     With options:
-      & ([scriptblock]::Create((irm https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.ps1))) -Yes -Prefix "C:\sub-lang"
+      & ([scriptblock]::Create((irm https://lang.subhobhai943.xyz/install.ps1))) -Yes -Prefix "C:\sub-lang"
 
 .PARAMETER Yes
     Skip interactive prompts (license acceptance).

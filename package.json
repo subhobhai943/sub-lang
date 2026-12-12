@@ -1,0 +1,13 @@
+{
+  "name": "sub-lang-web",
+  "version": "1.0.12",
+  "private": true,
+  "description": "Local preview server and validation scripts for the SUB Programming Language website",
+  "scripts": {
+    "dev": "node tools/dev-server.mjs",
+    "start": "node tools/dev-server.mjs",
+    "build": "node --test tests/test_web_site.test.mjs",
+    "lint": "node --check tools/dev-server.mjs web/assets/site-logic.js web/assets/highlight.js web/assets/showcase.js web/assets/dl.js web/assets/main.js",
+    "test": "node --test tests/test_web_site.test.mjs"
+  }
+}

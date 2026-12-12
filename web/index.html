@@ -96,10 +96,10 @@
               <button type="button" class="seg-btn active" data-install-os="unix" aria-pressed="true">Linux / macOS / BSD</button>
               <button type="button" class="seg-btn" data-install-os="windows" aria-pressed="false">Windows</button>
             </div>
-            <button type="button" class="copy-btn" id="installCopyBtn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy install command">Copy</button>
+            <button type="button" class="copy-btn" id="installCopyBtn" data-copy="curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash" aria-label="Copy install command">Copy</button>
           </div>
           <div class="quick-install-row">
-            <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh</code>
+            <code id="installCmd">curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash</code>
           </div>
           <div class="quick-install-foot">
             <span id="installNote">Installs sub, subc, subi, stdlib &amp; man pages on Linux, macOS, and FreeBSD.</span>
@@ -348,9 +348,9 @@
         <div class="dl-cmd-box">
           <div class="dl-cmd-head">
             <span>Universal Linux installer</span>
-            <button type="button" class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy Linux install command">Copy</button>
+            <button type="button" class="copy-btn" data-copy="curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash" aria-label="Copy Linux install command">Copy</button>
           </div>
-          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh
+          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash
 $ sub --version
 sub 1.0.12</code></pre>
         </div>
@@ -372,9 +372,9 @@ sub 1.0.12</code></pre>
         <div class="dl-cmd-box">
           <div class="dl-cmd-head">
             <span>Terminal install</span>
-            <button type="button" class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh" aria-label="Copy macOS install command">Copy</button>
+            <button type="button" class="copy-btn" data-copy="curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash" aria-label="Copy macOS install command">Copy</button>
           </div>
-          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh
+          <pre class="dl-cmd-body"><code class="lang-sh">$ curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash
 $ subc hello.sb -o hello &amp;&amp; ./hello</code></pre>
         </div>
       </div>
@@ -394,13 +394,12 @@ $ subc hello.sb -o hello &amp;&amp; ./hello</code></pre>
         </div>
         <div class="dl-cmd-box">
           <div class="dl-cmd-head">
-            <span>Verify after installing .msi</span>
-            <button type="button" class="copy-btn" data-copy="sub --version" aria-label="Copy Windows verification command">Copy</button>
+            <span>PowerShell one-line installer</span>
+            <button type="button" class="copy-btn" data-copy="irm https://lang.subhobhai943.xyz/install.ps1 | iex" aria-label="Copy Windows PowerShell install command">Copy</button>
           </div>
-          <pre class="dl-cmd-body"><code class="lang-sh">$ sub --version
-sub 1.0.12
-$ subc hello.sb -o hello.exe
-$ .\hello.exe</code></pre>
+          <pre class="dl-cmd-body"><code class="lang-sh">PS&gt; irm https://lang.subhobhai943.xyz/install.ps1 | iex
+PS&gt; sub --version
+sub 1.0.12</code></pre>
         </div>
       </div>
 

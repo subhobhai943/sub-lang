@@ -241,20 +241,14 @@
   /* ── 2. Hero Quick-Install OS Toggle ── */
   var QUICK_INSTALLS = {
     unix: {
-      cmd: "curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh",
+      cmd: "curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash",
       note: "Installs sub, subc, subi, stdlib & man pages on Linux, macOS, and FreeBSD."
     },
     windows: {
-      cmd: "winget install sub-lang  # or download the signed .msi installer below",
-      copy: "https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-v1.0.12-windows-x86_64.msi",
-      note: "Prefer the graphical Windows installer? Download the x86_64 .msi package."
+      cmd: "irm https://lang.subhobhai943.xyz/install.ps1 | iex",
+      note: "PowerShell installer for Windows — or download the x86-64 .msi below."
     }
   };
-  QUICK_INSTALLS.windows.cmd = "irm https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.ps1 | iex";
-  QUICK_INSTALLS.windows.copy = "https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-v1.0.12-windows-x86_64.msi";
-  /* Use exact verified MSI download / source build command on Windows so no nonexistent script URL is shown */
-  QUICK_INSTALLS.windows.cmd = "curl -LO https://github.com/subhobhai943/sub-lang/releases/latest/download/sub-lang-v1.0.12-windows-x86_64.msi";
-  QUICK_INSTALLS.windows.copy = QUICK_INSTALLS.windows.cmd;
 
   var installCmdEl = document.getElementById("installCmd");
   var installCopyBtn = document.getElementById("installCopyBtn");

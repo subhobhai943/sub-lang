@@ -84,16 +84,20 @@
     <p>SUB runs on Linux, macOS, Windows, and FreeBSD. Choose the method that suits your platform.</p>
 
     <h2>Universal Installer</h2>
-    <p>The fastest way to install on any Unix-like system. This script detects your platform and installs the correct binaries.</p>
-    <pre><code>curl -fsSL https://raw.githubusercontent.com/subhobhai943/sub-lang/main/installer/install.sh | sh</code></pre>
+    <p>The fastest way to install on Linux, macOS, or FreeBSD (also works with <code>| sh</code> on POSIX shells):</p>
+    <pre><code>curl -fsSL https://lang.subhobhai943.xyz/install.sh | bash</code></pre>
     <div class="callout callout-tip">
-      <p><strong>Tip:</strong> The installer places binaries in <code>/usr/local/bin</code> by default. Pass <code>PREFIX=$HOME/.local</code> to install to a custom location.</p>
+      <p><strong>Tip:</strong> The installer places binaries in <code>/usr/local/bin</code> by default. Pass <code>--prefix=$HOME/.local</code> (via <code>| sh -s -- --prefix=$HOME/.local</code>) to install to a custom location.</p>
     </div>
 
     <h2>Windows</h2>
 
-    <h3>MSI Installer (recommended)</h3>
-    <p>Download the <code>.msi</code> installer from the <a href="https://github.com/subhobhai943/sub-lang/releases/latest" target="_blank" rel="noopener">latest release</a> and run it. The installer adds <code>subi</code>, <code>subc</code>, and <code>sub</code> to your PATH.</p>
+    <h3>PowerShell Installer (recommended)</h3>
+    <p>Install SUB on Windows with one command in PowerShell:</p>
+    <pre><code>irm https://lang.subhobhai943.xyz/install.ps1 | iex</code></pre>
+
+    <h3>MSI Installer</h3>
+    <p>Or download the graphical <code>.msi</code> installer from the <a href="https://github.com/subhobhai943/sub-lang/releases/latest" target="_blank" rel="noopener">latest release</a> and run it. Both methods add <code>subi</code>, <code>subc</code>, and <code>sub</code> to your PATH.</p>
 
     <h3>Build from Source (MinGW)</h3>
     <p>If you prefer to build from source on Windows, you need <a href="https://www.mingw-w64.org/" target="_blank" rel="noopener">MinGW-w64</a>:</p>

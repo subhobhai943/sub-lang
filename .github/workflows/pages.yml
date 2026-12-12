@@ -31,7 +31,7 @@ jobs:
           import os, re, sys
 
           web_dir = "web"
-          required = ["index.html", "changelog.html", "security.html", "robots.txt", "sitemap.xml", "CNAME"]
+          required = ["index.html", "changelog.html", "security.html", "robots.txt", "sitemap.xml", "CNAME", "install.sh", "install.ps1"]
           for r in required:
               p = os.path.join(web_dir, r)
               if not os.path.isfile(p) or os.path.getsize(p) == 0:
