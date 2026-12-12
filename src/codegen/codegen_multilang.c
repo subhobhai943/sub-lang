@@ -2745,6 +2745,19 @@ char* codegen_typescript(ASTNode *ast, const char *source) {
    JAVA CODE GENERATOR - FULL AST
    ======================================== */
 
+static int emit_octal_literal(StringBuilder *sb, const char *value, int force_long) {
+    if (!value || value[0] != '0' || (value[1] != 'o' && value[1] != 'O'))
+        return 0;
+
+    char *endp = NULL;
+    unsigned long long parsed = strtoull(value + 2, &endp, 8);
+    if (!endp || *endp != '\0') return 0;
+
+    sb_append(sb, "%llu%s", parsed,
+              force_long || parsed > 2147483647ULL ? "L" : "");
+    return 1;
+}
+
 static void generate_expr_java(StringBuilder *sb, ASTNode *node) {
     if (!node) return;
     
@@ -2755,16 +2768,7 @@ static void generate_expr_java(StringBuilder *sb, ASTNode *node) {
                 sb_append(sb, "\"%s\"", escaped ? escaped : "");
                 free(escaped);
             } else if (node->data_type == TYPE_INT && node->value) {
-                if (node->value[0] == '0' &&
-                    (node->value[1] == 'o' || node->value[1] == 'O')) {
-                    char *endp = NULL;
-                    unsigned long long v = strtoull(node->value + 2, &endp, 8);
-                    if (endp && *endp == '\0') {
-                        sb_append(sb, "%llu%s", v,
-                                  v > 2147483647ULL ? "L" : "");
-                        break;
-                    }
-                }
+                if (emit_octal_literal(sb, node->value, 0)) break;
                 char *endp = NULL;
                 long long v = strtoll(node->value, &endp, 10);
                 if (endp && *endp == '\0' && (v > 2147483647LL || v < -2147483648LL)) {
@@ -4095,7 +4099,8 @@ static void generate_expr_kotlin(StringBuilder *sb, ASTNode *node) {
                 /* SUB integers are 64-bit, so parameters and returns are Long.
                    Kotlin does not widen an Int literal to Long implicitly, so
                    a bare `2` fails to type-check against a Long parameter. */
-                sb_append(sb, "%sL", node->value);
+                if (!emit_octal_literal(sb, node->value, 1))
+                    sb_append(sb, "%sL", node->value);
             } else {
                 sb_append(sb, "%s", node->value ? node->value : "null");
             }
