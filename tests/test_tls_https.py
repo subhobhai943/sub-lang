@@ -47,7 +47,8 @@ def fail(name, detail=""):
 
 def run_openssl(args):
     env = {**os.environ, "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
-    r = subprocess.run(["openssl"] + args, capture_output=True, text=True, timeout=20, env=env)
+    r = subprocess.run(["openssl"] + args, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=20, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"openssl {' '.join(args)} failed: {r.stderr}")
 
@@ -111,7 +112,8 @@ def compile_sub(sb_path, out_path, mode):
         cmd.append("--via-c")
     elif mode == "native":
         cmd.append("--native")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=30)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -206,14 +208,16 @@ println("HTTPS_SRV_DONE:" + str(count))
             f.write(sb_code)
 
         if mode == "subi":
-            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
         else:
             exe_base = os.path.join(td, "https_srv_bin")
             rc, out = compile_sub(sb_path, exe_base, mode)
             if rc != 0:
                 fail(f"https server compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe_base + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe_base + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
 
         try:
             if not wait_for_file(port_file, proc):
@@ -356,14 +360,16 @@ if r4 == null || r4.status != 200 || r4.body != "bye" {{
 println("SUB_CLIENT_OK:" + r1.protocol + ":" + r1.body)
 ''')
             if mode == "subi":
-                cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True, timeout=15)
+                cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=15)
             else:
                 cli_exe_base = os.path.join(td, "https_client_bin")
                 rc, out = compile_sub(cli_sb, cli_exe_base, mode)
                 if rc != 0:
                     fail(f"SUB HTTPS client compile ({mode})", out)
                     return
-                cr = subprocess.run([cli_exe_base + EXE_EXT], capture_output=True, text=True, timeout=15)
+                cr = subprocess.run([cli_exe_base + EXE_EXT], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=15)
             if cr.returncode == 0 and "SUB_CLIENT_OK:" in cr.stdout and "subclient" in cr.stdout:
                 ok(f"SUB HTTPS client verified GET/POST + untrusted cert rejection ({mode})")
             else:
@@ -395,7 +401,8 @@ let c = tls_accept(s)
 if c >= 0 {{ tls_close(c) }}
 tls_close(s)
 ''')
-        proc = subprocess.Popen([SUBI, srv_sb], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen([SUBI, srv_sb], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace")
         try:
             if not wait_for_file(port_file, proc):
                 fail("wrong-host server startup", "")
@@ -408,7 +415,8 @@ import "tls"
 let h = tls_client_connect_ca("127.0.0.1", {port}, "{sb_p(pki['ca_cert'])}")
 println("CONNECT_RESULT:" + str(h))
 ''')
-            cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True, timeout=10)
+            cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=10)
             if cr.returncode == 0 and "CONNECT_RESULT:-1" in cr.stdout:
                 ok("tls_connect rejects certificate with mismatched hostname/SAN")
             else:
@@ -441,7 +449,8 @@ while served < 1 {{
 https_close(s)
 println("MTLS_OK")
 ''')
-        proc = subprocess.Popen([SUBI, mtls_sb], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen([SUBI, mtls_sb], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace")
         try:
             if not wait_for_file(mtls_port_file, proc):
                 out, err = proc.communicate()
@@ -487,7 +496,7 @@ def run_example_and_native_decline_check(pki):
         ex = os.path.join(ROOT, "examples", "https_server.sb")
         r_x64 = subprocess.run(
             [SUBC, ex, "--target", "x86_64-linux", "-o", os.path.join(td, "nat_x64")],
-            capture_output=True, text=True, timeout=30
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
         )
         out_x64 = r_x64.stdout + r_x64.stderr
         if r_x64.returncode != 0 and "dynamic linking" in out_x64:
@@ -497,7 +506,7 @@ def run_example_and_native_decline_check(pki):
 
         r_a64 = subprocess.run(
             [SUBC, ex, "--target", "aarch64-linux", "-o", os.path.join(td, "nat_a64")],
-            capture_output=True, text=True, timeout=30
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
         )
         out_a64 = r_a64.stdout + r_a64.stderr
         if r_a64.returncode != 0 and "dynamic linking" in out_a64:
@@ -522,7 +531,8 @@ def run_example_and_native_decline_check(pki):
         env["API_TOKEN"] = "demo-token-xyz"
         proc = subprocess.Popen(
             [exe_base + EXE_EXT, str(port), pki["srv_crt"], pki["srv_key"]],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", env=env
         )
         try:
             ctx = ssl.create_default_context(cafile=pki["ca_cert"])

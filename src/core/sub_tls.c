@@ -212,6 +212,8 @@ static int tls_load_openssl(void) {
 
     static const char *const ssl_names[] = {
 #if defined(_WIN32)
+        "libssl-4-x64.dll",
+        "libssl-4.dll",
         "libssl-3-x64.dll",
         "libssl-3.dll",
         "libssl-3-arm64.dll",
@@ -240,6 +242,8 @@ static int tls_load_openssl(void) {
     };
     static const char *const crypto_names[] = {
 #if defined(_WIN32)
+        "libcrypto-4-x64.dll",
+        "libcrypto-4.dll",
         "libcrypto-3-x64.dll",
         "libcrypto-3.dll",
         "libcrypto-3-arm64.dll",
