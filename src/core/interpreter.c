@@ -294,7 +294,13 @@ static size_t    g_stack_budget = 0;
    stack, not the main thread's RLIMIT_STACK of a few megabytes. */
 static size_t g_thread_stack_size = 0;
 
-static void interp_stack_guard_init(void) {
+#if defined(__GNUC__) || defined(__clang__)
+#define SUB_NO_ADDRESS_SANITIZE __attribute__((no_sanitize_address))
+#else
+#define SUB_NO_ADDRESS_SANITIZE
+#endif
+
+static SUB_NO_ADDRESS_SANITIZE void interp_stack_guard_init(void) {
     char probe;
     g_stack_base = (uintptr_t)&probe;
 
@@ -314,7 +320,7 @@ static void interp_stack_guard_init(void) {
     if (getenv("SUB_DEBUG_STACK")) fprintf(stderr, "[guard] budget=%zu MB\n", g_stack_budget >> 20);
 }
 
-static void interp_check_stack(void) {
+static SUB_NO_ADDRESS_SANITIZE void interp_check_stack(void) {
     char probe;
     uintptr_t here = (uintptr_t)&probe;
     if (!g_stack_base) interp_stack_guard_init();
@@ -324,6 +330,8 @@ static void interp_check_stack(void) {
     if (used > g_stack_budget)
         runtime_error("max recursion depth exceeded");
 }
+
+#undef SUB_NO_ADDRESS_SANITIZE
 
 /* ================================================================
    Forward Declarations

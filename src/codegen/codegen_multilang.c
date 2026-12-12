@@ -2755,6 +2755,16 @@ static void generate_expr_java(StringBuilder *sb, ASTNode *node) {
                 sb_append(sb, "\"%s\"", escaped ? escaped : "");
                 free(escaped);
             } else if (node->data_type == TYPE_INT && node->value) {
+                if (node->value[0] == '0' &&
+                    (node->value[1] == 'o' || node->value[1] == 'O')) {
+                    char *endp = NULL;
+                    unsigned long long v = strtoull(node->value + 2, &endp, 8);
+                    if (endp && *endp == '\0') {
+                        sb_append(sb, "%llu%s", v,
+                                  v > 2147483647ULL ? "L" : "");
+                        break;
+                    }
+                }
                 char *endp = NULL;
                 long long v = strtoll(node->value, &endp, 10);
                 if (endp && *endp == '\0' && (v > 2147483647LL || v < -2147483648LL)) {
