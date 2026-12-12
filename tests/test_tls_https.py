@@ -64,6 +64,8 @@ def generate_test_pki(td):
         "-subj", "/CN=SUB-Test-CA",
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext", "subjectKeyIdentifier=hash",
+        "-addext", "authorityKeyIdentifier=keyid:always",
     ])
 
     def make_leaf(name, subj, san, ext_usage):
@@ -74,6 +76,8 @@ def generate_test_pki(td):
         run_openssl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", subj])
         with open(ext, "w") as f:
             f.write("basicConstraints=CA:FALSE\n")
+            f.write("subjectKeyIdentifier=hash\n")
+            f.write("authorityKeyIdentifier=keyid,issuer\n")
             f.write(f"extendedKeyUsage={ext_usage}\n")
             if san:
                 f.write(f"subjectAltName={san}\n")
@@ -95,6 +99,8 @@ def generate_test_pki(td):
         "-keyout", untrusted_key, "-out", untrusted_crt, "-days", "2",
         "-subj", "/CN=localhost",
         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        "-addext", "subjectKeyIdentifier=hash",
+        "-addext", "authorityKeyIdentifier=keyid:always",
     ])
 
     return {
