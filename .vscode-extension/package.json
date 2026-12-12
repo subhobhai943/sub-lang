@@ -3,7 +3,7 @@
   "displayName": "SUB Language Support",
   "description": "Official VS Code extension & LSP 3.17 Language Server (sub-lsp) for SUB: IntelliSense, hover docs, signature help, go-to-definition, references, rename, semantic tokens, inlay hints, live compiler diagnostics, quick fixes, formatting, and native cross-compilation.",
   "version": "1.3.0",
-  "publisher": "gurvex6811",
+  "publisher": "SubhadipSarkar",
   "icon": "images/icon.png",
   "repository": {
     "type": "git",
