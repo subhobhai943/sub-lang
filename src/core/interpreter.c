@@ -53,7 +53,9 @@
 #define chmod _chmod
 #define rmdir _rmdir
 #define stat _stat
+#ifndef S_ISDIR
 #define S_ISDIR(mode) (((mode) & _S_IFDIR) != 0)
+#endif
 #endif
 /* Networking builtins (net_fetch / net_post / net_download) speak plain
    HTTP over POSIX sockets. Windows gets a stub that reports the same
@@ -6604,6 +6606,7 @@ static char *net_http_request(const char *method, const char *url,
     }
     /* port into a sockaddr */
     struct sockaddr_storage ss;
+    socklen_t ss_len = (socklen_t)res->ai_addrlen;
     memcpy(&ss, res->ai_addr, res->ai_addrlen);
     if (ss.ss_family == AF_INET)
         ((struct sockaddr_in*)&ss)->sin_port = htons((uint16_t)u.port);
@@ -6614,7 +6617,7 @@ static char *net_http_request(const char *method, const char *url,
     freeaddrinfo(res);
     if (fd < 0) { runtime_error("net_fetch: cannot create socket"); return NULL; }
 
-    if (connect(fd, (struct sockaddr*)&ss, sizeof ss) != 0) {
+    if (connect(fd, (struct sockaddr*)&ss, ss_len) != 0) {
         close(fd);
         runtime_error("net_fetch: cannot connect to %s:%d", u.host, u.port);
         return NULL;
