@@ -4170,8 +4170,8 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "static int sub_tls_load(void) {\n");
         sb_append(sb, "    if (g_ssl.loaded) return 1; if (g_ssl.tried) return 0; g_ssl.tried = 1;\n");
         sb_append(sb, "#ifdef _WIN32\n");
-        sb_append(sb, "    static const char* sn[] = { \"libssl-3-x64.dll\",\"libssl-3.dll\",\"libssl-3-arm64.dll\",\"libssl-1_1-x64.dll\",\"libssl-1_1.dll\",NULL };\n");
-        sb_append(sb, "    static const char* cn[] = { \"libcrypto-3-x64.dll\",\"libcrypto-3.dll\",\"libcrypto-3-arm64.dll\",\"libcrypto-1_1-x64.dll\",\"libcrypto-1_1.dll\",NULL };\n");
+        sb_append(sb, "    static const char* sn[] = { \"libssl-4-x64.dll\",\"libssl-4.dll\",\"libssl-3-x64.dll\",\"libssl-3.dll\",\"libssl-3-arm64.dll\",\"libssl-1_1-x64.dll\",\"libssl-1_1.dll\",NULL };\n");
+        sb_append(sb, "    static const char* cn[] = { \"libcrypto-4-x64.dll\",\"libcrypto-4.dll\",\"libcrypto-3-x64.dll\",\"libcrypto-3.dll\",\"libcrypto-3-arm64.dll\",\"libcrypto-1_1-x64.dll\",\"libcrypto-1_1.dll\",NULL };\n");
         sb_append(sb, "#elif defined(__APPLE__)\n");
         sb_append(sb, "    static const char* sn[] = { \"libssl.3.dylib\",\"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib\",\"/usr/local/opt/openssl@3/lib/libssl.3.dylib\",\"libssl.1.1.dylib\",\"libssl.dylib\",NULL };\n");
         sb_append(sb, "    static const char* cn[] = { \"libcrypto.3.dylib\",\"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib\",\"/usr/local/opt/openssl@3/lib/libcrypto.3.dylib\",\"libcrypto.1.1.dylib\",\"libcrypto.dylib\",NULL };\n");

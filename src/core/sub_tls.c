@@ -4,7 +4,7 @@
  *
  * Cross-platform support:
  *   - Linux, macOS, FreeBSD, OpenBSD, NetBSD, DragonFlyBSD (POSIX sockets + dlopen)
- *   - Windows (Winsock2 + LoadLibraryA for OpenSSL 3.x / 1.1.x DLLs)
+ *   - Windows (Winsock2 + LoadLibraryA for OpenSSL 4.x / 3.x / 1.1.x DLLs)
  *
  * Security defaults:
  *   - Minimum protocol version enforced to TLS 1.2 (0x0303); TLS 1.3 enabled.
