@@ -8329,12 +8329,14 @@ int interpret_source(const char *source, Env *env) {
     interp_stack_guard_init();
     interp_clear_abort();
 
+    diag_set_source("<source>", source);
     int ntok;
     Token *toks = lexer_tokenize(source, &ntok);
-    if (!toks) return 1;
+    if (!toks) { diag_clear_source(); return 1; }
 
     ASTNode *ast = parser_parse(toks, ntok);
     if (!ast) {
+        diag_clear_source();
         lexer_free_tokens(toks, ntok);
         return 1;
     }
@@ -8343,6 +8345,7 @@ int interpret_source(const char *source, Env *env) {
     if (ast && !semantic_analyze(ast)) {
         fprintf(stderr, "Warning: semantic analysis reported issues (continuing)\n");
     }
+    diag_clear_source();
 
     g_provenance_enabled = ast_contains_why(ast);
     Env *prev_active = g_active_env;
@@ -8421,6 +8424,7 @@ int interpret_file(const char *path) {
     if ((long)read_sz != sz) { free(src); return 1; }
     src[read_sz] = '\0';
 
+    diag_set_source(path, src);
     int ntok;
     Token *toks = lexer_tokenize(src, &ntok);
 
@@ -8431,6 +8435,7 @@ int interpret_file(const char *path) {
     module_set_source(NULL);
     if (!ast) {
         fprintf(stderr, "Error: parsing failed\n");
+        diag_clear_source();
         free(src); lexer_free_tokens(toks, ntok);
         return 1;
     }
@@ -8442,6 +8447,7 @@ int interpret_file(const char *path) {
     if (ast && !semantic_analyze(ast)) {
         fprintf(stderr, "Warning: semantic analysis reported issues (continuing)\n");
     }
+    diag_clear_source();
 
     int vm_rc = 0;
     if (!vm_try_execute(ast, &vm_rc)) {

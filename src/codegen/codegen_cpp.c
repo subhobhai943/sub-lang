@@ -262,7 +262,14 @@ static void generate_expr_cpp(StringBuilder *sb, ASTNode *node) {
                    a value real arithmetic never produces. */
                 sb_append(sb, "std::nan(\"\")");
             } else if (node->value) {
-                sb_append(sb, "%s", node->value);
+                bool is_f = false;
+                long long iv = 0;
+                if (node->value[0] == '0' && (node->value[1] == 'o' || node->value[1] == 'O') &&
+                    sub_classify_number_literal(node->value, &is_f, &iv) && !is_f) {
+                    sb_append(sb, "%lldLL", iv);
+                } else {
+                    sb_append(sb, "%s", node->value);
+                }
             } else {
                 sb_append(sb, "0");
             }

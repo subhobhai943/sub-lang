@@ -319,6 +319,7 @@ typedef struct {
 
 // Lexical Analysis
 Token* lexer_tokenize(const char *source, int *token_count);
+int    lexer_last_error_count(void);
 void lexer_free_tokens(Token *tokens, int count);
 const char* token_type_to_string(TokenType type);
 
@@ -371,6 +372,14 @@ char* read_file(const char *filename);
 void write_file(const char *filename, const char *content);
 void compile_error(const char *message, int line);
 void compile_error_with_col(const char *message, int line, int column);
+
+/* Rich source-context caret diagnostics & typo suggestions */
+void        diag_set_source(const char *filename, const char *source);
+void        diag_clear_source(void);
+const char* diag_get_filename(void);
+const char* diag_get_source(void);
+void        diag_print_snippet(int line, int column, int span_len, const char *help_msg);
+int         sub_edit_distance(const char *a, const char *b);
 
 // Compiler Interface
 CompilerContext* compiler_create(const char *source_file);

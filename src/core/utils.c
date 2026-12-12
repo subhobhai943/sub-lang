@@ -9,13 +9,138 @@
 #include "windows_compat.h"
 #include <stdarg.h>
 
+/* ========================================
+   Source-Context Diagnostics & Suggestions
+   ======================================== */
+
+static const char *g_diag_filename = NULL;
+static const char *g_diag_source   = NULL;
+
+void diag_set_source(const char *filename, const char *source) {
+    g_diag_filename = filename;
+    g_diag_source   = source;
+}
+
+void diag_clear_source(void) {
+    g_diag_filename = NULL;
+    g_diag_source   = NULL;
+}
+
+const char* diag_get_filename(void) {
+    return g_diag_filename;
+}
+
+const char* diag_get_source(void) {
+    return g_diag_source;
+}
+
+/* Damerau-Levenshtein distance (supports insertions, deletions,
+   substitutions, and adjacent transpositions) for "did you mean?" hints. */
+int sub_edit_distance(const char *a, const char *b) {
+    if (!a || !b) return 99;
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la == 0) return (int)lb;
+    if (lb == 0) return (int)la;
+    if (la > 63 || lb > 63) return 99;
+    size_t diff = la > lb ? la - lb : lb - la;
+    if (diff > 4) return (int)diff;
+
+    int d[65][65];
+    for (size_t i = 0; i <= la; i++) d[i][0] = (int)i;
+    for (size_t j = 0; j <= lb; j++) d[0][j] = (int)j;
+
+    for (size_t i = 1; i <= la; i++) {
+        for (size_t j = 1; j <= lb; j++) {
+            int cost = (tolower((unsigned char)a[i - 1]) == tolower((unsigned char)b[j - 1])) ? 0 : 1;
+            int del = d[i - 1][j] + 1;
+            int ins = d[i][j - 1] + 1;
+            int sub = d[i - 1][j - 1] + cost;
+            int best = del < ins ? del : ins;
+            if (sub < best) best = sub;
+            if (i > 1 && j > 1 &&
+                tolower((unsigned char)a[i - 1]) == tolower((unsigned char)b[j - 2]) &&
+                tolower((unsigned char)a[i - 2]) == tolower((unsigned char)b[j - 1])) {
+                int trans = d[i - 2][j - 2] + 1;
+                if (trans < best) best = trans;
+            }
+            d[i][j] = best;
+        }
+    }
+    return d[la][lb];
+}
+
+void diag_print_snippet(int line, int column, int span_len, const char *help_msg) {
+    if (g_diag_source && line > 0) {
+        const char *p = g_diag_source;
+        int cur_line = 1;
+        while (*p && cur_line < line) {
+            if (*p == '\n') cur_line++;
+            p++;
+        }
+        if (cur_line == line && (*p || line == 1)) {
+            const char *line_start = p;
+            const char *line_end = p;
+            while (*line_end && *line_end != '\n' && *line_end != '\r') {
+                line_end++;
+            }
+            int line_len = (int)(line_end - line_start);
+            if (line_len > 240) line_len = 240;
+
+            char lnum_buf[32];
+            int lnum_w = snprintf(lnum_buf, sizeof(lnum_buf), "%d", line);
+            if (lnum_w < 2) lnum_w = 2;
+
+            if (g_diag_filename && g_diag_filename[0]) {
+                if (column > 0) {
+                    fprintf(stderr, "%*s--> %s:%d:%d\n", lnum_w, "", g_diag_filename, line, column);
+                } else {
+                    fprintf(stderr, "%*s--> %s:%d\n", lnum_w, "", g_diag_filename, line);
+                }
+            }
+            fprintf(stderr, "%*s |\n", lnum_w, "");
+            fprintf(stderr, "%*d | %.*s\n", lnum_w, line, line_len, line_start);
+
+            int col = column > 0 ? column : 1;
+            if (col > line_len + 1) col = line_len + 1;
+            int caret_len = span_len > 0 ? span_len : 1;
+            if (col - 1 + caret_len > line_len && line_len > 0) {
+                int avail = line_len - (col - 1);
+                caret_len = avail > 0 ? avail : 1;
+            }
+            if (caret_len > 64) caret_len = 64;
+
+            fprintf(stderr, "%*s | ", lnum_w, "");
+            for (int i = 0; i < col - 1 && i < line_len; i++) {
+                fputc(line_start[i] == '\t' ? '\t' : ' ', stderr);
+            }
+            fputc('^', stderr);
+            for (int i = 1; i < caret_len; i++) {
+                fputc('~', stderr);
+            }
+            fputc('\n', stderr);
+
+            if (help_msg && help_msg[0]) {
+                fprintf(stderr, "%*s = help: %s\n", lnum_w, "", help_msg);
+            }
+            return;
+        }
+    }
+
+    if (help_msg && help_msg[0]) {
+        fprintf(stderr, "   = help: %s\n", help_msg);
+    }
+}
+
 // Utility: Print compilation error
 void compile_error(const char *message, int line) {
     fprintf(stderr, "Compilation error at line %d: %s\n", line, message);
+    diag_print_snippet(line, 0, 1, NULL);
 }
 
 void compile_error_with_col(const char *message, int line, int column) {
     fprintf(stderr, "Compilation error at line %d, column %d: %s\n", line, column, message);
+    diag_print_snippet(line, column, 1, NULL);
 }
 
 // String utilities

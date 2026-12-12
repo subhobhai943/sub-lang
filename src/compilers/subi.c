@@ -74,13 +74,18 @@ static void repl_eval_line(const char *line, Env *env) {
     /* Drop any abort left over from the previous line's runtime error. */
     interp_clear_abort();
 
+    diag_set_source("<repl>", line);
     int ntok = 0;
     Token *toks = lexer_tokenize(line, &ntok);
-    if (!toks || ntok == 0) return;
+    if (!toks || ntok == 0) {
+        diag_clear_source();
+        return;
+    }
 
     ASTNode *ast = parser_parse(toks, ntok);
     if (!ast) {
         /* Parser error already printed to stderr */
+        diag_clear_source();
         lexer_free_tokens(toks, ntok);
         return;
     }
@@ -89,6 +94,7 @@ static void repl_eval_line(const char *line, Env *env) {
     if (!semantic_analyze(ast)) {
         /* Warnings already printed to stderr; continue execution */
     }
+    diag_clear_source();
 
     /* Evaluate */
     SubVal result = eval(ast, env);

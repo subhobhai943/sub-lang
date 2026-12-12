@@ -1,0 +1,31 @@
+# Conformance 28: String interpolation (${expr}) and numeric digit separators (_)
+
+let lang = "SUB"
+let version = 2
+let ratio = 1.5
+let a = 1_000_000
+let b = 250_000
+let hex_val = 0xDE_AD
+let bin_val = 0b1010_0101
+let oct_val = 0o7_5_5
+let pi_approx = 3.141_59
+let sci_val = 1_000e2
+
+fn twice(x) {
+    return x * 2
+}
+
+println("Hello, ${lang} v${version}!")
+println("sum=${a + b}")
+println("twice=${twice(21)}")
+println("${lang}")
+println("nested=${"inner=${3 + 4}"}")
+println("escaped=\${not_interpolated}")
+println('single=${literal}')
+println(hex_val)
+println(bin_val)
+println(oct_val)
+println(a - b)
+println(pi_approx > 3.14)
+println(sci_val > 99_999.0)
+println("ratio=${ratio}")

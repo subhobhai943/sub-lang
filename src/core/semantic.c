@@ -12,14 +12,22 @@
 static int g_semantic_error_count = 0;
 
 // Semantic error reporting wrappers that track error count
-static void semantic_report_error(const char *msg, int line) {
+static void semantic_report_error_ex(const char *msg, int line, int col, int span_len, const char *help) {
     g_semantic_error_count++;
-    fprintf(stderr, "[line %d] Semantic error: %s\n", line, msg);
+    if (col > 0) {
+        fprintf(stderr, "[line %d, col %d] Semantic error: %s\n", line, col, msg);
+    } else {
+        fprintf(stderr, "[line %d] Semantic error: %s\n", line, msg);
+    }
+    diag_print_snippet(line, col, span_len, help);
+}
+
+static void semantic_report_error(const char *msg, int line) {
+    semantic_report_error_ex(msg, line, 0, 1, NULL);
 }
 
 static void semantic_report_error_with_col(const char *msg, int line, int col) {
-    g_semantic_error_count++;
-    fprintf(stderr, "[line %d, col %d] Semantic error: %s\n", line, col, msg);
+    semantic_report_error_ex(msg, line, col, 1, NULL);
 }
 
 #define compile_error(msg, line) semantic_report_error(msg, line)
@@ -63,6 +71,56 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
 /* static DataType get_symbol_type(LocalSymbolTable *table, const char *name); */
 /* static void set_symbol_type(LocalSymbolTable *table, const char *name, DataType type); */
 static LocalSymbolEntry* lookup_symbol_entry(LocalSymbolTable *table, const char *name);
+
+/* Find the closest matching symbol or builtin name for "did you mean?" hints. */
+static const char* find_similar_symbol(LocalSymbolTable *table, const char *name, bool functions_only) {
+    if (!name || !name[0]) return NULL;
+    size_t len = strlen(name);
+    if (len < 2 || len > 48) return NULL;
+    int max_dist = (len <= 3) ? 1 : (len <= 6 ? 2 : 3);
+    int best_dist = max_dist + 1;
+    const char *best = NULL;
+
+    if (table) {
+        for (LocalSymbolEntry *e = table->head; e; e = e->next) {
+            if (!e->name || strcmp(e->name, name) == 0) continue;
+            if (functions_only && !e->is_function) continue;
+            int d = sub_edit_distance(name, e->name);
+            if (d < best_dist) {
+                best_dist = d;
+                best = e->name;
+            }
+        }
+    }
+
+    static const char *common_builtins[] = {
+        "print", "println", "show", "input", "str", "to_string",
+        "int", "float", "bool", "len", "length", "type", "range",
+        "abs", "sqrt", "pow", "min", "max", "floor", "ceil", "round",
+        "sin", "cos", "tan", "log", "exp",
+        "push", "append", "pop", "keys", "values", "contains",
+        "split", "join", "trim", "upper", "lower", "replace",
+        "substring", "char_at", "ord", "chr", "starts_with", "ends_with", "index_of",
+        "read_file", "write_file", "file_exists", "mkdir", "list_dir",
+        "env_get", "env_set", "cwd", "exec", "exec_argv",
+        "json_parse", "json_stringify", "net_fetch", "net_post",
+        "tcp_listen", "tcp_accept", "tls_listen",
+        "http_read_request", "http_respond", "http_respond_json",
+        "db_open", "db_exec", "db_query", "db_close",
+        "sha256", "sha256_file", "time_ms", "sleep_ms", "exit", "assert",
+        NULL
+    };
+
+    for (int i = 0; common_builtins[i]; i++) {
+        if (strcmp(common_builtins[i], name) == 0) continue;
+        int d = sub_edit_distance(name, common_builtins[i]);
+        if (d < best_dist) {
+            best_dist = d;
+            best = common_builtins[i];
+        }
+    }
+    return best;
+}
 
 // ========================================
 // Symbol Table Management
@@ -271,17 +329,34 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
             {
                 LocalSymbolEntry *entry = lookup_symbol(table, node->value);
                 if (!entry) {
+                    const char *suggestion = find_similar_symbol(table, node->value, false);
                     char error_msg[256];
-                    snprintf(error_msg, sizeof(error_msg), 
-                             "Undefined variable '%s'", node->value);
-                    compile_error(error_msg, node->line);
+                    char help_msg[256];
+                    if (suggestion) {
+                        snprintf(error_msg, sizeof(error_msg),
+                                 "Undefined variable '%s' (did you mean '%s'?)",
+                                 node->value, suggestion);
+                        snprintf(help_msg, sizeof(help_msg),
+                                 "did you mean '%s'?", suggestion);
+                        semantic_report_error_ex(error_msg, node->line, node->column,
+                                                 (int)strlen(node->value), help_msg);
+                    } else {
+                        snprintf(error_msg, sizeof(error_msg),
+                                 "Undefined variable '%s'", node->value);
+                        snprintf(help_msg, sizeof(help_msg),
+                                 "declare '%s' with 'let %s = ...' before using it",
+                                 node->value, node->value);
+                        semantic_report_error_ex(error_msg, node->line, node->column,
+                                                 (int)strlen(node->value), help_msg);
+                    }
                     return TYPE_UNKNOWN;
                 }
                 if (!entry->is_initialized) {
                     char error_msg[256];
                     snprintf(error_msg, sizeof(error_msg),
                              "Variable '%s' used before initialization", node->value);
-                    compile_error(error_msg, node->line);
+                    semantic_report_error_ex(error_msg, node->line, node->column,
+                                             (int)strlen(node->value), NULL);
                 }
                 
                 node->data_type = entry->data_type;
@@ -860,10 +935,22 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_AUTO;
                 }
                 if (!entry || !entry->is_function) {
+                    const char *suggestion = fn_name ? find_similar_symbol(table, fn_name, true) : NULL;
                     char error_msg[256];
-                    snprintf(error_msg, sizeof(error_msg),
-                             "Undefined function '%s'", fn_name ? fn_name : "<anonymous>");
-                    compile_error(error_msg, node->line);
+                    char help_msg[256];
+                    int span = fn_name ? (int)strlen(fn_name) : 1;
+                    if (suggestion) {
+                        snprintf(error_msg, sizeof(error_msg),
+                                 "Undefined function '%s' (did you mean '%s'?)",
+                                 fn_name, suggestion);
+                        snprintf(help_msg, sizeof(help_msg),
+                                 "did you mean '%s'?", suggestion);
+                        semantic_report_error_ex(error_msg, node->line, node->column, span, help_msg);
+                    } else {
+                        snprintf(error_msg, sizeof(error_msg),
+                                 "Undefined function '%s'", fn_name ? fn_name : "<anonymous>");
+                        semantic_report_error_ex(error_msg, node->line, node->column, span, NULL);
+                    }
                     node->data_type = TYPE_UNKNOWN;
                     return TYPE_UNKNOWN;
                 }
@@ -874,7 +961,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                         snprintf(error_msg, sizeof(error_msg),
                                  "Function '%s' expects %d arguments, got %d",
                                  fn_name, entry->param_count, node->child_count);
-                        compile_error(error_msg, node->line);
+                        semantic_report_error_ex(error_msg, node->line, node->column,
+                                                 fn_name ? (int)strlen(fn_name) : 1, NULL);
                     } else {
                         for (int i = 0; i < node->child_count; i++) {
                             DataType arg_type = check_expression_type(node->children[i], table);
@@ -888,7 +976,10 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                                          i + 1, fn_name,
                                          data_type_to_string(param_type),
                                          data_type_to_string(arg_type));
-                                compile_error(error_msg, node->line);
+                                semantic_report_error_ex(error_msg,
+                                                         node->children[i]->line ? node->children[i]->line : node->line,
+                                                         node->children[i]->column ? node->children[i]->column : node->column,
+                                                         1, NULL);
                             }
                         }
                     }
@@ -1215,10 +1306,17 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
             
             if (entry && entry->is_constant) {
                 char error_msg[256];
+                char help_msg[256];
                 snprintf(error_msg, sizeof(error_msg),
                          "Cannot assign to const variable '%s'",
                          node->left->value);
-                compile_error(error_msg, node->line);
+                snprintf(help_msg, sizeof(help_msg),
+                         "declare '%s' with 'let' instead of 'const' if it needs to be reassigned",
+                         node->left->value);
+                semantic_report_error_ex(error_msg, node->line,
+                                         node->left->column ? node->left->column : node->column,
+                                         node->left->value ? (int)strlen(node->left->value) : 1,
+                                         help_msg);
                 return;
             }
             
@@ -1236,7 +1334,9 @@ static void check_statement_type(ASTNode *node, LocalSymbolTable *table, LocalSy
                     snprintf(error_msg, sizeof(error_msg),
                              "Type error: Cannot assign %s to variable of type %s",
                              data_type_to_string(expr_type), data_type_to_string(entry->data_type));
-                    compile_error(error_msg, node->line);
+                    semantic_report_error_ex(error_msg, node->line,
+                                             node->right && node->right->column ? node->right->column : node->column,
+                                             1, NULL);
                     return;
                 }
             }

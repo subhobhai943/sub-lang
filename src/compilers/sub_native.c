@@ -107,9 +107,10 @@ static ASTNode* front_end(const char *input_file, bool verbose,
     source[read_size] = '\0';
 
     if (verbose) printf("[1/4] Lexing...\n");
+    diag_set_source(input_file, source);
     int ntok;
     Token *tokens = lexer_tokenize(source, &ntok);
-    if (!tokens) { free(source); return NULL; }
+    if (!tokens) { diag_clear_source(); free(source); return NULL; }
 
     if (verbose) printf("[2/4] Parsing...\n");
     module_reset();
@@ -118,6 +119,7 @@ static ASTNode* front_end(const char *input_file, bool verbose,
     module_set_source(NULL);
     if (!ast) {
         fprintf(stderr, "Parsing failed.\n");
+        diag_clear_source();
         lexer_free_tokens(tokens, ntok); free(source);
         return NULL;
     }
@@ -125,9 +127,11 @@ static ASTNode* front_end(const char *input_file, bool verbose,
     if (verbose) printf("[3/4] Semantic analysis...\n");
     if (!semantic_analyze(ast)) {
         fprintf(stderr, "Semantic analysis failed.\n");
+        diag_clear_source();
         parser_free_ast(ast); lexer_free_tokens(tokens, ntok); free(source);
         return NULL;
     }
+    diag_clear_source();
 
     infer_function_signatures(ast);
     *tokens_out = tokens;

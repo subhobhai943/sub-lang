@@ -492,8 +492,10 @@ static int run_check_command(int argc, char *argv[]) {
     }
     if (!source) return 1;
 
+    diag_set_source(source_path ? source_path : "<stdin>", source);
     int token_count = 0;
     Token *tokens = lexer_tokenize(source, &token_count);
+    int lex_errors = lexer_last_error_count();
     module_reset();
     if (source_path) {
         module_set_source(source_path);
@@ -501,16 +503,18 @@ static int run_check_command(int argc, char *argv[]) {
     ASTNode *ast = parser_parse(tokens, token_count);
     module_set_source(NULL);
     if (!ast) {
+        diag_clear_source();
         free(source);
         lexer_free_tokens(tokens, token_count);
         return 1;
     }
 
     int sem_ok = semantic_analyze(ast);
+    diag_clear_source();
     free(source);
     lexer_free_tokens(tokens, token_count);
     parser_free_ast(ast);
-    return sem_ok ? 0 : 1;
+    return (sem_ok && lex_errors == 0) ? 0 : 1;
 }
 
 // Main function
@@ -590,6 +594,7 @@ int main(int argc, char *argv[]) {
     
     // Phase 2: Lexical Analysis
     printf("[2/5] Lexical analysis...\n");
+    diag_set_source(input_file, source);
     int token_count;
     Token *tokens = lexer_tokenize(source, &token_count);
     printf("      Generated %d tokens\n", token_count);
@@ -602,6 +607,7 @@ int main(int argc, char *argv[]) {
     module_set_source(NULL);
     if (!ast) {
         fprintf(stderr, "Parsing failed.\n");
+        diag_clear_source();
         free(source);
         lexer_free_tokens(tokens, token_count);
         return 1;
@@ -612,11 +618,13 @@ int main(int argc, char *argv[]) {
     printf("[4/5] Semantic analysis...\n");
     if (!semantic_analyze(ast)) {
         fprintf(stderr, "Semantic analysis failed\n");
+        diag_clear_source();
         free(source);
         lexer_free_tokens(tokens, token_count);
         parser_free_ast(ast);
         return 1;
     }
+    diag_clear_source();
     printf("      Passed\n");
     
     // Phase 5: Code Generation

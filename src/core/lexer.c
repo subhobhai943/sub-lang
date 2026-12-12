@@ -79,20 +79,42 @@ typedef struct {
     int         line;
     int         column;
     int         error_count;
+    int         skip_newlines;
 } Lexer;
 
-static char peek(Lexer *L)      { return *L->ptr; }
-static char peek_next(Lexer *L) { return *L->ptr ? *(L->ptr + 1) : '\0'; }
+static char peek(Lexer *L)      { return (L->ptr < L->end) ? *L->ptr : '\0'; }
+static char peek_next(Lexer *L) { return (L->ptr + 1 < L->end) ? *(L->ptr + 1) : '\0'; }
 
 static char advance(Lexer *L) {
+    if (L->ptr >= L->end) return '\0';
     char c = *L->ptr++;
     L->column++;
     return c;
 }
 
 static inline void advance_n(Lexer *L, size_t n) {
+    size_t rem = (size_t)(L->end - L->ptr);
+    if (n > rem) n = rem;
     L->ptr += n;
     L->column += (int)n;
+}
+
+static int g_lexer_last_error_count = 0;
+
+int lexer_last_error_count(void) {
+    return g_lexer_last_error_count;
+}
+
+static void lex_error_at(Lexer *L, int line, int col, int span_len,
+                         const char *help, const char *fmt, ...) {
+    L->error_count++;
+    fprintf(stderr, "[line %d, col %d] Lexer error: ", line, col);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    diag_print_snippet(line, col, span_len, help);
 }
 
 static void lex_error(Lexer *L, const char *fmt, ...) {
@@ -103,6 +125,7 @@ static void lex_error(Lexer *L, const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+    diag_print_snippet(L->line, L->column, 1, NULL);
 }
 
 /* ── Keyword Table ─────────────────────────────────────────── 
@@ -412,6 +435,7 @@ static char* process_escapes(const char *raw, int len, Lexer *L) {
                 case '\\': buf[o++] = '\\'; break;
                 case '\'': buf[o++] = '\''; break;
                 case '"':  buf[o++] = '"';  break;
+                case '$':  buf[o++] = '$';  break;
                 case '0':  buf[o++] = '\0'; break;
                 case 'x': {
                     /* \xHH — two hex digits */
@@ -443,107 +467,385 @@ static char* process_escapes(const char *raw, int len, Lexer *L) {
     return buf;
 }
 
-/* ── String Scanning ───────────────────────────────────────── */
+/* ── String Scanning (with ${expr} interpolation in double quotes) ── */
 
-static Token scan_string(Lexer *L) {
+static void lex_range(Lexer *L, TokenArray *arr);
+
+/* Quick pre-scan: does this double-quoted string (starting right after `"`)
+   contain any unescaped `${` before its closing `"`? */
+static int double_string_has_interpolation(const char *p, const char *end) {
+    while (p < end && *p != '"') {
+        if (*p == '\\' && p + 1 < end) {
+            p += 2;
+            continue;
+        }
+        if (*p == '$' && p + 1 < end && p[1] == '{') {
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static void scan_string_tokens(Lexer *L, TokenArray *arr) {
     int start_line = L->line;
     int start_col  = L->column;
     char quote = advance(L);          /* consume opening quote */
-    const char *start = L->ptr;
 
-    while (peek(L) && peek(L) != quote) {
-        if (peek(L) == '\n') {
-            L->line++;
-            L->column = 0;
+    /* Fast path: single-quoted, backtick, or plain double-quoted strings without ${...} */
+    if (quote != '"' || !double_string_has_interpolation(L->ptr, L->end)) {
+        const char *start = L->ptr;
+
+        while (peek(L) && peek(L) != quote) {
+            if (peek(L) == '\n') {
+                L->line++;
+                L->column = 0;
+            }
+            if (peek(L) == '\\' && peek_next(L))
+                advance(L);           /* skip past backslash */
+            advance(L);
         }
-        if (peek(L) == '\\' && peek_next(L))
-            advance(L);               /* skip past backslash */
-        advance(L);
+
+        int raw_len = (int)(L->ptr - start);
+
+        if (!peek(L)) {
+            lex_error_at(L, start_line, start_col, 1,
+                         "add a closing quote to terminate this string literal",
+                         "Unterminated string starting at line %d, col %d",
+                         start_line, start_col);
+        } else {
+            advance(L);               /* consume closing quote */
+        }
+
+        Token tok;
+        tok.type   = TOKEN_STRING_LITERAL;
+        tok.value  = process_escapes(start, raw_len, L);
+        tok.line   = start_line;
+        tok.column = start_col;
+        token_array_push(arr, tok);
+        return;
     }
 
-    int raw_len = (int)(L->ptr - start);
+    /* Double-quoted string with ${expr} interpolation:
+       Desugar `"a ${x} b ${y}"` -> `("a " + str(x) + " b " + str(y))`
+       so every runtime, native target, and transpiler supports it identically. */
+    token_array_push(arr, make_token(TOKEN_LPAREN, "(", start_line, start_col));
+    int part_count = 0;
+    int terminated = 0;
 
-    if (!peek(L)) {
-        lex_error(L, "Unterminated string starting at line %d, col %d",
-                  start_line, start_col);
-    } else {
-        advance(L);                   /* consume closing quote */
+    while (peek(L)) {
+        int chunk_line = L->line;
+        int chunk_col  = L->column;
+        const char *chunk_start = L->ptr;
+
+        while (peek(L) && peek(L) != '"') {
+            if (peek(L) == '\\' && peek_next(L)) {
+                advance(L);
+                if (peek(L) == '\n') {
+                    L->line++;
+                    L->column = 0;
+                }
+                advance(L);
+                continue;
+            }
+            if (peek(L) == '$' && peek_next(L) == '{') {
+                break;
+            }
+            if (peek(L) == '\n') {
+                L->line++;
+                L->column = 0;
+            }
+            advance(L);
+        }
+
+        int chunk_len = (int)(L->ptr - chunk_start);
+        if (chunk_len > 0) {
+            if (part_count > 0) {
+                token_array_push(arr, make_token(TOKEN_OPERATOR, "+", chunk_line, chunk_col));
+            }
+            Token lit;
+            lit.type   = TOKEN_STRING_LITERAL;
+            lit.value  = process_escapes(chunk_start, chunk_len, L);
+            lit.line   = chunk_line;
+            lit.column = chunk_col;
+            token_array_push(arr, lit);
+            part_count++;
+        }
+
+        if (peek(L) == '"') {
+            advance(L);               /* consume closing quote */
+            terminated = 1;
+            break;
+        }
+
+        if (peek(L) == '$' && peek_next(L) == '{') {
+            int interp_line = L->line;
+            int interp_col  = L->column;
+            advance(L);               /* '$' */
+            advance(L);               /* '{' */
+
+            const char *expr_start = L->ptr;
+            int expr_line = L->line;
+            int expr_col  = L->column;
+
+            int depth = 1;
+            while (peek(L) && depth > 0) {
+                char ch = peek(L);
+                if (ch == '"' || ch == '\'' || ch == '`') {
+                    char q = advance(L);
+                    while (peek(L) && peek(L) != q) {
+                        if (peek(L) == '\\' && peek_next(L)) {
+                            advance(L);
+                            if (peek(L) == '\n') { L->line++; L->column = 0; }
+                            advance(L);
+                            continue;
+                        }
+                        if (peek(L) == '\n') { L->line++; L->column = 0; }
+                        advance(L);
+                    }
+                    if (peek(L) == q) advance(L);
+                    continue;
+                }
+                if (ch == '/' && peek_next(L) == '/') {
+                    while (peek(L) && peek(L) != '\n') advance(L);
+                    continue;
+                }
+                if (ch == '{') {
+                    depth++;
+                    advance(L);
+                    continue;
+                }
+                if (ch == '}') {
+                    depth--;
+                    if (depth == 0) break;
+                    advance(L);
+                    continue;
+                }
+                if (ch == '\n') {
+                    L->line++;
+                    L->column = 0;
+                }
+                advance(L);
+            }
+
+            if (depth > 0) {
+                lex_error_at(L, interp_line, interp_col, 2,
+                             "add a matching '}' to close the string interpolation",
+                             "Unterminated interpolation '${' in string");
+                break;
+            }
+
+            const char *expr_end = L->ptr;
+            advance(L);               /* consume matching '}' */
+
+            /* Check for empty/whitespace-only interpolation */
+            const char *t = expr_start;
+            while (t < expr_end && (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n')) t++;
+            if (t >= expr_end) {
+                lex_error_at(L, interp_line, interp_col, 3,
+                             "place an expression inside ${...}, e.g. \"${value}\"",
+                             "Empty interpolation expression '${}' in string");
+                continue;
+            }
+
+            if (part_count > 0) {
+                token_array_push(arr, make_token(TOKEN_OPERATOR, "+", interp_line, interp_col));
+            }
+            token_array_push(arr, make_token(TOKEN_IDENTIFIER, "str", interp_line, interp_col));
+            token_array_push(arr, make_token(TOKEN_LPAREN, "(", interp_line, interp_col));
+
+            Lexer sub = {
+                .source        = L->source,
+                .ptr           = expr_start,
+                .end           = expr_end,
+                .line          = expr_line,
+                .column        = expr_col,
+                .error_count   = 0,
+                .skip_newlines = 1
+            };
+            lex_range(&sub, arr);
+            L->error_count += sub.error_count;
+
+            token_array_push(arr, make_token(TOKEN_RPAREN, ")", L->line, L->column > 1 ? L->column - 1 : 1));
+            part_count++;
+        }
     }
 
-    /* NOTE: Emit TOKEN_STRING_LITERAL, not TOKEN_STRING.
-       TOKEN_STRING is the "string" *type keyword* in the header. */
-    Token tok;
-    tok.type   = TOKEN_STRING_LITERAL;
-    tok.value  = process_escapes(start, raw_len, L);
-    tok.line   = start_line;
-    tok.column = start_col;
-    return tok;
+    if (!terminated) {
+        lex_error_at(L, start_line, start_col, 1,
+                     "add a closing '\"' to terminate this interpolated string",
+                     "Unterminated string starting at line %d, col %d",
+                     start_line, start_col);
+    }
+
+    if (part_count == 0) {
+        token_array_push(arr, make_token(TOKEN_STRING_LITERAL, "", start_line, start_col));
+    }
+    token_array_push(arr, make_token(TOKEN_RPAREN, ")", L->line, L->column > 1 ? L->column - 1 : 1));
 }
 
-/* ── Number Scanning ───────────────────────────────────────── */
+/* ── Number Scanning (supports '_' digit separators) ───────── */
+
+static int is_digit_in_base(char c, int base) {
+    unsigned char uc = (unsigned char)c;
+    if (base == 16) return isxdigit(uc);
+    if (base == 10) return isdigit(uc);
+    if (base == 8)  return (c >= '0' && c <= '7');
+    if (base == 2)  return (c == '0' || c == '1');
+    return 0;
+}
+
+/* Consume digits and valid single '_' separators in `base`, appending normalized
+   digits (without '_') into `buf`. Returns count of digits consumed. */
+static int scan_digits_sep(Lexer *L, int base, char *buf, size_t *len, size_t cap) {
+    int digits = 0;
+    int prev_sep = 0;
+    int sep_line = L->line;
+    int sep_col  = L->column;
+
+    while (peek(L)) {
+        char c = peek(L);
+        if (is_digit_in_base(c, base)) {
+            if (*len + 1 < cap) buf[(*len)++] = c;
+            advance(L);
+            digits++;
+            prev_sep = 0;
+        } else if (c == '_') {
+            if (digits == 0) {
+                lex_error_at(L, L->line, L->column, 1,
+                             "underscore separators may only appear between digits",
+                             "Invalid leading underscore in numeric literal");
+            } else if (prev_sep) {
+                lex_error_at(L, L->line, L->column, 1,
+                             "use a single '_' between digits, e.g. 1_000",
+                             "Consecutive underscores are not allowed in numeric literal");
+            }
+            sep_line = L->line;
+            sep_col  = L->column;
+            advance(L);
+            prev_sep = 1;
+        } else {
+            break;
+        }
+    }
+
+    if (prev_sep) {
+        lex_error_at(L, sep_line, sep_col, 1,
+                     "remove the trailing '_' from this numeric literal",
+                     "Trailing underscore is not allowed in numeric literal");
+    }
+    return digits;
+}
 
 static Token scan_number(Lexer *L) {
-    int start_col    = L->column;
+    int start_line    = L->line;
+    int start_col     = L->column;
     const char *start = L->ptr;
+    char norm[256];
+    size_t nlen = 0;
 
     /* Hex: 0x... */
     if (peek(L) == '0' && (peek_next(L) == 'x' || peek_next(L) == 'X')) {
-        advance(L); advance(L);       /* 0x */
-        if (!isxdigit((unsigned char)peek(L)))
+        norm[nlen++] = advance(L);
+        norm[nlen++] = advance(L);    /* 0x */
+        if (scan_digits_sep(L, 16, norm, &nlen, sizeof(norm)) == 0)
             lex_error(L, "Expected hex digits after '0x'");
-        while (isxdigit((unsigned char)peek(L)))
-            advance(L);
-        int len = (int)(L->ptr - start);
-        return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+        norm[nlen] = '\0';
+        return make_token_span(TOKEN_NUMBER, norm, (int)nlen, start_line, start_col);
     }
 
     /* Binary: 0b... */
     if (peek(L) == '0' && (peek_next(L) == 'b' || peek_next(L) == 'B')) {
-        advance(L); advance(L);       /* 0b */
-        if (peek(L) != '0' && peek(L) != '1')
+        norm[nlen++] = advance(L);
+        norm[nlen++] = advance(L);    /* 0b */
+        if (scan_digits_sep(L, 2, norm, &nlen, sizeof(norm)) == 0)
             lex_error(L, "Expected binary digits after '0b'");
-        while (peek(L) == '0' || peek(L) == '1')
-            advance(L);
         if (isdigit((unsigned char)peek(L)))
             lex_error(L, "Invalid digit in binary literal");
-        int len = (int)(L->ptr - start);
-        return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+        norm[nlen] = '\0';
+        return make_token_span(TOKEN_NUMBER, norm, (int)nlen, start_line, start_col);
     }
 
     /* Octal: 0o... */
     if (peek(L) == '0' && (peek_next(L) == 'o' || peek_next(L) == 'O')) {
-        advance(L); advance(L);       /* 0o */
-        if (peek(L) < '0' || peek(L) > '7')
+        norm[nlen++] = advance(L);
+        norm[nlen++] = advance(L);    /* 0o */
+        if (scan_digits_sep(L, 8, norm, &nlen, sizeof(norm)) == 0)
             lex_error(L, "Expected octal digits after '0o'");
-        while (peek(L) >= '0' && peek(L) <= '7')
-            advance(L);
         if (isdigit((unsigned char)peek(L)))
             lex_error(L, "Invalid digit in octal literal");
-        int len = (int)(L->ptr - start);
-        return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+        norm[nlen] = '\0';
+        return make_token_span(TOKEN_NUMBER, norm, (int)nlen, start_line, start_col);
     }
 
-    /* Decimal integer or float */
-    advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
-
-    /* Fractional part — but not ".." range operator */
-    if (peek(L) == '.' && peek_next(L) != '.') {
-        advance(L);                   /* consume '.' */
-        advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
+    /* Fast path for plain decimal integers/floats without '_' */
+    size_t fast_int = sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr));
+    const char *after_int = L->ptr + fast_int;
+    int needs_norm = (after_int < L->end && *after_int == '_');
+    if (!needs_norm && after_int < L->end && *after_int == '.' &&
+        !(after_int + 1 < L->end && after_int[1] == '.')) {
+        const char *fstart = after_int + 1;
+        size_t fast_frac = sub_asm_scan_digits(fstart, (size_t)(L->end - fstart));
+        if (fstart + fast_frac < L->end && fstart[fast_frac] == '_') needs_norm = 1;
+        else if (fstart + fast_frac < L->end && (fstart[fast_frac] == 'e' || fstart[fast_frac] == 'E')) {
+            const char *ep = fstart + fast_frac + 1;
+            if (ep < L->end && (*ep == '+' || *ep == '-')) ep++;
+            size_t fast_exp = sub_asm_scan_digits(ep, (size_t)(L->end - ep));
+            if (ep + fast_exp < L->end && ep[fast_exp] == '_') needs_norm = 1;
+        }
+    } else if (!needs_norm && after_int < L->end && (*after_int == 'e' || *after_int == 'E')) {
+        const char *ep = after_int + 1;
+        if (ep < L->end && (*ep == '+' || *ep == '-')) ep++;
+        size_t fast_exp = sub_asm_scan_digits(ep, (size_t)(L->end - ep));
+        if (ep + fast_exp < L->end && ep[fast_exp] == '_') needs_norm = 1;
     }
 
-    /* Scientific notation */
-    if (peek(L) == 'e' || peek(L) == 'E') {
-        advance(L);
-        if (peek(L) == '+' || peek(L) == '-')
+    if (!needs_norm) {
+        /* Original zero-copy fast path */
+        advance_n(L, fast_int);
+        if (peek(L) == '.' && peek_next(L) != '.') {
+            advance(L);               /* consume '.' */
+            advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
+        }
+        if (peek(L) == 'e' || peek(L) == 'E') {
             advance(L);
-        if (!isdigit((unsigned char)peek(L)))
-            lex_error(L, "Expected digit after exponent");
-        advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
+            if (peek(L) == '+' || peek(L) == '-')
+                advance(L);
+            if (!isdigit((unsigned char)peek(L)))
+                lex_error(L, "Expected digit after exponent");
+            advance_n(L, sub_asm_scan_digits(L->ptr, (size_t)(L->end - L->ptr)));
+        }
+        int len = (int)(L->ptr - start);
+        return make_token_span(TOKEN_NUMBER, start, len, start_line, start_col);
     }
 
-    int len = (int)(L->ptr - start);
-    return make_token_span(TOKEN_NUMBER, start, len, L->line, start_col);
+    /* Normalized path for numbers containing '_' digit separators */
+    scan_digits_sep(L, 10, norm, &nlen, sizeof(norm));
+
+    if (peek(L) == '.' && peek_next(L) != '.') {
+        if (nlen + 1 < sizeof(norm)) norm[nlen++] = advance(L);
+        else advance(L);
+        if (peek(L) == '_') {
+            lex_error_at(L, L->line, L->column, 1,
+                         "remove '_' directly after decimal point",
+                         "Underscore cannot appear adjacent to decimal point");
+        }
+        scan_digits_sep(L, 10, norm, &nlen, sizeof(norm));
+    }
+
+    if (peek(L) == 'e' || peek(L) == 'E') {
+        if (nlen + 1 < sizeof(norm)) norm[nlen++] = advance(L);
+        else advance(L);
+        if (peek(L) == '+' || peek(L) == '-') {
+            if (nlen + 1 < sizeof(norm)) norm[nlen++] = advance(L);
+            else advance(L);
+        }
+        if (scan_digits_sep(L, 10, norm, &nlen, sizeof(norm)) == 0)
+            lex_error(L, "Expected digit after exponent");
+    }
+
+    norm[nlen] = '\0';
+    return make_token_span(TOKEN_NUMBER, norm, (int)nlen, start_line, start_col);
 }
 
 /* ── Identifier / Keyword Scanning ─────────────────────────── */
@@ -687,6 +989,78 @@ static int is_operator_or_punct_start(char c) {
 
 /* ── Main Tokenizer ────────────────────────────────────────── */
 
+static void lex_range(Lexer *L, TokenArray *arr) {
+    while (peek(L)) {
+        /* Skip whitespace and comments first */
+        skip_whitespace_and_comments(L);
+        if (!peek(L)) break;
+
+        char c = peek(L);
+
+        /* ── Newlines ── */
+        if (c == '\n') {
+            if (!L->skip_newlines) {
+                token_array_push(arr,
+                    make_token(TOKEN_NEWLINE, NULL, L->line, L->column));
+            }
+            advance(L);
+            L->line++;
+            L->column = 1;
+            continue;
+        }
+
+        /* ── String literals (with ${expr} interpolation for double quotes) ── */
+        if (c == '"' || c == '\'' || c == '`') {
+            scan_string_tokens(L, arr);
+            continue;
+        }
+
+        /* ── Numbers ── */
+        if (isdigit((unsigned char)c)) {
+            token_array_push(arr, scan_number(L));
+            continue;
+        }
+
+        /* ── Leading-dot float: .5 ── */
+        if (c == '.' && isdigit((unsigned char)peek_next(L))) {
+            token_array_push(arr, scan_number(L));
+            continue;
+        }
+
+        /* ── #embed and #endembed ── */
+        if (c == '#' &&
+            (((size_t)(L->end - L->ptr) >= 6 && memcmp(L->ptr, "#embed", 6) == 0) ||
+             ((size_t)(L->end - L->ptr) >= 9 && memcmp(L->ptr, "#endembed", 9) == 0))) {
+            int start_col = L->column;
+            if ((size_t)(L->end - L->ptr) >= 6 && memcmp(L->ptr, "#embed", 6) == 0) {
+                for (int k = 0; k < 6; k++) advance(L);
+                token_array_push(arr, make_token(TOKEN_EMBED, "embed", L->line, start_col));
+            } else {
+                for (int k = 0; k < 9; k++) advance(L);
+                token_array_push(arr, make_token(TOKEN_ENDEMBED, "endembed", L->line, start_col));
+            }
+            continue;
+        }
+
+        /* ── Identifiers and keywords ── */
+        if (is_ident_start(c)) {
+            token_array_push(arr, scan_identifier(L));
+            continue;
+        }
+
+        /* ── Operators and punctuation ── */
+        if (is_operator_or_punct_start(c)) {
+            token_array_push(arr, scan_operator_or_punct(L));
+            continue;
+        }
+
+        /* ── Unknown character ── */
+        lex_error(L, "Unexpected character '%c' (0x%02X)",
+                  c, (unsigned char)c);
+        advance(L);
+    }
+}
+
 Token* lexer_tokenize(const char *source, int *token_count) {
     if (!source || !token_count) {
         if (token_count) *token_count = 0;
@@ -695,87 +1069,25 @@ Token* lexer_tokenize(const char *source, int *token_count) {
 
     size_t src_len = strlen(source);
     Lexer L = {
-        .source      = source,
-        .ptr         = source,
-        .end         = source + src_len,
-        .line        = 1,
-        .column      = 1,
-        .error_count = 0
+        .source        = source,
+        .ptr           = source,
+        .end           = source + src_len,
+        .line          = 1,
+        .column        = 1,
+        .error_count   = 0,
+        .skip_newlines = 0
     };
 
     TokenArray arr;
     token_array_init(&arr, src_len / 4 + 64);
 
-    while (peek(&L)) {
-        /* Skip whitespace and comments first */
-        skip_whitespace_and_comments(&L);
-        if (!peek(&L)) break;
-
-        char c = peek(&L);
-
-        /* ── Newlines ── */
-        if (c == '\n') {
-            token_array_push(&arr,
-                make_token(TOKEN_NEWLINE, NULL, L.line, L.column));
-            advance(&L);
-            L.line++;
-            L.column = 1;
-            continue;
-        }
-
-        /* ── String literals ── */
-        if (c == '"' || c == '\'' || c == '`') {
-            token_array_push(&arr, scan_string(&L));
-            continue;
-        }
-
-        /* ── Numbers ── */
-        if (isdigit((unsigned char)c)) {
-            token_array_push(&arr, scan_number(&L));
-            continue;
-        }
-
-        /* ── Leading-dot float: .5 ── */
-        if (c == '.' && isdigit((unsigned char)peek_next(&L))) {
-            token_array_push(&arr, scan_number(&L));
-            continue;
-        }
-
-        /* ── #embed and #endembed ── */
-        if (c == '#' && (strncmp(L.ptr, "#embed", 6) == 0 || strncmp(L.ptr, "#endembed", 9) == 0)) {
-            int start_col = L.column;
-            if (strncmp(L.ptr, "#embed", 6) == 0) {
-                for (int k = 0; k < 6; k++) advance(&L);
-                token_array_push(&arr, make_token(TOKEN_EMBED, "embed", L.line, start_col));
-            } else {
-                for (int k = 0; k < 9; k++) advance(&L);
-                token_array_push(&arr, make_token(TOKEN_ENDEMBED, "endembed", L.line, start_col));
-            }
-            continue;
-        }
-
-        /* ── Identifiers and keywords ── */
-        if (is_ident_start(c)) {
-            token_array_push(&arr, scan_identifier(&L));
-            continue;
-        }
-
-        /* ── Operators and punctuation ── */
-        if (is_operator_or_punct_start(c)) {
-            token_array_push(&arr, scan_operator_or_punct(&L));
-            continue;
-        }
-
-        /* ── Unknown character ── */
-        lex_error(&L, "Unexpected character '%c' (0x%02X)",
-                  c, (unsigned char)c);
-        advance(&L);
-    }
+    lex_range(&L, &arr);
 
     /* EOF sentinel */
     token_array_push(&arr, make_token(TOKEN_EOF, NULL, L.line, L.column));
 
     *token_count = arr.count;
+    g_lexer_last_error_count = L.error_count;
 
     if (L.error_count > 0)
         fprintf(stderr, "Lexer finished with %d error(s)\n", L.error_count);

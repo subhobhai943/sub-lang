@@ -488,9 +488,9 @@ static void asm_gen_expr(AsmCtx *C, ASTNode *node) {
                 else if (strcmp(node->value, "null") == 0 || strcmp(node->value, "nil") == 0)
                     asb_fmt(C->text, "    xor eax, eax\n");
                 else {
-                    char *endp = NULL;
-                    long long v = strtoll(node->value, &endp, 0);
-                    if (endp && *endp == '\0')
+                    bool is_f = false;
+                    long long v = 0;
+                    if (sub_classify_number_literal(node->value, &is_f, &v) && !is_f)
                         asb_fmt(C->text, "    movabs rax, %lld\n", v);
                     else
                         asb_fmt(C->text, "    mov rax, %s\n", node->value);

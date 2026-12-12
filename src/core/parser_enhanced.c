@@ -157,17 +157,31 @@ static void parser_error(ParserState *state, const char *fmt, ...) {
     state->had_error = 1;
     Token *tok = current_token(state);
 
-    fprintf(stderr, "[line %d, col %d] Parse error", tok ? tok->line : 0, tok ? tok->column : 0);
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    int line = tok ? tok->line : 0;
+    int col  = tok ? tok->column : 0;
+    fprintf(stderr, "[line %d, col %d] Parse error", line, col);
     if (tok && tok->value) {
         fprintf(stderr, " near '%s'", tok->value);
     }
-    fprintf(stderr, ": ");
+    fprintf(stderr, ": %s\n", msg);
 
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
-    va_end(args);
-    fprintf(stderr, "\n");
+    const char *help = NULL;
+    if (tok && tok->type == TOKEN_EOF) {
+        if (strstr(msg, "'}'")) help = "check for an unclosed '{' block above";
+        else if (strstr(msg, "')'")) help = "check for an unclosed '(' parenthesis above";
+        else if (strstr(msg, "']'")) help = "check for an unclosed '[' bracket above";
+    } else if (tok && tok->value && strcmp(tok->value, "=") == 0 && strstr(msg, "Expected")) {
+        help = "use '==' for equality comparison, or '=' only in assignments";
+    }
+
+    int span = (tok && tok->value && tok->value[0]) ? (int)strlen(tok->value) : 1;
+    diag_print_snippet(line, col, span, help);
 
     if (!state->panic_mode) {
         state->panic_mode = 1;
@@ -1831,10 +1845,15 @@ static ASTNode* parse_import(ParserState *state) {
         return NULL;
     }
 
+    const char *saved_diag_file = diag_get_filename();
+    const char *saved_diag_src  = diag_get_source();
+    diag_set_source(path, src);
+
     int ntok = 0;
     Token *toks = lexer_tokenize(src, &ntok);
-    free(src);
     if (!toks) {
+        diag_set_source(saved_diag_file, saved_diag_src);
+        free(src);
         parser_error(state, "module '%s' could not be tokenized", module_name);
         free(path);
         return NULL;
@@ -1851,7 +1870,9 @@ static ASTNode* parse_import(ParserState *state) {
 
     module_pop();
     module_set_source(saved);
+    diag_set_source(saved_diag_file, saved_diag_src);
     free(saved);
+    free(src);
     lexer_free_tokens(toks, ntok);
     free(path);
 
