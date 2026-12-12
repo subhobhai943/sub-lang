@@ -87,6 +87,41 @@ char* read_file(const char *filename) {
     return content;
 }
 
+// Utility: Read all text from stdin (for `sub --check --stdin`)
+static char* read_stdin_all(void) {
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = (char*)malloc(cap);
+    if (!buf) {
+        fprintf(stderr, "Error: Out of memory reading stdin\n");
+        return NULL;
+    }
+    const size_t max_bytes = 16 * 1024 * 1024;
+    size_t n;
+    char chunk[4096];
+    while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0) {
+        if (len + n + 1 > max_bytes) {
+            fprintf(stderr, "Error: Input exceeds maximum size\n");
+            free(buf);
+            return NULL;
+        }
+        while (len + n + 1 > cap) {
+            cap *= 2;
+            char *nb = (char*)realloc(buf, cap);
+            if (!nb) {
+                fprintf(stderr, "Error: Out of memory reading stdin\n");
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        memcpy(buf + len, chunk, n);
+        len += n;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
 // Utility: Write file contents
 void write_file(const char *filename, const char *content) {
     FILE *file = fopen(filename, "w");
@@ -264,7 +299,8 @@ static void print_help(const char *prog) {
     printf("  %s hello.sb js                 # Transpile to JavaScript (hello.js)\n", prog);
     printf("  %s install -g python:torch     # Globally install PyTorch via uv/pip for `import \"python:torch\"`\n", prog);
     printf("  %s install -g sb:./mylib.sb    # Globally install a SUB module for `import \"mylib\"`\n", prog);
-    printf("  %s hello.sb --help             # Show this help message\n\n", prog);
+    printf("  %s --check hello.sb             # Syntax & semantic check only (no output file)\n", prog);
+  printf("  %s hello.sb --help             # Show this help message\n\n", prog);
 }
 
 typedef enum {
@@ -409,6 +445,11 @@ static int parse_pkg_command(int argc, char *argv[], int start_idx, PkgOp op) {
 
 static int is_quiet_machine_cmd(int argc, char *argv[]) {
     if (argc < 2) return 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            return 1;
+        }
+    }
     if (strcmp(argv[1], "packages") == 0 || strcmp(argv[1], "pkgs") == 0 ||
         strcmp(argv[1], "install") == 0) {
         for (int i = 2; i < argc; i++) {
@@ -420,6 +461,56 @@ static int is_quiet_machine_cmd(int argc, char *argv[]) {
         }
     }
     return 0;
+}
+
+static int run_check_command(int argc, char *argv[]) {
+    int use_stdin = 0;
+    const char *input_file = NULL;
+    const char *virtual_filename = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            continue;
+        } else if (strcmp(argv[i], "--stdin") == 0) {
+            use_stdin = 1;
+        } else if (strcmp(argv[i], "--filename") == 0 && i + 1 < argc) {
+            virtual_filename = argv[++i];
+        } else if (argv[i][0] != '-') {
+            input_file = argv[i];
+        }
+    }
+
+    char *source = NULL;
+    const char *source_path = virtual_filename ? virtual_filename : input_file;
+    if (use_stdin) {
+        source = read_stdin_all();
+    } else if (input_file) {
+        source = read_file(input_file);
+    } else {
+        fprintf(stderr, "Usage: %s --check <input.sb> | --check --stdin [--filename <path>]\n", argv[0]);
+        return 1;
+    }
+    if (!source) return 1;
+
+    int token_count = 0;
+    Token *tokens = lexer_tokenize(source, &token_count);
+    module_reset();
+    if (source_path) {
+        module_set_source(source_path);
+    }
+    ASTNode *ast = parser_parse(tokens, token_count);
+    module_set_source(NULL);
+    if (!ast) {
+        free(source);
+        lexer_free_tokens(tokens, token_count);
+        return 1;
+    }
+
+    int sem_ok = semantic_analyze(ast);
+    free(source);
+    lexer_free_tokens(tokens, token_count);
+    parser_free_ast(ast);
+    return sem_ok ? 0 : 1;
 }
 
 // Main function
@@ -445,6 +536,13 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         print_help(argv[0]);
         return 1;
+    }
+
+    // Fast, quiet syntax & semantic check for LSP / editors (no codegen or output file)
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            return run_check_command(argc, argv);
+        }
     }
 
     // Global & local polyglot package manager:

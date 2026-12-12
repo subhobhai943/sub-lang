@@ -1,8 +1,8 @@
 {
   "name": "sub-language-support",
   "displayName": "SUB Language Support",
-  "description": "Rich VS Code language support for SUB: syntax highlighting, IntelliSense, hover docs, signature help, diagnostics, formatting, native cross-compilation, and multi-language transpilation.",
-  "version": "1.2.0",
+  "description": "Official VS Code extension & LSP 3.17 Language Server (sub-lsp) for SUB: IntelliSense, hover docs, signature help, go-to-definition, references, rename, semantic tokens, inlay hints, live compiler diagnostics, quick fixes, formatting, and native cross-compilation.",
+  "version": "1.3.0",
   "publisher": "gurvex6811",
   "icon": "images/icon.png",
   "repository": {
@@ -22,6 +22,8 @@
     "sub",
     "sublang",
     "sub-lang",
+    "lsp",
+    "language-server",
     "multi-language",
     "compiler",
     "transpiler",
@@ -32,6 +34,9 @@
     "onLanguage:sub"
   ],
   "main": "./extension.js",
+  "bin": {
+    "sub-lsp": "./server/sub-lsp.js"
+  },
   "contributes": {
     "languages": [
       {
@@ -101,6 +106,11 @@
       {
         "command": "sub.checkFile",
         "title": "Check File Diagnostics",
+        "category": "SUB"
+      },
+      {
+        "command": "sub.restartLsp",
+        "title": "Restart SUB Language Server (LSP)",
         "category": "SUB"
       }
     ],
@@ -181,6 +191,16 @@
           "default": "",
           "description": "Custom path to the `subi` interpreter executable."
         },
+        "sub.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in SUB Language Server (sub-lsp) for IntelliSense, diagnostics, navigation, and refactoring."
+        },
+        "sub.lsp.path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to a standalone `sub-lsp` executable (uses the bundled LSP server when empty)."
+        },
         "sub.diagnostics.enable": {
           "type": "boolean",
           "default": true,
@@ -196,6 +216,11 @@
           "default": 4,
           "description": "Number of spaces per indentation level when formatting SUB files."
         },
+        "sub.inlayHints.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show parameter name inlay hints at multi-argument function call sites."
+        },
         "sub.transpile.openOutput": {
           "type": "boolean",
           "default": true,
@@ -206,6 +231,7 @@
   },
   "scripts": {
     "test": "node --test test/extension.test.js",
+    "lsp": "node server/sub-lsp.js --stdio",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {

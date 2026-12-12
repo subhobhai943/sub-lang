@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Standalone launcher for the SUB Language Server (LSP 3.17)
+# Works with Neovim, Helix, Zed, Emacs, Sublime Text, Vim, and VS Code.
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+exec node "$DIR/.vscode-extension/server/sub-lsp.js" "$@"
