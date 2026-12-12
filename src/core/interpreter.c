@@ -6605,6 +6605,7 @@ static char *net_http_request(const char *method, const char *url,
     /* port into a sockaddr */
     struct sockaddr_storage ss;
     memcpy(&ss, res->ai_addr, res->ai_addrlen);
+    socklen_t addrlen = res->ai_addrlen;
     if (ss.ss_family == AF_INET)
         ((struct sockaddr_in*)&ss)->sin_port = htons((uint16_t)u.port);
     else
@@ -6614,7 +6615,7 @@ static char *net_http_request(const char *method, const char *url,
     freeaddrinfo(res);
     if (fd < 0) { runtime_error("net_fetch: cannot create socket"); return NULL; }
 
-    if (connect(fd, (struct sockaddr*)&ss, sizeof ss) != 0) {
+    if (connect(fd, (struct sockaddr*)&ss, addrlen) != 0) {
         close(fd);
         runtime_error("net_fetch: cannot connect to %s:%d", u.host, u.port);
         return NULL;
