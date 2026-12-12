@@ -51,7 +51,8 @@ def compile_sub(sb_path, out_path, mode):
         env["PATH"] = "/nonexistent"
     elif mode == "via-c":
         cmd.append("--via-c")
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=30)
     return r.returncode, r.stdout + r.stderr
 
 
