@@ -127,7 +127,8 @@ println("TCP_DONE:" + str(w2) + ":" + str(w3))
         open(sb_path, "w").write(sb_code)
 
         if mode == "subi":
-            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
         else:
             exe = os.path.join(td, "tcp_bin")
             rc, out = compile_sub(sb_path, exe, mode)
@@ -135,7 +136,8 @@ println("TCP_DONE:" + str(w2) + ":" + str(w3))
                 py_stop.set()
                 fail(f"tcp compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
 
         try:
             deadline = time.time() + 10
@@ -249,14 +251,16 @@ println("HTTP_EXIT:" + str(dt >= 0))
         open(sb_path, "w").write(sb_code)
 
         if mode == "subi":
-            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
         else:
             exe = os.path.join(td, "http_bin")
             rc, out = compile_sub(sb_path, exe, mode)
             if rc != 0:
                 fail(f"http compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
 
         try:
             deadline = time.time() + 10
@@ -419,7 +423,8 @@ FFI_EXPORT double add_d(double a, double b) { return a + b; }
         else:
             cc_flags = ["-shared", "-fPIC"]
         r = subprocess.run([cc, *cc_flags, c_src, "-o", so_path],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         if r.returncode != 0:
             fail("compile testffi shared lib", r.stderr)
             return
@@ -483,7 +488,8 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
 
         for label, sb, exp in [("ffi_proc", proc_sb, expected_proc), ("ffi_decl", decl_sb, expected_decl)]:
             # subi
-            ri = subprocess.run([SUBI, sb], capture_output=True, text=True, timeout=15)
+            ri = subprocess.run([SUBI, sb], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=15)
             if ri.returncode == 0 and ri.stdout.strip().endswith(exp):
                 ok(f"subi: {label}")
             else:
@@ -495,7 +501,8 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
             if rc1 != 0:
                 fail(f"subc auto compile: {label}", out1)
             else:
-                rr1 = subprocess.run([exe1 + EXE_EXT], capture_output=True, text=True, timeout=15)
+                rr1 = subprocess.run([exe1 + EXE_EXT], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=15)
                 if rr1.returncode == 0 and rr1.stdout.strip().endswith(exp):
                     ok(f"subc auto: {label}")
                 else:
@@ -507,7 +514,8 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
             if rc2 != 0:
                 fail(f"subc via-c compile: {label}", out2)
             else:
-                rr2 = subprocess.run([exe2 + EXE_EXT], capture_output=True, text=True, timeout=15)
+                rr2 = subprocess.run([exe2 + EXE_EXT], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=15)
                 if rr2.returncode == 0 and rr2.stdout.strip().endswith(exp):
                     ok(f"subc via-c: {label}")
                 else:
@@ -518,7 +526,8 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
         env_bare = os.environ.copy()
         env_bare["PATH"] = "/nonexistent"
         rn = subprocess.run([SUBC, decl_sb, "--target", "x86_64-linux", "-o", exe_n],
-                            env=env_bare, capture_output=True, text=True, timeout=30)
+                            env=env_bare, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=30)
         rcn, outn = rn.returncode, rn.stdout + rn.stderr
         if rcn != 0 and "dynamic linking" in outn:
             ok("subc --native rejects FFI clearly")
@@ -582,14 +591,16 @@ println(str(add64(3, 4)) + "|" + str(magic42()) + "|" + str(add_d(2, 3)) + "|" +
         exp_edge = "7|42|5|5||42|false|true|hi,gen|42|v=7|4|ABC|true|false|true|true|true|true"
         for mode in ("subi", "auto", "via-c"):
             if mode == "subi":
-                r = subprocess.run([SUBI, edge_sb], capture_output=True, text=True, timeout=15)
+                r = subprocess.run([SUBI, edge_sb], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=15)
                 rc, out = r.returncode, r.stdout + r.stderr
                 stdout = r.stdout
             else:
                 exe = os.path.join(td, f"ffi_edge_{mode}")
                 rc, out = compile_sub(edge_sb, exe, mode)
                 if rc == 0:
-                    r = subprocess.run([exe + EXE_EXT], capture_output=True, text=True, timeout=15)
+                    r = subprocess.run([exe + EXE_EXT], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=15)
                     rc, out, stdout = r.returncode, r.stdout + r.stderr, r.stdout
                 else:
                     stdout = ""
@@ -688,14 +699,16 @@ println("EDGE_DONE")
         open(sb_path, "w").write(sb_code)
 
         if mode == "subi":
-            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
         else:
             exe = os.path.join(td, "edge_bin")
             rc, out = compile_sub(sb_path, exe, mode)
             if rc != 0:
                 fail(f"edge compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
 
         try:
             deadline = time.time() + 10
