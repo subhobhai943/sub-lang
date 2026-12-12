@@ -67,37 +67,25 @@ test_output/
 output.*
 output_*
 
-# Generated transpiled files (allow in examples/tests)
-*.py
+# Generated transpiled scratch outputs
+# Avoid blanket *.c / *.js / *.py / *.css / *.html rules here because this repo
+# contains first-party C (src/), JS (.vscode-extension/, web/), Python (tests/,
+# installer/, examples/), and HTML/CSS (web/, installer/) source files, and some
+# gitignore matchers do not honor ! negations or leading-slash anchors.
 test_hello.c
-!.github/scripts/opencode.py
-*.js
-*.css
-*.html
+output.c
+output.go
+output.rs
+output.py
+output.js
+output.css
+output.html
 *.rb
 *.java
 *.cpp
 *.kt
 *.swift
-# Anchored to the repo root: transpiler output lands beside the .sb file, but
-# a bare *.c / *.go / *.rs would also swallow the compiler's own sources in src/.
-/*.c
-/*.go
-output.rs
 test_*.rs
-!tests/*.py
-!tests/bootstrap/*.py
-!examples/*.py
-
-# installer/ is hand-written packaging source, not transpiler output. The
-# blanket extension rules above are aimed at the files `sub` drops beside a
-# .sb, and they were quietly swallowing the asset generator and the macOS
-# installer's welcome and summary pages -- `git add` reports nothing when it
-# skips an ignored file, so they simply were not in the repository.
-!installer/**/*.py
-!installer/**/*.html
-!examples/*.js
-!examples/*.sb
 
 # CMake
 CMakeCache.txt
@@ -125,14 +113,8 @@ test_*.ts
 # compiled output of calculator.sb
 cal
 
-# The website is hand-written source, not transpiler output. This negation
-# must come after the blanket *.html / *.css / *.js rules above so that
-# git's last-match-wins evaluation lets web/ through.
-!web/**
-
 # Local preview dev server (never commit)
-/package.json
-/bun.lock
-/tools/dev-server.mjs
+bun.lock
+dev-server.mjs
 *.mjs
 
