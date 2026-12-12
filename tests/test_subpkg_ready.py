@@ -54,7 +54,8 @@ def run_subi(code, workdir, extra_args=None, run_cwd=None):
     with open(src, "w", encoding="utf-8") as f:
         f.write(code)
     cmd = [SUBI, src] + (extra_args or [])
-    return subprocess.run(cmd, cwd=run_cwd or ROOT, capture_output=True, text=True, timeout=30)
+    return subprocess.run(cmd, cwd=run_cwd or ROOT, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
 
 
 def compile_and_run_subc(code, workdir, bin_name="test_bin", extra_args=None, run_cwd=None):
@@ -63,10 +64,13 @@ def compile_and_run_subc(code, workdir, bin_name="test_bin", extra_args=None, ru
     out_bin = out_base + EXE_EXT
     with open(src, "w", encoding="utf-8") as f:
         f.write(code)
-    comp = subprocess.run([SUBC, src, "-o", out_base], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    comp = subprocess.run([SUBC, src, "-o", out_base], cwd=ROOT, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=60)
     if comp.returncode != 0:
         return comp, None
-    run = subprocess.run([out_bin] + (extra_args or []), cwd=run_cwd or ROOT, capture_output=True, text=True, timeout=30)
+    run = subprocess.run([out_bin] + (extra_args or []), cwd=run_cwd or ROOT,
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=30)
     return comp, run
 
 
@@ -263,7 +267,8 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
         f.write('import "json"\nlet items = json_parse_array("[1]")\nprintln(len(items))\n')
     native = subprocess.run(
         [SUBC, native_src, "--target", "aarch64-linux", "-o", native_bin],
-        cwd=ROOT, capture_output=True, text=True, timeout=60)
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=60)
     native_output = native.stdout + native.stderr
     check(native.returncode != 0 and "JSON stdlib requires dynamic typing" in native_output,
           "AArch64 native backend declines dynamically typed JSON stdlib",
@@ -281,7 +286,8 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
     json_src = os.path.join(workdir, "test_json.sb")
     a64 = subprocess.run(
         [SUBC, json_src, "--target", "aarch64-linux", "-o", os.path.join(workdir, "test_json_a64")],
-        cwd=ROOT, capture_output=True, text=True, timeout=30
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30
     )
     check(a64.returncode != 0 and "C backend" in (a64.stdout + a64.stderr),
           "subc --target aarch64-linux declines json stdlib so auto mode falls back to C backend",
