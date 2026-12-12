@@ -98,6 +98,10 @@ int sub_net_tcp_port(int fd);
 int sub_os_exec_argv(char *const *argv, int argc, int *code_out,
                      char **out_buf, char **err_buf);
 
+/* Cross-platform millisecond epoch clock (GetSystemTimeAsFileTime on Windows,
+ * clock_gettime(CLOCK_REALTIME) on POSIX). */
+long long sub_os_time_ms(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -93,21 +93,36 @@ _TS_SPEC = (
               run=["node", "--experimental-strip-types", "{src}"])
 )
 
+_CC = (
+    os.environ.get("CC")
+    or shutil.which("gcc")
+    or shutil.which("cc")
+    or shutil.which("clang")
+    or "cc"
+)
+_CXX = (
+    os.environ.get("CXX")
+    or shutil.which("g++")
+    or shutil.which("c++")
+    or shutil.which("clang++")
+    or "c++"
+)
+
 TARGETS = {
     NATIVE:       dict(ext=None,    need=None,      build=[], run=[]),
-    NATIVE_C:     dict(ext=None,    need="gcc",     build=[], run=[]),
+    NATIVE_C:     dict(ext=None,    need=_CC,       build=[], run=[]),
     "python":     dict(ext="py",    need="python3", build=[], run=["python3", "{src}"]),
     "javascript": dict(ext="js",    need="node",    build=[], run=["node", "{src}"]),
     "typescript": _TS_SPEC,
     "ruby":       dict(ext="rb",    need="ruby",    build=[], run=["ruby", "{src}"]),
-    "c":          dict(ext="c",     need="gcc",
-                       build=[["gcc", "-o", "{exe}", "{src}", "-lm"]],
+    "c":          dict(ext="c",     need=_CC,
+                       build=[[_CC, "-o", "{exe}", "{src}", "-lm"]],
                        run=["{exe}"]),
-    "cpp":        dict(ext="cpp",   need="g++",
-                       build=[["g++", "-std=c++17", "-o", "{exe}", "{src}"]],
+    "cpp":        dict(ext="cpp",   need=_CXX,
+                       build=[[_CXX, "-std=c++17", "-o", "{exe}", "{src}"]],
                        run=["{exe}"]),
-    "assembly":   dict(ext="s",     need=("gcc" if _is_x64_linux() else "__x64_linux_only__"),
-                       build=[["gcc", "-o", "{exe}", "{src}", "-lm"]],
+    "assembly":   dict(ext="s",     need=(_CC if _is_x64_linux() else "__x64_linux_only__"),
+                       build=[[_CC, "-o", "{exe}", "{src}", "-lm"]],
                        run=["{exe}"]),
     "rust":       dict(ext="rs",    need="rustc",
                        build=[["rustc", "-A", "warnings", "-o", "{exe}", "{src}"]],

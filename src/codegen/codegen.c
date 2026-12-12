@@ -3178,16 +3178,18 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "#include <winsock2.h>\n#include <ws2tcpip.h>\n#include <windows.h>\n");
         sb_append(sb, "#ifndef strcasecmp\n#define strcasecmp _stricmp\n#endif\n");
         sb_append(sb, "#ifndef strncasecmp\n#define strncasecmp _strnicmp\n#endif\n");
+        sb_append(sb, "#define SUB_SOCK(fd) ((SOCKET)(intptr_t)(fd))\n");
         sb_append(sb, "static int sub_wsa_init(void) { static int d = 0; if (!d) { WSADATA w; if (WSAStartup(MAKEWORD(2,2), &w) != 0) return 0; d = 1; } return 1; }\n");
-        sb_append(sb, "static inline int sub_sock_close(int fd) { return closesocket((SOCKET)(intptr_t)fd); }\n");
+        sb_append(sb, "static inline int sub_sock_close(int fd) { return closesocket(SUB_SOCK(fd)); }\n");
         sb_append(sb, "static inline long long sub_sock_send(int fd, const void *b, size_t n, int fl) {\n");
         sb_append(sb, "    int chunk = n > 0x7fffffffULL ? 0x7fffffff : (int)n;\n");
-        sb_append(sb, "    return (long long)send((SOCKET)(intptr_t)fd, (const char*)b, chunk, fl);\n}\n");
+        sb_append(sb, "    return (long long)send(SUB_SOCK(fd), (const char*)b, chunk, fl);\n}\n");
         sb_append(sb, "static inline long long sub_sock_recv(int fd, void *b, size_t n) {\n");
         sb_append(sb, "    int chunk = n > 0x7fffffffULL ? 0x7fffffff : (int)n;\n");
-        sb_append(sb, "    return (long long)recv((SOCKET)(intptr_t)fd, (char*)b, chunk, 0);\n}\n");
+        sb_append(sb, "    return (long long)recv(SUB_SOCK(fd), (char*)b, chunk, 0);\n}\n");
         sb_append(sb, "#define sub_sock_intr() (0)\n");
         sb_append(sb, "#else\n");
+        sb_append(sb, "#define SUB_SOCK(fd) (fd)\n");
         sb_append(sb, "static inline int sub_wsa_init(void) { return 1; }\n");
         sb_append(sb, "#define sub_sock_close(fd) close(fd)\n");
         sb_append(sb, "#define sub_sock_send(fd, b, n, fl) ((long long)send((fd), (b), (n), (fl)))\n");
@@ -3645,7 +3647,9 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    char *tmp = sub_strdup(path); size_t n = strlen(tmp);\n");
         sb_append(sb, "    while (n > 1 && (tmp[n-1] == '/' || tmp[n-1] == '\\\\')) tmp[--n] = 0;\n");
         sb_append(sb, "    for (char *p = tmp + 1; *p; p++) {\n");
-        sb_append(sb, "        if (*p != '/' && *p != '\\\\') continue;\n        char sv = *p; *p = 0;\n");
+        sb_append(sb, "        if (*p != '/' && *p != '\\\\') continue;\n");
+        sb_append(sb, "#ifdef _WIN32\n        if (p == tmp + 2 && tmp[1] == ':') continue;\n#endif\n");
+        sb_append(sb, "        char sv = *p; *p = 0;\n");
         sb_append(sb, "#ifdef _WIN32\n        if (tmp[0] && _mkdir(tmp) != 0 && errno != EEXIST) { *p = sv; free(tmp); sub_die(\"mkdir failed\"); }\n");
         sb_append(sb, "#else\n        if (tmp[0] && mkdir(tmp, 0777) != 0 && errno != EEXIST) { *p = sv; free(tmp); sub_die(\"mkdir failed\"); }\n#endif\n");
         sb_append(sb, "        *p = sv;\n    }\n");
@@ -3863,7 +3867,7 @@ static char* generate_c_code(ASTNode *ast) {
     if (uses_net) {
         sb_append(sb, "#ifndef _WIN32\n");
         sb_append(sb, "#include <sys/types.h>\n#include <sys/socket.h>\n");
-        sb_append(sb, "#include <netdb.h>\n#include <arpa/inet.h>\n");
+        sb_append(sb, "#include <netinet/in.h>\n#include <netdb.h>\n#include <arpa/inet.h>\n");
         if (!uses_sys && !uses_exec) sb_append(sb, "extern int close(int);\n");
         sb_append(sb, "#endif\n");
         sb_append(sb, "static char* sub_net_request(const char* method, const char* url, const char* body) {\n");
@@ -3893,7 +3897,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    else ((struct sockaddr_in6*)&ss)->sin6_port = htons((uint16_t)port);\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s = socket(res->ai_family, SOCK_STREAM, 0); freeaddrinfo(res);\n    if (_s == INVALID_SOCKET) sub_die(\"net_fetch: cannot create socket\");\n    int fd = (int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd = socket(res->ai_family, SOCK_STREAM, 0); freeaddrinfo(res);\n    if (fd < 0) sub_die(\"net_fetch: cannot create socket\");\n#endif\n");
-        sb_append(sb, "    if (connect(fd, (struct sockaddr*)&ss, ss_len) != 0) { sub_sock_close(fd); sub_die(\"net_fetch: cannot connect\"); }\n");
+        sb_append(sb, "    if (connect(SUB_SOCK(fd), (struct sockaddr*)&ss, (int)ss_len) != 0) { sub_sock_close(fd); sub_die(\"net_fetch: cannot connect\"); }\n");
         sb_append(sb, "    char req[4096]; int n = snprintf(req, sizeof req,\n");
         sb_append(sb, "        \"%%s %%s HTTP/1.1\\r\\nHost: %%s\\r\\nConnection: close\\r\\nUser-Agent: SUB-lang/1.0\\r\\n\",\n");
         sb_append(sb, "        method, path, host);\n");
@@ -3959,7 +3963,10 @@ static char* generate_c_code(ASTNode *ast) {
     if (uses_time) {
         sb_append(sb, "#include <time.h>\n");
         sb_append(sb, "#ifdef _WIN32\n");
-        sb_append(sb, "static inline long long sub_time_ms(void) { return (long long)time(NULL) * 1000LL; }\n");
+        sb_append(sb, "static inline long long sub_time_ms(void) {\n");
+        sb_append(sb, "    FILETIME ft; ULARGE_INTEGER ul; GetSystemTimeAsFileTime(&ft);\n");
+        sb_append(sb, "    ul.LowPart = ft.dwLowDateTime; ul.HighPart = ft.dwHighDateTime;\n");
+        sb_append(sb, "    return (long long)((ul.QuadPart - 116444736000000000ULL) / 10000ULL);\n}\n");
         sb_append(sb, "static inline void sub_sleep_ms(long long ms) { if (ms > 0) Sleep((DWORD)ms); }\n");
         sb_append(sb, "#else\n");
         sb_append(sb, "static inline long long sub_time_ms(void) {\n");
@@ -3998,12 +4005,13 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    if (sub_resolve_ipv4(host, port, &sa, 1) != 0) return -1;\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s = socket(AF_INET, SOCK_STREAM, 0); if (_s == INVALID_SOCKET) return -1; int fd = (int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1;\n#endif\n");
-        sb_append(sb, "    int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof yes);\n");
-        sb_append(sb, "    if (bind(fd, (struct sockaddr*)&sa, sizeof sa) != 0) { sub_sock_close(fd); return -1; }\n");
-        sb_append(sb, "    if (listen(fd, 128) != 0) { sub_sock_close(fd); return -1; }\n    return (long long)fd;\n}\n");
+        sb_append(sb, "#ifdef _WIN32\n#ifdef SO_EXCLUSIVEADDRUSE\n    { int yes = 1; setsockopt(SUB_SOCK(fd), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, (int)sizeof yes); }\n#endif\n");
+        sb_append(sb, "#else\n    { int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof yes); }\n#endif\n");
+        sb_append(sb, "    if (bind(SUB_SOCK(fd), (struct sockaddr*)&sa, (int)sizeof sa) != 0) { sub_sock_close(fd); return -1; }\n");
+        sb_append(sb, "    if (listen(SUB_SOCK(fd), 128) != 0) { sub_sock_close(fd); return -1; }\n    return (long long)fd;\n}\n");
         sb_append(sb, "static long long sub_tcp_accept(int sfd) {\n");
         sb_append(sb, "    if (sfd < 0) return -1;\n");
-        sb_append(sb, "#ifdef _WIN32\n    SOCKET c = accept((SOCKET)(intptr_t)sfd, NULL, NULL); return (c == INVALID_SOCKET) ? -1 : (long long)(intptr_t)c;\n");
+        sb_append(sb, "#ifdef _WIN32\n    SOCKET c = accept(SUB_SOCK(sfd), NULL, NULL); return (c == INVALID_SOCKET) ? -1 : (long long)(intptr_t)c;\n");
         sb_append(sb, "#else\n    for (;;) { int c = accept(sfd, NULL, NULL); if (c >= 0) return (long long)c; if (errno == EINTR) continue; return -1; }\n#endif\n}\n");
         sb_append(sb, "static long long sub_tcp_connect(const char* host, int port) {\n");
         sb_append(sb, "    if (port <= 0 || port > 65535 || !sub_wsa_init()) return -1;\n");
@@ -4011,7 +4019,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    if (sub_resolve_ipv4(host, port, &sa, 0) != 0) return -1;\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s = socket(AF_INET, SOCK_STREAM, 0); if (_s == INVALID_SOCKET) return -1; int fd = (int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1;\n#endif\n");
-        sb_append(sb, "    for (;;) { if (connect(fd, (struct sockaddr*)&sa, sizeof sa) == 0) return (long long)fd; if (sub_sock_intr()) continue; sub_sock_close(fd); return -1; }\n}\n");
+        sb_append(sb, "    for (;;) { if (connect(SUB_SOCK(fd), (struct sockaddr*)&sa, (int)sizeof sa) == 0) return (long long)fd; if (sub_sock_intr()) continue; sub_sock_close(fd); return -1; }\n}\n");
         sb_append(sb, "static char* sub_tcp_read(int fd, long long max_bytes) {\n");
         sb_append(sb, "    if (fd < 0 || max_bytes <= 0) return sub_strdup(\"\");\n");
         sb_append(sb, "    if (max_bytes > 16 * 1024 * 1024) max_bytes = 16 * 1024 * 1024;\n");
@@ -4029,12 +4037,12 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "static inline int sub_tcp_close(int fd) { return (fd >= 0 && sub_sock_close(fd) == 0) ? 1 : 0; }\n");
         sb_append(sb, "static char* sub_tcp_peer(int fd) {\n");
         sb_append(sb, "    if (fd < 0) return sub_strdup(\"\"); struct sockaddr_in sa; socklen_t al = sizeof sa;\n");
-        sb_append(sb, "    if (getpeername(fd, (struct sockaddr*)&sa, &al) != 0) return sub_strdup(\"\");\n");
+        sb_append(sb, "    if (getpeername(SUB_SOCK(fd), (struct sockaddr*)&sa, &al) != 0) return sub_strdup(\"\");\n");
         sb_append(sb, "    char ip[64] = \"\"; if (!inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip)) return sub_strdup(\"\");\n");
         sb_append(sb, "    char out[96]; snprintf(out, sizeof out, \"%%s:%%d\", ip, (int)ntohs(sa.sin_port)); return sub_strdup(out);\n}\n");
         sb_append(sb, "static long long sub_tcp_port(int fd) {\n");
         sb_append(sb, "    if (fd < 0) return -1; struct sockaddr_in sa; socklen_t al = sizeof sa;\n");
-        sb_append(sb, "    if (getsockname(fd, (struct sockaddr*)&sa, &al) != 0) return -1;\n    return (long long)ntohs(sa.sin_port);\n}\n");
+        sb_append(sb, "    if (getsockname(SUB_SOCK(fd), (struct sockaddr*)&sa, &al) != 0) return -1;\n    return (long long)ntohs(sa.sin_port);\n}\n");
         sb_append(sb, "static const char* sub_http_reason(int st) {\n");
         sb_append(sb, "    switch (st) { case 200: return \"OK\"; case 201: return \"Created\"; case 204: return \"No Content\";\n");
         sb_append(sb, "    case 301: return \"Moved Permanently\"; case 302: return \"Found\"; case 400: return \"Bad Request\";\n");
@@ -4194,7 +4202,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    const char* env_ca = getenv(\"SSL_CERT_FILE\"); if (!env_ca || !*env_ca) env_ca = getenv(\"CURL_CA_BUNDLE\");\n");
         sb_append(sb, "    if (env_ca && *env_ca && g_ssl.load_ca(ctx, env_ca, NULL) == 1) return;\n");
         sb_append(sb, "#ifdef _WIN32\n");
-        sb_append(sb, "    static const char* cas[] = { \"C:\\\\msys64\\\\mingw64\\\\etc\\\\ssl\\\\cert.pem\",\"C:\\\\msys64\\\\ucrt64\\\\etc\\\\ssl\\\\cert.pem\",\"C:\\\\Program Files\\\\Git\\\\mingw64\\\\ssl\\\\certs\\\\ca-bundle.crt\",NULL };\n");
+        sb_append(sb, "    static const char* cas[] = { \"C:\\\\msys64\\\\mingw64\\\\etc\\\\ssl\\\\cert.pem\",\"C:\\\\msys64\\\\mingw64\\\\etc\\\\ssl\\\\certs\\\\ca-bundle.crt\",\"C:\\\\msys64\\\\ucrt64\\\\etc\\\\ssl\\\\cert.pem\",\"C:\\\\Program Files\\\\Git\\\\mingw64\\\\ssl\\\\certs\\\\ca-bundle.crt\",NULL };\n");
         sb_append(sb, "#else\n");
         sb_append(sb, "    static const char* cas[] = { \"/etc/ssl/cert.pem\",\"/usr/local/share/certs/ca-root-nss.crt\",\"/etc/openssl/certs/ca-certificates.crt\",\"/etc/ssl/certs/ca-certificates.crt\",\"/etc/pki/tls/certs/ca-bundle.crt\",NULL };\n");
         sb_append(sb, "#endif\n");
@@ -4222,12 +4230,13 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,1)!=0) { g_ssl.ctx_free(ctx); return -1; }\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s=socket(AF_INET,SOCK_STREAM,0); if (_s==INVALID_SOCKET){ g_ssl.ctx_free(ctx); return -1; } int fd=(int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd=socket(AF_INET,SOCK_STREAM,0); if (fd<0) { g_ssl.ctx_free(ctx); return -1; }\n#endif\n");
-        sb_append(sb, "    int y=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,(const char*)&y,sizeof y);\n");
-        sb_append(sb, "    if (bind(fd,(struct sockaddr*)&sa,sizeof sa)!=0||listen(fd,128)!=0) { sub_sock_close(fd); g_ssl.ctx_free(ctx); return -1; }\n");
+        sb_append(sb, "#ifdef _WIN32\n#ifdef SO_EXCLUSIVEADDRUSE\n    { int y=1; setsockopt(SUB_SOCK(fd),SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(const char*)&y,(int)sizeof y); }\n#endif\n");
+        sb_append(sb, "#else\n    { int y=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,(const char*)&y,sizeof y); }\n#endif\n");
+        sb_append(sb, "    if (bind(SUB_SOCK(fd),(struct sockaddr*)&sa,(int)sizeof sa)!=0||listen(SUB_SOCK(fd),128)!=0) { sub_sock_close(fd); g_ssl.ctx_free(ctx); return -1; }\n");
         sb_append(sb, "    g_tls[id]=(SubTlsSlot){1,fd,1,ctx,NULL}; return id;\n}\n");
         sb_append(sb, "static long long sub_tls_accept(int sid) {\n");
         sb_append(sb, "    if (!sub_tls_load()||sid<1||sid>=1024||g_tls[sid].kind!=1) return -1;\n");
-        sb_append(sb, "#ifdef _WIN32\n    SOCKET _c=accept((SOCKET)(intptr_t)g_tls[sid].fd,NULL,NULL); if (_c==INVALID_SOCKET) return -1; int cfd=(int)(intptr_t)_c;\n");
+        sb_append(sb, "#ifdef _WIN32\n    SOCKET _c=accept(SUB_SOCK(g_tls[sid].fd),NULL,NULL); if (_c==INVALID_SOCKET) return -1; int cfd=(int)(intptr_t)_c;\n");
         sb_append(sb, "#else\n    int cfd; for(;;){ cfd=accept(g_tls[sid].fd,NULL,NULL); if(cfd>=0)break; if(errno==EINTR)continue; return -1; }\n#endif\n");
         sb_append(sb, "    sub_tls_tmo(cfd); int id=sub_tls_slot(); if (id<0){ sub_sock_close(cfd); return -1; }\n");
         sb_append(sb, "    void* s=g_ssl.ssl_new(g_tls[sid].ctx); if(!s||g_ssl.set_fd(s,cfd)!=1||g_ssl.ssl_acc(s)!=1){ sub_tls_ossl_err(\"tls_accept\"); if(s)g_ssl.ssl_free(s); sub_sock_close(cfd); return -1; }\n");
@@ -4250,7 +4259,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    struct sockaddr_in sa; if (sub_tls_resv(h,p,&sa,0)!=0) return -1;\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s=socket(AF_INET,SOCK_STREAM,0); if (_s==INVALID_SOCKET) return -1; int fd=(int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd=socket(AF_INET,SOCK_STREAM,0); if (fd<0) return -1;\n#endif\n    sub_tls_tmo(fd);\n");
-        sb_append(sb, "    for(;;){ if(connect(fd,(struct sockaddr*)&sa,sizeof sa)==0)break; if(sub_sock_intr())continue; sub_sock_close(fd); return -1; }\n");
+        sb_append(sb, "    for(;;){ if(connect(SUB_SOCK(fd),(struct sockaddr*)&sa,(int)sizeof sa)==0)break; if(sub_sock_intr())continue; sub_sock_close(fd); return -1; }\n");
         sb_append(sb, "    long long id=sub_tls_wrap_fd(fd,h,ver,ca); if(id<1){ sub_sock_close(fd); return -1; } return id;\n}\n");
         sb_append(sb, "static long long sub_tls_read_raw(int id, char* b, size_t m) {\n");
         sb_append(sb, "    if (id<1||id>=1024||g_tls[id].kind!=2||!g_tls[id].ssl||!b||!m) return -1;\n");
@@ -4271,10 +4280,10 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    if (g_tls[id].fd>=0) sub_sock_close(g_tls[id].fd); memset(&g_tls[id],0,sizeof g_tls[id]); return 1;\n}\n");
         sb_append(sb, "static int sub_tls_port(int id) {\n");
         sb_append(sb, "    if (id<1||id>=1024||!g_tls[id].kind) return -1; struct sockaddr_in sa; socklen_t al=sizeof sa;\n");
-        sb_append(sb, "    return getsockname(g_tls[id].fd,(struct sockaddr*)&sa,&al)==0 ? (int)ntohs(sa.sin_port) : -1;\n}\n");
+        sb_append(sb, "    return getsockname(SUB_SOCK(g_tls[id].fd),(struct sockaddr*)&sa,&al)==0 ? (int)ntohs(sa.sin_port) : -1;\n}\n");
         sb_append(sb, "static char* sub_tls_peer_str(int id) {\n");
         sb_append(sb, "    if (id<1||id>=1024||!g_tls[id].kind) return sub_strdup(\"\"); struct sockaddr_in sa; socklen_t al=sizeof sa;\n");
-        sb_append(sb, "    if (getpeername(g_tls[id].fd,(struct sockaddr*)&sa,&al)!=0) return sub_strdup(\"\");\n");
+        sb_append(sb, "    if (getpeername(SUB_SOCK(g_tls[id].fd),(struct sockaddr*)&sa,&al)!=0) return sub_strdup(\"\");\n");
         sb_append(sb, "    char ip[64]=\"\", out[96]; if(!inet_ntop(AF_INET,&sa.sin_addr,ip,sizeof ip)) return sub_strdup(\"\");\n");
         sb_append(sb, "    snprintf(out,sizeof out,\"%%s:%%d\",ip,(int)ntohs(sa.sin_port)); return sub_strdup(out);\n}\n");
         sb_append(sb, "static SubObject* sub_tls_info_obj(int id) {\n");
@@ -4395,7 +4404,7 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    if (!sub_wsa_init()) return -1; sub_tls_sigp(); struct sockaddr_in sa; if (sub_tls_resv(host,port,&sa,0)!=0) return -1;\n");
         sb_append(sb, "#ifdef _WIN32\n    SOCKET _s=socket(AF_INET,SOCK_STREAM,0); if(_s==INVALID_SOCKET) return -1; int fd=(int)(intptr_t)_s;\n");
         sb_append(sb, "#else\n    int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0) return -1;\n#endif\n");
-        sb_append(sb, "    if (connect(fd,(struct sockaddr*)&sa,sizeof sa)!=0) { sub_sock_close(fd); return -1; } return fd;\n}\n");
+        sb_append(sb, "    if (connect(SUB_SOCK(fd),(struct sockaddr*)&sa,(int)sizeof sa)!=0) { sub_sock_close(fd); return -1; } return fd;\n}\n");
         sb_append(sb, "static long long sub_https_plain_write(int fd, const void* buf, size_t len) {\n");
         sb_append(sb, "    const char* p=(const char*)buf; size_t off=0; while (off<len) { long long w=sub_sock_send(fd,p+off,len-off,0); if(w<=0)return -1; off+=(size_t)w; } return (long long)off;\n}\n");
         sb_append(sb, "static SubObject* sub_https_request(const char* method, const char* url, SubObject* hdrs, const char* body, int ver, const char* ca) {\n");
@@ -4527,8 +4536,8 @@ static char* generate_c_code(ASTNode *ast) {
         sb_append(sb, "    void* h = NULL;\n");
         sb_append(sb, "#ifndef _WIN32\n    dlerror(); h = dlopen(path && path[0] ? path : NULL, RTLD_LAZY);\n");
         sb_append(sb, "    if (!h) { const char* e = dlerror(); snprintf(g_ffi_err, sizeof g_ffi_err, \"%%s\", e ? e : \"dlopen failed\"); return -1; }\n");
-        sb_append(sb, "#else\n    if (!path || !path[0]) { snprintf(g_ffi_err, sizeof g_ffi_err, \"null path\"); return -1; }\n");
-        sb_append(sb, "    h = (void*)LoadLibraryA(path); if (!h) { snprintf(g_ffi_err, sizeof g_ffi_err, \"LoadLibraryA failed\"); return -1; }\n#endif\n");
+        sb_append(sb, "#else\n    if (!path || !path[0]) { h = (void*)GetModuleHandleA(NULL); if (!h) { snprintf(g_ffi_err, sizeof g_ffi_err, \"GetModuleHandleA failed\"); return -1; } }\n");
+        sb_append(sb, "    else { h = (void*)LoadLibraryA(path); if (!h) { snprintf(g_ffi_err, sizeof g_ffi_err, \"LoadLibraryA failed\"); return -1; } }\n#endif\n");
         sb_append(sb, "    g_ffi_err[0] = 0;\n");
         sb_append(sb, "    if (g_ffi_lc >= g_ffi_lcap) { g_ffi_lcap = g_ffi_lcap ? g_ffi_lcap * 2 : 16; g_ffi_libs = (SubFfiLib*)realloc(g_ffi_libs, sizeof(SubFfiLib) * (size_t)g_ffi_lcap); }\n");
         sb_append(sb, "    int id = g_ffi_lc++; g_ffi_libs[id].h = h; g_ffi_libs[id].open = 1; g_ffi_libs[id].self = (!path || !path[0]); return (long long)id;\n}\n");
@@ -4664,15 +4673,15 @@ static char* generate_c_code(ASTNode *ast) {
                     sb_append(sb, "        if (!_sub_ffi_lib_%d) {\n", lid);
                     if (esc_lib[0]) {
                         sb_append(sb, "#ifndef _WIN32\n            _sub_ffi_lib_%d = dlopen(\"%s\", RTLD_LAZY);\n", lid, esc_lib);
-                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = LoadLibraryA(\"%s\");\n#endif\n", lid, esc_lib);
+                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = (void*)LoadLibraryA(\"%s\");\n#endif\n", lid, esc_lib);
                     } else {
                         sb_append(sb, "#ifndef _WIN32\n            _sub_ffi_lib_%d = dlopen(NULL, RTLD_LAZY);\n", lid);
-                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = NULL;\n#endif\n", lid);
+                        sb_append(sb, "#else\n            _sub_ffi_lib_%d = (void*)GetModuleHandleA(NULL);\n#endif\n", lid);
                     }
                     sb_append(sb, "            if (!_sub_ffi_lib_%d) sub_die(\"ffi: cannot open library\");\n", lid);
                     sb_append(sb, "        }\n");
                     sb_append(sb, "        void* _sym = NULL;\n");
-                    sb_append(sb, "#ifndef _WIN32\n        _sym = dlsym(_sub_ffi_lib_%d, \"%s\");\n#else\n        _sym = GetProcAddress(_sub_ffi_lib_%d, \"%s\");\n#endif\n",
+                    sb_append(sb, "#ifndef _WIN32\n        _sym = dlsym(_sub_ffi_lib_%d, \"%s\");\n#else\n        _sym = (void*)(uintptr_t)GetProcAddress((HMODULE)_sub_ffi_lib_%d, \"%s\");\n#endif\n",
                               lid, fc->value, lid, fc->value);
                     sb_append(sb, "        if (!_sym) sub_die(\"ffi: symbol '%s' not found\");\n", fc->value);
                     sb_append(sb, "        memcpy(&_fn, &_sym, sizeof(_fn));\n");

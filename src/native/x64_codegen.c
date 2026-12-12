@@ -1820,6 +1820,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "list_dir") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_LIST_DIR);
@@ -1850,6 +1854,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "exec") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_EXEC);
@@ -1862,6 +1870,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "net_fetch") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_mov_r_r(T, RDI, RAX);
         e_xor_r_r(T, RSI, RSI);
@@ -1869,6 +1881,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "net_post") && n->child_count >= 2) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_STRING);
@@ -1878,6 +1894,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "net_download") && n->child_count >= 2) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_STRING);
@@ -1895,6 +1915,10 @@ static void gen_call(ASTNode *n) {
 
     /* ---- TCP Socket, HTTP Server & Time Builtins ---- */
     if (!strcmp(fn, "tcp_listen") && n->child_count >= 2) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_INT);
@@ -1904,12 +1928,20 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "tcp_accept") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_TCP_ACCEPT);
         return;
     }
     if (!strcmp(fn, "tcp_connect") && n->child_count >= 2) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_STRING);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_INT);
@@ -1919,6 +1951,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "tcp_read") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_push(T, RAX);
         if (n->child_count >= 2) {
@@ -1932,6 +1968,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "tcp_write") && n->child_count >= 2) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_STRING);
@@ -1941,30 +1981,50 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "tcp_close") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_TCP_CLOSE);
         return;
     }
     if (!strcmp(fn, "tcp_peer") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_TCP_PEER);
         return;
     }
     if (!strcmp(fn, "tcp_port") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_TCP_PORT);
         return;
     }
     if (!strcmp(fn, "http_read_request") && a0) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_mov_r_r(T, RDI, RAX);
         nc_call_rt(C, RT_HTTP_READ_REQ);
         return;
     }
     if (!strcmp(fn, "http_send_response") && n->child_count >= 4) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         gen_as(a0, TYPE_INT);
         e_push(T, RAX);
         gen_as(n->children[1], TYPE_INT);
@@ -1980,6 +2040,10 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "http_respond") && n->child_count >= 4) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         int is_str = (ty(n->children[2]) == TYPE_STRING);
         gen_as(a0, TYPE_INT);
         e_push(T, RAX);
@@ -1997,10 +2061,18 @@ static void gen_call(ASTNode *n) {
         return;
     }
     if (!strcmp(fn, "time_ms")) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         nc_call_rt(C, RT_TIME_MS);
         return;
     }
     if (!strcmp(fn, "sleep_ms")) {
+        if (C->os == X64_OS_WINDOWS) {
+            nc_fail(C, "%s is not yet supported in native Windows PE mode (C backend)", fn);
+            return;
+        }
         if (a0) gen_as(a0, TYPE_INT);
         else e_xor_r_r(T, RAX, RAX);
         e_mov_r_r(T, RDI, RAX);

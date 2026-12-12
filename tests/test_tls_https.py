@@ -46,7 +46,8 @@ def fail(name, detail=""):
 
 
 def run_openssl(args):
-    r = subprocess.run(["openssl"] + args, capture_output=True, text=True, timeout=20)
+    env = {**os.environ, "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+    r = subprocess.run(["openssl"] + args, capture_output=True, text=True, timeout=20, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"openssl {' '.join(args)} failed: {r.stderr}")
 

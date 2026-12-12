@@ -192,8 +192,8 @@ jobs:
         run: ./ci-run.sh python3 tests/test_subpkg_ready.py
 
       - name: Conformance (targets available on this runner)
-        # `native` skips itself here: the machine-code backend targets
-        # x86-64 Linux, so on Windows subc goes through the C backend.
+        # Exercises the native x86-64 PE32+ backend (`native`) alongside
+        # `native-c`, `c`, `cpp`, and `python`.
         run: ./ci-run.sh python3 tests/conformance.py native native-c c cpp python
 
   build-freebsd:

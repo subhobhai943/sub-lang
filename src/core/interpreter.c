@@ -81,6 +81,7 @@
    socket headers buy nothing and break every MinGW build that includes
    this file. */
 void* __stdcall LoadLibraryA(const char *lpLibFileName);
+void* __stdcall GetModuleHandleA(const char *lpModuleName);
 void* __stdcall GetProcAddress(void *hModule, const char *lpProcName);
 int   __stdcall FreeLibrary(void *hLibModule);
 void  __stdcall Sleep(unsigned int dwMilliseconds);
@@ -975,6 +976,9 @@ static int mkdir_parents(const char *path) {
     while (n > 1 && (tmp[n - 1] == '/' || tmp[n - 1] == '\\')) tmp[--n] = '\0';
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/' && *p != '\\') continue;
+#ifdef _WIN32
+        if (p == tmp + 2 && tmp[1] == ':') continue;
+#endif
         char save = *p;
         *p = '\0';
         if (tmp[0] && mkdir(tmp, 0777) != 0 && errno != EEXIST) {
@@ -7095,7 +7099,7 @@ static void sub_sleep_ms(long long ms) {
 }
 #else
 static long long sub_time_ms(void) {
-    return (long long)time(NULL) * 1000LL;
+    return sub_os_time_ms();
 }
 
 static void sub_sleep_ms(long long ms) {
@@ -8089,13 +8093,17 @@ static long long sub_ffi_open(const char *path) {
     }
 #else
     if (!path || !*path) {
-        ffi_set_err("ffi_open(null) not supported on Windows");
-        return -1;
-    }
-    h = LoadLibraryA(path);
-    if (!h) {
-        ffi_set_err("LoadLibraryA failed");
-        return -1;
+        h = GetModuleHandleA(NULL);
+        if (!h) {
+            ffi_set_err("GetModuleHandleA failed");
+            return -1;
+        }
+    } else {
+        h = LoadLibraryA(path);
+        if (!h) {
+            ffi_set_err("LoadLibraryA failed");
+            return -1;
+        }
     }
 #endif
     ffi_set_err("");

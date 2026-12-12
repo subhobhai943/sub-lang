@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -403,7 +404,9 @@ static void tls_load_default_cas(void *ctx) {
     }
     static const char *const fallback_cas[] = {
 #if defined(_WIN32)
+        "C:\\msys64\\mingw64\\etc\\ssl\\cert.pem",
         "C:\\msys64\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt",
+        "C:\\msys64\\ucrt64\\etc\\ssl\\cert.pem",
         "C:\\msys64\\usr\\ssl\\certs\\ca-bundle.crt",
         "C:\\Program Files\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt",
 #elif defined(__FreeBSD__) || defined(__DragonFly__)
@@ -538,11 +541,18 @@ int sub_tls_listen(const char *host, int port,
         g_ossl.SSL_CTX_free(ctx);
         return -1;
     }
-    int yes = 1;
 #ifdef _WIN32
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
+#ifdef SO_EXCLUSIVEADDRUSE
+    {
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&yes, (int)sizeof(yes));
+    }
+#endif
 #else
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    {
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    }
 #endif
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         tls_set_err("tls_listen: bind() failed (port may be in use)");
@@ -911,11 +921,18 @@ int sub_net_tcp_listen(const char *host, int port) {
     if (tls_resolve_ipv4(host, port, &addr, 1) != 0) return -1;
     sub_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
     if (!SUB_SOCK_VALID(fd)) return -1;
-    int yes = 1;
 #ifdef _WIN32
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
+#ifdef SO_EXCLUSIVEADDRUSE
+    {
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&yes, (int)sizeof(yes));
+    }
+#endif
 #else
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    {
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    }
 #endif
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
         tls_close_fd(fd);
@@ -1299,3 +1316,17 @@ int sub_os_exec_argv(char *const *argv, int argc, int *code_out,
 
 #endif
 
+long long sub_os_time_ms(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    ULARGE_INTEGER ul;
+    GetSystemTimeAsFileTime(&ft);
+    ul.LowPart = ft.dwLowDateTime;
+    ul.HighPart = ft.dwHighDateTime;
+    return (long long)((ul.QuadPart - 116444736000000000ULL) / 10000ULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+#endif
+}

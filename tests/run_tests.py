@@ -113,6 +113,20 @@ def tool_available(name):
         return False
 
 
+def first_available_tool(env_var, candidates):
+    env_val = os.environ.get(env_var)
+    if env_val and tool_available(env_val):
+        return env_val
+    for c in candidates:
+        if tool_available(c):
+            return c
+    return None
+
+
+CC_BIN = first_available_tool("CC", ("gcc", "cc", "clang"))
+CXX_BIN = first_available_tool("CXX", ("g++", "c++", "clang++"))
+
+
 def test_interpreter(sb_file, expected):
     rc, out = run([SUBI, sb_file])
     label = f"subi: {os.path.basename(sb_file)}"
@@ -124,8 +138,8 @@ def test_interpreter(sb_file, expected):
 
 def test_native_compile(sb_file, expected):
     label = f"subc: {os.path.basename(sb_file)}"
-    if not tool_available("gcc"):
-        print(f"  SKIP {label} (gcc not found)")
+    if not CC_BIN:
+        print(f"  SKIP {label} (C compiler not found)")
         return
     out_name = os.path.join(ROOT_DIR, "_regtest_bin")
     rc, out = run([SUBC, sb_file, "-o", out_name])
@@ -262,13 +276,13 @@ def run_net_checks():
         rc, out = run([SUBI, sb_path], cwd=workdir)
         results.append(("subi: test_net.sb", rc == 0 and out.rstrip("\n").endswith(expected), f"exit {rc}: {out[:400]}"))
         # subc (default: machine code, auto-falls back to C for net builtins)
-        if tool_available("gcc"):
+        if CC_BIN:
             exe = os.path.join(workdir, "net_compiled")
             rc, out = run([SUBC, sb_path, "-o", exe], cwd=workdir)
             if rc != 0:
                 results.append(("subc: test_net.sb", False, f"compile exit {rc}: {out[:400]}"))
             else:
-                rc, out = run([exe], cwd=workdir)
+                rc, out = run([exe + EXE], cwd=workdir)
                 results.append(("subc: test_net.sb", rc == 0 and out.rstrip("\n").endswith(expected), f"exit {rc}: {out[:400]}"))
         # transpilers: python and javascript
         for lang, ext, runner in (("python", ".py", ["python3"]), ("js", ".js", ["node"])):
@@ -312,7 +326,7 @@ def main():
         # C++ needs a compile step first, so it's handled separately below
         # rather than through test_transpile_and_run's single-runner shape.
         stem = os.path.splitext(fname)[0]
-        if tool_available("g++"):
+        if CXX_BIN:
             label = f"sub cpp(compiled): {fname}"
             rc, out = run([SUB, sb_file, "cpp"])
             cpp_file = os.path.join(ROOT_DIR, stem + ".cpp")
@@ -322,19 +336,19 @@ def main():
                 print(f"  SKIP {label} ({' '.join(l for l in out.splitlines() if 'not supported' in l)[:60]})")
             elif rc == 0 and os.path.exists(cpp_file):
                 bin_path = os.path.join(ROOT_DIR, stem + "_cpp" + EXE)
-                rc, out = run(["g++", cpp_file, "-o", bin_path])
+                rc, out = run([CXX_BIN, cpp_file, "-o", bin_path])
                 if rc == 0 and os.path.exists(bin_path):
                     rc, run_out = run([bin_path])
                     check_suffix(run_out, expected, label)
                     os.remove(bin_path)
                 else:
-                    fail(label, f"g++ compile failed: {out}")
+                    fail(label, f"{CXX_BIN} compile failed: {out}")
             else:
                 fail(label, f"transpile failed: {out}")
             if os.path.exists(cpp_file):
                 os.remove(cpp_file)
         else:
-            print(f"  SKIP sub cpp(compiled): {fname} (g++ not found)")
+            print(f"  SKIP sub cpp(compiled): {fname} (C++ compiler not found)")
 
     # --- Special-purpose checks ---
 
@@ -388,7 +402,7 @@ def main():
     sb_file = os.path.join(SCRIPT_DIR, "test_int64.sb")
     expected = "9007199254740993\n4611686018427387905"
     test_interpreter(sb_file, expected)
-    if tool_available("gcc"):
+    if CC_BIN:
         out_name = os.path.join(ROOT_DIR, "_regtest_i64")
         label = "subc (via C): test_int64.sb"
         rc, out = run([SUBC, sb_file, "--via-c", "-o", out_name])
@@ -479,14 +493,14 @@ def main():
         fail("subi: unique reversible state features", f"exit {rc}: {out}")
 
     polyglot_file = os.path.join(SCRIPT_DIR, "test_polyglot_bridge.sb")
-    if tool_available("python3") and tool_available("node") and tool_available("gcc") and os.name != "nt":
+    if tool_available("python3") and tool_available("node") and CC_BIN and os.name != "nt":
         rc, out = run([SUBI, polyglot_file], cwd=ROOT_DIR)
         if rc == 0 and "POLYGLOT_BRIDGE_OK:" in out:
             print("  OK   subi: universal polyglot bridge (Python + Node.js + Native C/Rust FFI)")
         else:
             fail("subi: universal polyglot bridge", f"exit {rc}: {out}")
     else:
-        print("  SKIP subi: universal polyglot bridge (requires python3, node, gcc on POSIX)")
+        print("  SKIP subi: universal polyglot bridge (requires python3, node, C compiler on POSIX)")
 
     # Independent SHA-256 vector. Generate the input here rather than
     # committing a megabyte fixture or building it with quadratic SUB
@@ -503,7 +517,7 @@ def main():
         else:
             fail("subi: SHA-256 one-million-'a' vector",
                  f"exit {rc}: {out[-200:]}")
-        if tool_available("gcc"):
+        if CC_BIN:
             out_name = os.path.join(ROOT_DIR, "_sha256_million")
             rc, out = run([SUBC, million_sb, "--via-c", "-o", out_name])
             binary = out_name + EXE

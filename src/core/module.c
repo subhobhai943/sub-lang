@@ -7,8 +7,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #if defined(__FreeBSD__) || defined(__DragonFly__) || defined(__NetBSD__)
-#include <sys/sysctl.h>
 #include <sys/types.h>
+#include <sys/sysctl.h>
 #endif
 
 #ifdef _WIN32

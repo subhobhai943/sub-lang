@@ -150,8 +150,9 @@ static int copy_file_simple(const char *src, const char *dst) {
 static int copy_dir_recursive(const char *src, const char *dst) {
     ensure_dir(dst);
 #ifdef _WIN32
-    char pattern[1024];
-    snprintf(pattern, sizeof(pattern), "%s\\*", src);
+    char pattern[2048];
+    int wp = snprintf(pattern, sizeof(pattern), "%s\\*", src);
+    if (wp <= 0 || (size_t)wp >= sizeof(pattern)) return 0;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -159,9 +160,10 @@ static int copy_dir_recursive(const char *src, const char *dst) {
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
         if (strcmp(fd.cFileName, ".git") == 0) continue;
-        char ssub[1024], dsub[1024];
-        snprintf(ssub, sizeof(ssub), "%s\\%s", src, fd.cFileName);
-        snprintf(dsub, sizeof(dsub), "%s\\%s", dst, fd.cFileName);
+        char ssub[2048], dsub[2048];
+        int ws = snprintf(ssub, sizeof(ssub), "%s\\%s", src, fd.cFileName);
+        int wd = snprintf(dsub, sizeof(dsub), "%s\\%s", dst, fd.cFileName);
+        if (ws <= 0 || (size_t)ws >= sizeof(ssub) || wd <= 0 || (size_t)wd >= sizeof(dsub)) { ok = 0; continue; }
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!copy_dir_recursive(ssub, dsub)) ok = 0;
         } else {
@@ -178,9 +180,10 @@ static int copy_dir_recursive(const char *src, const char *dst) {
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (strcmp(ent->d_name, ".git") == 0) continue;
-        char ssub[1024], dsub[1024];
-        snprintf(ssub, sizeof(ssub), "%s/%s", src, ent->d_name);
-        snprintf(dsub, sizeof(dsub), "%s/%s", dst, ent->d_name);
+        char ssub[2048], dsub[2048];
+        int ws = snprintf(ssub, sizeof(ssub), "%s/%s", src, ent->d_name);
+        int wd = snprintf(dsub, sizeof(dsub), "%s/%s", dst, ent->d_name);
+        if (ws <= 0 || (size_t)ws >= sizeof(ssub) || wd <= 0 || (size_t)wd >= sizeof(dsub)) { ok = 0; continue; }
         if (is_dir_path(ssub)) {
             if (!copy_dir_recursive(ssub, dsub)) ok = 0;
         } else if (is_reg_path(ssub)) {
@@ -198,18 +201,20 @@ static int remove_path_recursive(const char *path) {
         return remove(path) == 0;
     }
 #ifdef _WIN32
-    char pattern[1024];
-    snprintf(pattern, sizeof(pattern), "%s\\*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            char sub[1024];
-            snprintf(sub, sizeof(sub), "%s\\%s", path, fd.cFileName);
-            remove_path_recursive(sub);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    char pattern[2048];
+    int wp = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    if (wp > 0 && (size_t)wp < sizeof(pattern)) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                char sub[2048];
+                int ws = snprintf(sub, sizeof(sub), "%s\\%s", path, fd.cFileName);
+                if (ws > 0 && (size_t)ws < sizeof(sub)) remove_path_recursive(sub);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
     }
     return _rmdir(path) == 0;
 #else
@@ -218,9 +223,9 @@ static int remove_path_recursive(const char *path) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-            char sub[1024];
-            snprintf(sub, sizeof(sub), "%s/%s", path, ent->d_name);
-            remove_path_recursive(sub);
+            char sub[2048];
+            int ws = snprintf(sub, sizeof(sub), "%s/%s", path, ent->d_name);
+            if (ws > 0 && (size_t)ws < sizeof(sub)) remove_path_recursive(sub);
         }
         closedir(d);
     }
@@ -2591,22 +2596,24 @@ static int remove_python_site_pkg(const char *root, const char *pkg_spec) {
     if (is_dir_path(site_dir)) {
         size_t mlen = strlen(mod);
 #ifdef _WIN32
-        char pat[1300];
-        snprintf(pat, sizeof(pat), "%s\\*", site_dir);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                const char *n = fd.cFileName;
-                if ((strstr(n, ".dist-info") || strstr(n, ".egg-info")) &&
-                    ascii_prefix_eq_ci(n, mod, mlen) &&
-                    (n[mlen] == '-' || n[mlen] == '.')) {
-                    char mp[1400];
-                    snprintf(mp, sizeof(mp), "%s\\%s", site_dir, n);
-                    if (remove_path_recursive(mp)) removed = 1;
-                }
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
+        char pat[2048];
+        int wp = snprintf(pat, sizeof(pat), "%s\\*", site_dir);
+        if (wp > 0 && (size_t)wp < sizeof(pat)) {
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const char *n = fd.cFileName;
+                    if ((strstr(n, ".dist-info") || strstr(n, ".egg-info")) &&
+                        ascii_prefix_eq_ci(n, mod, mlen) &&
+                        (n[mlen] == '-' || n[mlen] == '.')) {
+                        char mp[2048];
+                        int w = snprintf(mp, sizeof(mp), "%s\\%s", site_dir, n);
+                        if (w > 0 && (size_t)w < sizeof(mp) && remove_path_recursive(mp)) removed = 1;
+                    }
+                } while (FindNextFileA(h, &fd));
+                FindClose(h);
+            }
         }
 #else
         DIR *d = opendir(site_dir);
@@ -2770,19 +2777,21 @@ static void sl_sort(StrList *sl) {
 static void collect_dir_entries(const char *dir, int skip_meta, StrList *out) {
     if (!is_dir_path(dir)) return;
 #ifdef _WIN32
-    char pat[1200];
-    snprintf(pat, sizeof(pat), "%s\\*", dir);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const char *n = fd.cFileName;
-            if (n[0] == '.') continue;
-            if (skip_meta && (strstr(n, ".dist-info") || strstr(n, ".egg-info") || strcmp(n, "__pycache__") == 0))
-                continue;
-            sl_push(out, n);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    char pat[2048];
+    int wp = snprintf(pat, sizeof(pat), "%s\\*", dir);
+    if (wp > 0 && (size_t)wp < sizeof(pat)) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                const char *n = fd.cFileName;
+                if (n[0] == '.') continue;
+                if (skip_meta && (strstr(n, ".dist-info") || strstr(n, ".egg-info") || strcmp(n, "__pycache__") == 0))
+                    continue;
+                sl_push(out, n);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
     }
 #else
     DIR *d = opendir(dir);
@@ -2805,34 +2814,36 @@ static void collect_site_packages_dists(const char *sp_dir, StrList *out) {
     if (!is_dir_path(sp_dir)) return;
     int found_dist = 0;
 #ifdef _WIN32
-    char pat[1300];
-    snprintf(pat, sizeof(pat), "%s\\*", sp_dir);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const char *n = fd.cFileName;
-            const char *di = strstr(n, ".dist-info");
-            if (di && di[10] == '\0') {
-                size_t len = (size_t)(di - n);
-                if (len > 0 && len < 200) {
-                    char label[220];
-                    memcpy(label, n, len);
-                    label[len] = '\0';
-                    char *dash = strrchr(label, '-');
-                    if (dash && dash > label && dash[1]) {
-                        char fmt[240];
-                        *dash = '\0';
-                        snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
-                        sl_push(out, fmt);
-                    } else {
-                        sl_push(out, label);
+    char pat[2048];
+    int wp = snprintf(pat, sizeof(pat), "%s\\*", sp_dir);
+    if (wp > 0 && (size_t)wp < sizeof(pat)) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                const char *n = fd.cFileName;
+                const char *di = strstr(n, ".dist-info");
+                if (di && di[10] == '\0') {
+                    size_t len = (size_t)(di - n);
+                    if (len > 0 && len < 200) {
+                        char label[220];
+                        memcpy(label, n, len);
+                        label[len] = '\0';
+                        char *dash = strrchr(label, '-');
+                        if (dash && dash > label && dash[1]) {
+                            char fmt[512];
+                            *dash = '\0';
+                            int wf = snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
+                            if (wf > 0 && (size_t)wf < sizeof(fmt)) sl_push(out, fmt);
+                        } else {
+                            sl_push(out, label);
+                        }
+                        found_dist = 1;
                     }
-                    found_dist = 1;
                 }
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
     }
 #else
     DIR *d = opendir(sp_dir);
@@ -2849,10 +2860,10 @@ static void collect_site_packages_dists(const char *sp_dir, StrList *out) {
                     label[len] = '\0';
                     char *dash = strrchr(label, '-');
                     if (dash && dash > label && dash[1]) {
-                        char fmt[240];
+                        char fmt[512];
                         *dash = '\0';
-                        snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
-                        sl_push(out, fmt);
+                        int wf = snprintf(fmt, sizeof(fmt), "%s==%s", label, dash + 1);
+                        if (wf > 0 && (size_t)wf < sizeof(fmt)) sl_push(out, fmt);
                     } else {
                         sl_push(out, label);
                     }
@@ -2873,12 +2884,13 @@ static void collect_site_packages_dists(const char *sp_dir, StrList *out) {
 static void collect_python_venv_pkgs(const char *venv_dir, StrList *out) {
     if (!is_dir_path(venv_dir)) return;
 #ifdef _WIN32
-    char sp[1300];
-    snprintf(sp, sizeof(sp), "%s\\Lib\\site-packages", venv_dir);
-    collect_site_packages_dists(sp, out);
+    char sp[2048];
+    int w = snprintf(sp, sizeof(sp), "%s\\Lib\\site-packages", venv_dir);
+    if (w > 0 && (size_t)w < sizeof(sp)) collect_site_packages_dists(sp, out);
 #else
-    char lib_dir[1300];
-    snprintf(lib_dir, sizeof(lib_dir), "%s/lib", venv_dir);
+    char lib_dir[2048];
+    int wl = snprintf(lib_dir, sizeof(lib_dir), "%s/lib", venv_dir);
+    if (wl <= 0 || (size_t)wl >= sizeof(lib_dir)) return;
     DIR *d = opendir(lib_dir);
     if (d) {
         struct dirent *ent;

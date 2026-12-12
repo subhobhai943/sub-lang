@@ -87,22 +87,23 @@ def make_test_certs(cert_dir):
             "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
         )
 
+    ossl_env = {**os.environ, "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
          "-keyout", ca_key, "-out", ca_crt, "-days", "2",
          "-subj", "/CN=SubPkgTestCA"],
-        check=True, capture_output=True
+        check=True, capture_output=True, env=ossl_env
     )
     subprocess.run(
         ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
          "-keyout", srv_key, "-out", srv_csr,
          "-subj", "/CN=127.0.0.1"],
-        check=True, capture_output=True
+        check=True, capture_output=True, env=ossl_env
     )
     subprocess.run(
         ["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
          "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cfg],
-        check=True, capture_output=True
+        check=True, capture_output=True, env=ossl_env
     )
     return ca_crt, srv_crt, srv_key
 

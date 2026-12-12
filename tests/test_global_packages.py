@@ -20,9 +20,10 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUB = os.path.join(ROOT, "sub")
-SUBC = os.path.join(ROOT, "subc")
-SUBI = os.path.join(ROOT, "subi")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SUB = os.path.join(ROOT, "sub" + EXE_EXT)
+SUBC = os.path.join(ROOT, "subc" + EXE_EXT)
+SUBI = os.path.join(ROOT, "subi" + EXE_EXT)
 
 
 def run(cmd, cwd, env, check=True):
@@ -64,7 +65,7 @@ def main():
 
         c_bin = os.path.join(work_b, "use_gmath_c")
         run([SUBC, app_sb, "--via-c", "-o", c_bin], cwd=work_b, env=env)
-        assert run([c_bin], cwd=work_b, env=env).stdout.strip() == "42"
+        assert run([c_bin + EXE_EXT], cwd=work_b, env=env).stdout.strip() == "42"
         print("  [PASS] Global .sb single-file module works in subi, subc --native, and subc --via-c")
 
         # ------------------------------------------------------------------
@@ -441,7 +442,7 @@ def main():
             assert run([sj_nat], cwd=work_b, env=env).stdout.strip() == "777"
         sj_c = os.path.join(work_b, "use_sj_c")
         run([SUBC, sj_sb, "--via-c", "-o", sj_c], cwd=work_b, env=env)
-        assert run([sj_c], cwd=work_b, env=env).stdout.strip() == "777"
+        assert run([sj_c + EXE_EXT], cwd=work_b, env=env).stdout.strip() == "777"
         print("  [PASS] `sub.json` custom name/entry & `sub install -g .` (subi, native, via-c)")
 
         # ------------------------------------------------------------------
