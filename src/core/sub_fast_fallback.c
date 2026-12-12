@@ -614,7 +614,7 @@ int64_t sub_fast_base64_encode(const uint8_t *src, size_t src_len,
     if (!out) return (int64_t)needed;
     if (out_cap < needed) return -1;
 
-    static const char tbl[64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t wi = 0, i = 0;
     while (i + 3 <= src_len) {
         uint32_t n = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | src[i + 2];
