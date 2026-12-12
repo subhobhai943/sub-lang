@@ -71,7 +71,7 @@ language-servers = ["sub-lsp"]
 cd .vscode-extension
 npm test
 npx @vscode/vsce package --no-dependencies
-code --install-extension sub-language-support-1.3.0.vsix
+code --install-extension sub-lang-1.3.0.vsix
 ```
 
 ## License
