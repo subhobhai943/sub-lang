@@ -194,6 +194,7 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"join",      TYPE_STRING}, {"type",      TYPE_STRING},
         {"chr",       TYPE_STRING}, {"read_file", TYPE_STRING},
         {"env",       TYPE_STRING}, {"sha256",    TYPE_STRING},
+        {"sha256_file", TYPE_STRING}, {"cwd",     TYPE_STRING},
         {"net_fetch", TYPE_STRING}, {"net_post",  TYPE_STRING},
         {"tcp_read",  TYPE_STRING}, {"tcp_peer",  TYPE_STRING},
         {"tls_version", TYPE_STRING}, {"tls_last_error", TYPE_STRING},
@@ -245,6 +246,7 @@ static int builtin_return_type(const char *name, DataType *out) {
         {"db_begin", TYPE_BOOL},    {"db_commit", TYPE_BOOL},
         {"db_rollback", TYPE_BOOL},
         {"ffi_close", TYPE_BOOL},   {"json_get_bool", TYPE_BOOL},
+        {"json_valid", TYPE_BOOL},
 
         {"array",     TYPE_ARRAY},  {"split",     TYPE_ARRAY},
         {"range",     TYPE_ARRAY},  {"keys",      TYPE_ARRAY},

@@ -81,6 +81,23 @@ int sub_tls_set_timeout(int handle, int timeout_ms);
  * Writes sanitized string to dst (NUL-terminated), returns length written. */
 size_t sub_tls_sanitize_header_str(const char *src, char *dst, size_t dst_cap);
 
+/* Cross-platform TCP sockets (POSIX + BSD + Windows Winsock2).
+ * Kept in sub_tls.c so interpreter.c stays free of <windows.h> TokenType collisions. */
+int sub_net_tcp_listen(const char *host, int port);
+int sub_net_tcp_accept(int server_fd);
+int sub_net_tcp_connect(const char *host, int port);
+long long sub_net_tcp_read(int fd, char *buf, size_t max_bytes);
+long long sub_net_tcp_write(int fd, const char *data, size_t len);
+int sub_net_tcp_close(int fd);
+int sub_net_tcp_peer(int fd, char *out, size_t out_cap);
+int sub_net_tcp_port(int fd);
+
+/* Cross-platform shell-free subprocess execution with stdout/stderr capture.
+ * Returns 0 on launch/wait completion (sets *code_out, *out_buf, *err_buf),
+ * or -1 if OS pipe/process setup failed (sets *err_buf to reason). */
+int sub_os_exec_argv(char *const *argv, int argc, int *code_out,
+                     char **out_buf, char **err_buf);
+
 #ifdef __cplusplus
 }
 #endif

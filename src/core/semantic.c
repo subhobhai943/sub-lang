@@ -619,6 +619,8 @@ static DataType check_expression_type(ASTNode *node, LocalSymbolTable *table) {
                     return TYPE_STRING;
                 }
                 if (fn_name && (strcmp(fn_name, "sha256") == 0 ||
+                                strcmp(fn_name, "sha256_file") == 0 ||
+                                strcmp(fn_name, "cwd") == 0 ||
                                 strcmp(fn_name, "hmac_sha256") == 0 ||
                                 strcmp(fn_name, "fast_backend") == 0 ||
                                 strcmp(fn_name, "fast_base64_encode") == 0 ||

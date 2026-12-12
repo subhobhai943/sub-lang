@@ -3193,6 +3193,35 @@ static SubVal eval_call_expr(ASTNode *node, Env *env) {
             return (SubVal){VAL_STRING, {.sv = digest}, NULL};
         }
 
+        if (fn && strcmp(fn, "sha256_file") == 0) {
+            if (node->child_count < 1) runtime_error("sha256_file needs a path");
+            SubVal pv = eval(node->children[0], env);
+            const char *path = pv.type == VAL_STRING && pv.sv ? pv.sv : "";
+            size_t flen = 0;
+            char *fdata = read_file_bytes(path, &flen);
+            val_free(pv);
+            if (!fdata) return NULL_VAL;
+            char *out = malloc(65);
+            if (!out) { free(fdata); runtime_error("sha256_file: out of memory"); return NULL_VAL; }
+            if (sub_fast_sha256_hex((const uint8_t *)fdata, flen, out) != 0) {
+                free(fdata); free(out);
+                runtime_error("sha256_file: hashing failed");
+                return NULL_VAL;
+            }
+            free(fdata);
+            return (SubVal){VAL_STRING, {.sv = out}, NULL};
+        }
+
+        if (fn && strcmp(fn, "cwd") == 0) {
+            char buf[4096];
+#ifdef _WIN32
+            if (!_getcwd(buf, (int)sizeof(buf))) return make_str("");
+#else
+            if (!getcwd(buf, sizeof(buf))) return make_str("");
+#endif
+            return make_str(buf);
+        }
+
         if (fn && (strcmp(fn, "write_file") == 0 ||
                    strcmp(fn, "append_file") == 0)) {
             if (node->child_count < 2)
@@ -6727,89 +6756,19 @@ static char *net_http_request(const char *method, const char *url,
    TCP Socket Listener / Client, HTTP Server & Time Helpers
    ================================================================ */
 
-#if SUB_NET_POSIX
-
-static void net_ignore_sigpipe_once(void) {
-    static int done = 0;
-    if (!done) {
-        done = 1;
-        signal(SIGPIPE, SIG_IGN);
-    }
-}
-
-static int net_resolve_ipv4_or_any(const char *host, int port,
-                                   struct sockaddr_in *out, int for_bind) {
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    out->sin_port = htons((uint16_t)port);
-    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
-        out->sin_addr.s_addr = for_bind ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
-        return 0;
-    }
-    if (strcmp(host, "localhost") == 0) {
-        out->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        return 0;
-    }
-    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) {
-        return 0;
-    }
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
-        return -1;
-    }
-    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
-    out->sin_addr = sa->sin_addr;
-    freeaddrinfo(res);
-    return 0;
-}
+/* Cross-platform TCP sockets (Linux, macOS, FreeBSD, OpenBSD, NetBSD,
+   DragonFlyBSD, and Windows Winsock2) implemented via sub_net_tcp_*. */
 
 static long long sub_tcp_listen(const char *host, int port) {
-    if (port < 0 || port > 65535) return -1;
-    net_ignore_sigpipe_once();
-    struct sockaddr_in addr;
-    if (net_resolve_ipv4_or_any(host, port, &addr, 1) != 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (listen(fd, 128) != 0) {
-        close(fd);
-        return -1;
-    }
-    return (long long)fd;
+    return (long long)sub_net_tcp_listen(host, port);
 }
 
 static long long sub_tcp_accept(int server_fd) {
-    if (server_fd < 0) return -1;
-    for (;;) {
-        int cfd = accept(server_fd, NULL, NULL);
-        if (cfd >= 0) return (long long)cfd;
-        if (errno == EINTR) continue;
-        return -1;
-    }
+    return (long long)sub_net_tcp_accept(server_fd);
 }
 
 static long long sub_tcp_connect(const char *host, int port) {
-    if (port <= 0 || port > 65535) return -1;
-    net_ignore_sigpipe_once();
-    struct sockaddr_in addr;
-    if (net_resolve_ipv4_or_any(host, port, &addr, 0) != 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    for (;;) {
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
-            return (long long)fd;
-        if (errno == EINTR) continue;
-        close(fd);
-        return -1;
-    }
+    return (long long)sub_net_tcp_connect(host, port);
 }
 
 static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
@@ -6818,12 +6777,7 @@ static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
     if (max_bytes > 16 * 1024 * 1024) max_bytes = 16 * 1024 * 1024;
     char *buf = malloc((size_t)max_bytes + 1);
     if (!buf) return strdup("");
-    ssize_t n;
-    for (;;) {
-        n = recv(fd, buf, (size_t)max_bytes, 0);
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
+    long long n = sub_net_tcp_read(fd, buf, (size_t)max_bytes);
     if (n <= 0) {
         free(buf);
         return strdup("");
@@ -6834,49 +6788,21 @@ static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
 }
 
 static long long sub_tcp_write(int fd, const char *data, size_t len) {
-    if (fd < 0) return -1;
-    if (!data || len == 0) return 0;
-    net_ignore_sigpipe_once();
-    size_t sent = 0;
-    while (sent < len) {
-#ifdef MSG_NOSIGNAL
-        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-#else
-        ssize_t n = send(fd, data + sent, len - sent, 0);
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        sent += (size_t)n;
-    }
-    return (long long)sent;
+    return sub_net_tcp_write(fd, data, len);
 }
 
 static int sub_tcp_close(int fd) {
-    if (fd < 0) return 0;
-    return close(fd) == 0 ? 1 : 0;
+    return sub_net_tcp_close(fd);
 }
 
 static char *sub_tcp_peer(int fd) {
-    if (fd < 0) return strdup("");
-    struct sockaddr_in addr;
-    socklen_t alen = sizeof(addr);
-    if (getpeername(fd, (struct sockaddr *)&addr, &alen) != 0) return strdup("");
-    char ip[64] = "";
-    if (!inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) return strdup("");
-    char out[96];
-    snprintf(out, sizeof(out), "%s:%d", ip, (int)ntohs(addr.sin_port));
+    char out[96] = "";
+    if (sub_net_tcp_peer(fd, out, sizeof(out)) != 0) return strdup("");
     return strdup(out);
 }
 
 static long long sub_tcp_port(int fd) {
-    if (fd < 0) return -1;
-    struct sockaddr_in addr;
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) return -1;
-    return (long long)ntohs(addr.sin_port);
+    return (long long)sub_net_tcp_port(fd);
 }
 
 static const char *http_status_reason(int status) {
@@ -6922,12 +6848,7 @@ static SubVal sub_http_read_request(int fd) {
             if (!nb) { free(buf); return NULL_VAL; }
             buf = nb;
         }
-        ssize_t n;
-        for (;;) {
-            n = recv(fd, buf + len, cap - len, 0);
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        long long n = sub_net_tcp_read(fd, buf + len, cap - len);
         if (n <= 0) break;
         len += (size_t)n;
         buf[len] = '\0';
@@ -7047,12 +6968,7 @@ static SubVal sub_http_read_request(int fd) {
         cap = need_total;
     }
     while (len < need_total) {
-        ssize_t n;
-        for (;;) {
-            n = recv(fd, buf + len, need_total - len, 0);
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        long long n = sub_net_tcp_read(fd, buf + len, need_total - len);
         if (n <= 0) break;
         len += (size_t)n;
     }
@@ -7163,6 +7079,7 @@ static long long sub_http_respond(int fd, int status, SubObject *headers, const 
     return w1 + w2;
 }
 
+#if SUB_NET_POSIX
 static long long sub_time_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
@@ -7176,69 +7093,14 @@ static void sub_sleep_ms(long long ms) {
     ts.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
-
-#else /* _WIN32 stubs for sockets; time_ms/sleep_ms work */
-
-static long long sub_tcp_listen(const char *host, int port) {
-    (void)host; (void)port;
-    runtime_error("tcp_listen is not supported on this platform");
-    return -1;
-}
-static long long sub_tcp_accept(int server_fd) {
-    (void)server_fd;
-    runtime_error("tcp_accept is not supported on this platform");
-    return -1;
-}
-static long long sub_tcp_connect(const char *host, int port) {
-    (void)host; (void)port;
-    runtime_error("tcp_connect is not supported on this platform");
-    return -1;
-}
-static char *sub_tcp_read(int fd, long long max_bytes, size_t *out_len) {
-    (void)fd; (void)max_bytes;
-    if (out_len) *out_len = 0;
-    runtime_error("tcp_read is not supported on this platform");
-    return strdup("");
-}
-static long long sub_tcp_write(int fd, const char *data, size_t len) {
-    (void)fd; (void)data; (void)len;
-    runtime_error("tcp_write is not supported on this platform");
-    return -1;
-}
-static int sub_tcp_close(int fd) {
-    (void)fd;
-    return 0;
-}
-static char *sub_tcp_peer(int fd) {
-    (void)fd;
-    return strdup("");
-}
-static long long sub_tcp_port(int fd) {
-    (void)fd;
-    return -1;
-}
-static SubVal sub_http_read_request(int fd) {
-    (void)fd;
-    runtime_error("http_read_request is not supported on this platform");
-    return NULL_VAL;
-}
-static long long sub_http_send_response(int fd, int status, const char *ctype, const char *body) {
-    (void)fd; (void)status; (void)ctype; (void)body;
-    runtime_error("http_send_response is not supported on this platform");
-    return -1;
-}
-static long long sub_http_respond(int fd, int status, SubObject *headers, const char *body) {
-    (void)fd; (void)status; (void)headers; (void)body;
-    runtime_error("http_respond is not supported on this platform");
-    return -1;
-}
+#else
 static long long sub_time_ms(void) {
     return (long long)time(NULL) * 1000LL;
 }
+
 static void sub_sleep_ms(long long ms) {
     if (ms > 0) Sleep((unsigned int)ms);
 }
-
 #endif
 
 /* ================================================================
@@ -7592,105 +7454,17 @@ static SubVal sub_exec_argv(SubArray *argv_arr) {
         return NULL_VAL;
     }
 
-#ifdef _WIN32
-    intptr_t rc = _spawnvp(_P_WAIT, c_argv[0], (const char *const *)c_argv);
-    int code = (rc < 0) ? 127 : (int)rc;
-    char *out_buf = strdup("");
-    char *err_buf = strdup(rc < 0 ? strerror(errno) : "");
-#else
-    int out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
-    if (pipe(out_p) != 0 || pipe(err_p) != 0) {
-        if (out_p[0] >= 0) close(out_p[0]);
-        if (out_p[1] >= 0) close(out_p[1]);
-        if (err_p[0] >= 0) close(err_p[0]);
-        if (err_p[1] >= 0) close(err_p[1]);
+    int code = 127;
+    char *out_buf = NULL;
+    char *err_buf = NULL;
+    if (sub_os_exec_argv(c_argv, argc, &code, &out_buf, &err_buf) != 0) {
         for (int i = 0; i < argc; i++) free(c_argv[i]);
         free(c_argv);
-        runtime_error("exec_argv: pipe failed: %s", strerror(errno));
+        runtime_error("exec_argv: failed to launch process");
         return NULL_VAL;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(out_p[0]); close(out_p[1]);
-        close(err_p[0]); close(err_p[1]);
-        for (int i = 0; i < argc; i++) free(c_argv[i]);
-        free(c_argv);
-        runtime_error("exec_argv: fork failed: %s", strerror(errno));
-        return NULL_VAL;
-    }
-    if (pid == 0) {
-        dup2(out_p[1], STDOUT_FILENO);
-        dup2(err_p[1], STDERR_FILENO);
-        close(out_p[0]); close(out_p[1]);
-        close(err_p[0]); close(err_p[1]);
-        execvp(c_argv[0], c_argv);
-        const char *msg = strerror(errno);
-        if (msg) {
-            ssize_t u1 = write(STDERR_FILENO, msg, strlen(msg));
-            ssize_t u2 = write(STDERR_FILENO, "\n", 1);
-            (void)u1; (void)u2;
-        }
-        _exit(127);
-    }
-    close(out_p[1]);
-    close(err_p[1]);
-
-    size_t ocap = 4096, olen = 0, ecap = 4096, elen = 0;
-    const size_t max_cap = 16 * 1024 * 1024;
-    char *out_buf = malloc(ocap);
-    char *err_buf = malloc(ecap);
-    int ofd = out_p[0], efd = err_p[0];
-    while ((ofd >= 0 || efd >= 0) && out_buf && err_buf) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        int maxfd = -1;
-        if (ofd >= 0) { FD_SET(ofd, &rfds); if (ofd > maxfd) maxfd = ofd; }
-        if (efd >= 0) { FD_SET(efd, &rfds); if (efd > maxfd) maxfd = efd; }
-        int rv = select(maxfd + 1, &rfds, NULL, NULL, NULL);
-        if (rv < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        char tmp[4096];
-        if (ofd >= 0 && FD_ISSET(ofd, &rfds)) {
-            ssize_t n = read(ofd, tmp, sizeof(tmp));
-            if (n <= 0) { close(ofd); ofd = -1; }
-            else if (olen < max_cap) {
-                size_t take = (size_t)n;
-                if (olen + take > max_cap) take = max_cap - olen;
-                while (olen + take + 1 > ocap) {
-                    ocap *= 2;
-                    char *nb = realloc(out_buf, ocap);
-                    if (!nb) { free(out_buf); out_buf = NULL; break; }
-                    out_buf = nb;
-                }
-                if (out_buf) { memcpy(out_buf + olen, tmp, take); olen += take; }
-            }
-        }
-        if (efd >= 0 && FD_ISSET(efd, &rfds)) {
-            ssize_t n = read(efd, tmp, sizeof(tmp));
-            if (n <= 0) { close(efd); efd = -1; }
-            else if (elen < max_cap) {
-                size_t take = (size_t)n;
-                if (elen + take > max_cap) take = max_cap - elen;
-                while (elen + take + 1 > ecap) {
-                    ecap *= 2;
-                    char *nb = realloc(err_buf, ecap);
-                    if (!nb) { free(err_buf); err_buf = NULL; break; }
-                    err_buf = nb;
-                }
-                if (err_buf) { memcpy(err_buf + elen, tmp, take); elen += take; }
-            }
-        }
-    }
-    if (ofd >= 0) close(ofd);
-    if (efd >= 0) close(efd);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    int code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : st);
-    if (out_buf) out_buf[olen] = '\0'; else out_buf = strdup("");
-    if (err_buf) err_buf[elen] = '\0'; else err_buf = strdup("");
-#endif
+    if (!out_buf) out_buf = strdup("");
+    if (!err_buf) err_buf = strdup("");
 
     for (int i = 0; i < argc; i++) free(c_argv[i]);
     free(c_argv);

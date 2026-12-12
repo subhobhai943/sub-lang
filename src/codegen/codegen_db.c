@@ -52,7 +52,7 @@ void codegen_emit_db_runtime(CodegenEmitFn emit, void *ctx) {
         "#elif defined(__APPLE__)\n"
         "        \"libsqlite3.dylib\", \"/usr/lib/libsqlite3.dylib\", \"/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib\",\n"
         "#else\n"
-        "        \"libsqlite3.so.0\", \"libsqlite3.so\",\n"
+        "        \"libsqlite3.so.0\", \"libsqlite3.so\", \"/usr/local/lib/libsqlite3.so.0\", \"/usr/local/lib/libsqlite3.so\", \"/usr/pkg/lib/libsqlite3.so\",\n"
         "#endif\n"
         "        NULL };\n"
         "    void *h = NULL;\n"

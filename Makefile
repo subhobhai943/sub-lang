@@ -72,11 +72,13 @@ CC_IS_X64   := $(if $(filter x86_64% amd64%,$(TARGET_ARCH)),yes,)
 CC_IS_ARM64 := $(if $(filter aarch64% arm64%,$(TARGET_ARCH)),yes,)
 CC_IS_MINGW := $(if $(findstring mingw,$(CC_TARGET)),yes,)
 CC_IS_MSVC  := $(if $(findstring msvc,$(CC_TARGET)),yes,)
+CC_IS_BSD   := $(if $(or $(findstring freebsd,$(CC_TARGET)),$(findstring openbsd,$(CC_TARGET)),$(findstring netbsd,$(CC_TARGET)),$(findstring dragonfly,$(CC_TARGET)),$(filter FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S))),yes,)
 RUST_IS_X64   := $(if $(filter x86_64%,$(RUST_EFFECTIVE_TARGET)),yes,)
 RUST_IS_ARM64 := $(if $(filter aarch64%,$(RUST_EFFECTIVE_TARGET)),yes,)
 RUST_IS_GNU   := $(if $(findstring -gnu,$(RUST_EFFECTIVE_TARGET)),yes,)
 RUST_IS_WIN   := $(if $(findstring windows,$(RUST_EFFECTIVE_TARGET)),yes,)
 RUST_IS_DARWIN := $(if $(findstring apple-darwin,$(RUST_EFFECTIVE_TARGET)),yes,)
+RUST_IS_BSD   := $(if $(or $(findstring freebsd,$(RUST_EFFECTIVE_TARGET)),$(findstring openbsd,$(RUST_EFFECTIVE_TARGET)),$(findstring netbsd,$(RUST_EFFECTIVE_TARGET)),$(findstring dragonfly,$(RUST_EFFECTIVE_TARGET))),yes,)
 
 RUST_ARCH_MATCH := $(if $(and $(CC_IS_X64),$(RUST_IS_X64)),yes,$(if $(and $(CC_IS_ARM64),$(RUST_IS_ARM64)),yes,))
 RUST_ABI_OK := yes
@@ -85,9 +87,13 @@ ifeq ($(CC_IS_MINGW),yes)
     RUST_ABI_OK := $(if $(and $(RUST_IS_WIN),$(RUST_IS_GNU)),yes,)
 else ifeq ($(IS_DARWIN),yes)
     RUST_ABI_OK := $(if $(RUST_IS_DARWIN),yes,)
+else ifeq ($(CC_IS_BSD),yes)
+    RUST_ABI_OK := $(if $(RUST_IS_BSD),yes,)
 else ifeq ($(RUST_IS_WIN),yes)
     RUST_ABI_OK :=
 else ifeq ($(RUST_IS_DARWIN),yes)
+    RUST_ABI_OK :=
+else ifeq ($(RUST_IS_BSD),yes)
     RUST_ABI_OK :=
 endif
 
@@ -178,13 +184,13 @@ INTERP_TARGET = subi
 # define and .exe names instead of inheriting the host's Linux settings.
 ifneq (,$(findstring mingw,$(CC_TARGET)))
     CFLAGS += -DWINDOWS
-    LDFLAGS += -static
+    LDFLAGS += -static -lws2_32
     COMPILER_TARGET = sub.exe
     NATIVE_COMPILER_TARGET = subc.exe
     INTERP_TARGET = subi.exe
 else ifneq (,$(findstring msvc,$(CC_TARGET)))
     CFLAGS += -DWINDOWS
-    LDFLAGS += -static
+    LDFLAGS += -static -lws2_32
     COMPILER_TARGET = sub.exe
     NATIVE_COMPILER_TARGET = subc.exe
     INTERP_TARGET = subi.exe
@@ -199,10 +205,16 @@ else ifeq ($(UNAME_S),Linux)
     # (Debian 10, RHEL 8, ...) still needs it to resolve pthread_create.
     LDFLAGS += -pthread -ldl
 else ifeq ($(UNAME_S),FreeBSD)
-    # FreeBSD (DragonFly reports the same way and builds identically)
-    CFLAGS += -DFREEBSD
-    # The interpreter runs on a big-stack pthread; base clang's static
-    # link needs the flag to pull libpthread in.
+    CFLAGS += -DFREEBSD -DBSD
+    LDFLAGS += -pthread
+else ifeq ($(UNAME_S),OpenBSD)
+    CFLAGS += -DOPENBSD -DBSD
+    LDFLAGS += -pthread
+else ifeq ($(UNAME_S),NetBSD)
+    CFLAGS += -DNETBSD -DBSD
+    LDFLAGS += -pthread
+else ifeq ($(UNAME_S),DragonFly)
+    CFLAGS += -DDRAGONFLY -DBSD
     LDFLAGS += -pthread
 else
     # Unknown host fall back to the compiler target when it says Windows.

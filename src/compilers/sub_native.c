@@ -159,13 +159,41 @@ static int run_cc(const char *cc, const char *opt,
                   const char *out, const char *src) {
 #ifdef __linux__
     const char *argv[] = { cc, opt, "-o", out, src, "-lm", "-ldl", NULL };
+#elif defined(_WIN32)
+    const char *argv[] = { cc, opt, "-o", out, src, "-lm", "-lws2_32", NULL };
 #else
     const char *argv[] = { cc, opt, "-o", out, src, "-lm", NULL };
 #endif
 #ifdef _WIN32
-    /* MinGW's _spawnvp takes const char *const *; POSIX execvp below takes
-       char *const *. The array is never written either way. */
-    intptr_t rc = _spawnvp(_P_WAIT, cc, (const char *const *)argv);
+    /* Quote arguments containing whitespace or quotes for Windows _spawnvp. */
+    const char *qargv[16];
+    char *owned[16];
+    int n = 0;
+    for (; argv[n] && n < 15; n++) {
+        const char *a = argv[n];
+        int need_q = (!*a || strchr(a, ' ') || strchr(a, '\t') || strchr(a, '"'));
+        if (!need_q) {
+            qargv[n] = a;
+            owned[n] = NULL;
+        } else {
+            size_t len = strlen(a);
+            char *q = malloc(len * 2 + 4);
+            if (!q) { qargv[n] = a; owned[n] = NULL; continue; }
+            size_t j = 0;
+            q[j++] = '"';
+            for (size_t i = 0; i < len; i++) {
+                if (a[i] == '"') q[j++] = '\\';
+                q[j++] = a[i];
+            }
+            q[j++] = '"';
+            q[j] = '\0';
+            qargv[n] = q;
+            owned[n] = q;
+        }
+    }
+    qargv[n] = NULL;
+    intptr_t rc = _spawnvp(_P_WAIT, cc, qargv);
+    for (int i = 0; i < n; i++) free(owned[i]);
     return rc < 0 ? 127 : (int)rc;
 #else
     pid_t pid = fork();
@@ -188,9 +216,18 @@ static int build_via_c(ASTNode *ast, const char *out_with_ext,
 
     char tmp_c[512];
 #ifdef _WIN32
-    snprintf(tmp_c, sizeof(tmp_c), "sub_tmp_%d.c", (int)_getpid());
+    const char *tdir = getenv("TEMP");
+    if (!tdir || !*tdir) tdir = getenv("TMP");
+    if (tdir && *tdir)
+        snprintf(tmp_c, sizeof(tmp_c), "%s\\sub_tmp_%d.c", tdir, (int)_getpid());
+    else
+        snprintf(tmp_c, sizeof(tmp_c), "sub_tmp_%d.c", (int)_getpid());
 #else
-    snprintf(tmp_c, sizeof(tmp_c), "/tmp/sub_tmp_%d.c", (int)getpid());
+    const char *tdir = getenv("TMPDIR");
+    if (tdir && *tdir)
+        snprintf(tmp_c, sizeof(tmp_c), "%s/sub_tmp_%d.c", tdir, (int)getpid());
+    else
+        snprintf(tmp_c, sizeof(tmp_c), "/tmp/sub_tmp_%d.c", (int)getpid());
 #endif
     FILE *cf = fopen(tmp_c, "w");
     if (!cf) { free(c_code); fprintf(stderr, "Cannot write temp file.\n"); return 1; }

@@ -2024,8 +2024,10 @@ static void gen_call(ASTNode *n) {
         !strcmp(fn, "https_read_request") || !strcmp(fn, "https_send_response") ||
         !strcmp(fn, "https_respond") || !strcmp(fn, "https_request") ||
         !strcmp(fn, "https_download") || !strcmp(fn, "exec_argv") ||
+        !strcmp(fn, "sha256_file") || !strcmp(fn, "cwd") ||
         !strcmp(fn, "json_parse") || !strcmp(fn, "json_parse_array") ||
-        !strcmp(fn, "json_stringify") || !strcmp(fn, "json_get_str") ||
+        !strcmp(fn, "json_stringify") || !strcmp(fn, "json_valid") ||
+        !strcmp(fn, "json_get_str") ||
         !strcmp(fn, "json_get_int") || !strcmp(fn, "json_get_bool") ||
         !strcmp(fn, "json_get_obj") || !strcmp(fn, "json_get_arr") ||
         !strcmp(fn, "db_sqlite_available") || !strcmp(fn, "db_sqlite_version") ||

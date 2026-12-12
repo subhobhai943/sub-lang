@@ -556,6 +556,9 @@ static int sqlite_load_api(void) {
 #else
         "libsqlite3.so.0",
         "libsqlite3.so",
+        "/usr/local/lib/libsqlite3.so.0",
+        "/usr/local/lib/libsqlite3.so",
+        "/usr/pkg/lib/libsqlite3.so",
 #endif
         NULL
     };

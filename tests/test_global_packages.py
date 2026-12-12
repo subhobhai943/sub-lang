@@ -57,9 +57,10 @@ def main():
 
         assert run([SUBI, app_sb], cwd=work_b, env=env).stdout.strip() == "42"
 
-        nat_bin = os.path.join(work_b, "use_gmath_nat")
-        run([SUBC, app_sb, "--native", "-o", nat_bin], cwd=work_b, env=env)
-        assert run([nat_bin], cwd=work_b, env=env).stdout.strip() == "42"
+        if sys.platform.startswith("linux"):
+            nat_bin = os.path.join(work_b, "use_gmath_nat")
+            run([SUBC, app_sb, "--native", "-o", nat_bin], cwd=work_b, env=env)
+            assert run([nat_bin], cwd=work_b, env=env).stdout.strip() == "42"
 
         c_bin = os.path.join(work_b, "use_gmath_c")
         run([SUBC, app_sb, "--via-c", "-o", c_bin], cwd=work_b, env=env)
@@ -163,7 +164,7 @@ def main():
                 "}\n"
                 "void sub_bridge_free(char *p) { free(p); }\n"
             )
-        cc = os.environ.get("CC") or "gcc"
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc"
         run([cc, "-shared", "-fPIC", "-O2", c_lib_src, "-o", c_lib_so], cwd=src_dir, env=env)
         run([SUB, "install", "-g", f"c:{c_lib_so}"], cwd=work_a, env=env)
 
@@ -434,9 +435,10 @@ def main():
         with open(sj_sb, "w") as f:
             f.write('import "subjson_pkg"\nprintln(sj_magic())\n')
         assert run([SUBI, sj_sb], cwd=work_b, env=env).stdout.strip() == "777"
-        sj_nat = os.path.join(work_b, "use_sj_nat")
-        run([SUBC, sj_sb, "--native", "-o", sj_nat], cwd=work_b, env=env)
-        assert run([sj_nat], cwd=work_b, env=env).stdout.strip() == "777"
+        if sys.platform.startswith("linux"):
+            sj_nat = os.path.join(work_b, "use_sj_nat")
+            run([SUBC, sj_sb, "--native", "-o", sj_nat], cwd=work_b, env=env)
+            assert run([sj_nat], cwd=work_b, env=env).stdout.strip() == "777"
         sj_c = os.path.join(work_b, "use_sj_c")
         run([SUBC, sj_sb, "--via-c", "-o", sj_c], cwd=work_b, env=env)
         assert run([sj_c], cwd=work_b, env=env).stdout.strip() == "777"

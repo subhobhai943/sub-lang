@@ -19,8 +19,13 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUBI = os.path.join(ROOT, "subi")
-SUBC = os.path.join(ROOT, "subc")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SUBI = os.path.join(ROOT, "subi" + EXE_EXT)
+SUBC = os.path.join(ROOT, "subc" + EXE_EXT)
+
+
+def sb_p(path):
+    return path.replace("\\", "/")
 
 failures = []
 
@@ -132,7 +137,7 @@ if !tls_is_ready() {{
 }}
 
 # Negative check: mismatched cert and key must fail cleanly
-let bad_srv = https_listen("127.0.0.1", 0, "{pki['srv_crt']}", "{pki['wrong_key']}")
+let bad_srv = https_listen("127.0.0.1", 0, "{sb_p(pki['srv_crt'])}", "{sb_p(pki['wrong_key'])}")
 if bad_srv >= 0 {{
     println("BAD_KEY_ACCEPTED")
     https_close(bad_srv)
@@ -140,13 +145,13 @@ if bad_srv >= 0 {{
 }}
 let mismatch_err = tls_last_error()
 
-let srv = https_listen("127.0.0.1", 0, "{pki['srv_crt']}", "{pki['srv_key']}")
+let srv = https_listen("127.0.0.1", 0, "{sb_p(pki['srv_crt'])}", "{sb_p(pki['srv_key'])}")
 if srv < 0 {{
     println("LISTEN_ERR:" + tls_last_error())
     exit(1)
 }}
 let port = https_port(srv)
-write_file("{port_file}", str(port) + "\\n" + tls_version() + "\\n" + mismatch_err)
+write_file("{sb_p(port_file)}", str(port) + "\\n" + tls_version() + "\\n" + mismatch_err)
 
 let running = true
 let count = 0
@@ -202,12 +207,12 @@ println("HTTPS_SRV_DONE:" + str(count))
         if mode == "subi":
             proc = subprocess.Popen([SUBI, sb_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         else:
-            exe = os.path.join(td, "https_srv_bin")
-            rc, out = compile_sub(sb_path, exe, mode)
+            exe_base = os.path.join(td, "https_srv_bin")
+            rc, out = compile_sub(sb_path, exe_base, mode)
             if rc != 0:
                 fail(f"https server compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe_base + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         try:
             if not wait_for_file(port_file, proc):
@@ -220,7 +225,7 @@ println("HTTPS_SRV_DONE:" + str(count))
             port = int(lines[0])
             ossl_ver = lines[1] if len(lines) > 1 else ""
             mismatch_err = lines[2] if len(lines) > 2 else ""
-            if "OpenSSL" in ossl_ver and len(mismatch_err) > 0:
+            if ("OpenSSL" in ossl_ver or "LibreSSL" in ossl_ver) and len(mismatch_err) > 0:
                 ok(f"tls_version & mismatched key rejection ({mode})")
             else:
                 fail(f"tls_version/key check ({mode})", f"ver={ossl_ver!r} err={mismatch_err!r}")
@@ -320,14 +325,14 @@ println("HTTPS_SRV_DONE:" + str(count))
 import "https"
 
 # Verified HTTPS GET against our CA must succeed
-let r1 = https_get_ca("https://127.0.0.1:{port}/api/items/subclient", "{pki['ca_cert']}")
+let r1 = https_get_ca("https://127.0.0.1:{port}/api/items/subclient", "{sb_p(pki['ca_cert'])}")
 if r1 == null || r1.status != 200 || !r1.ok {{
     println("CLIENT_GET_FAIL:" + tls_last_error())
     exit(1)
 }}
 
 # Verified HTTPS POST against our CA must succeed
-let r2 = https_post_json_ca("https://localhost:{port}/echo", "hello-from-sub-client", "{pki['ca_cert']}")
+let r2 = https_post_json_ca("https://localhost:{port}/echo", "hello-from-sub-client", "{sb_p(pki['ca_cert'])}")
 if r2 == null || r2.status != 200 || !contains(r2.body, "hello-from-sub-client") {{
     println("CLIENT_POST_FAIL:" + tls_last_error())
     exit(1)
@@ -341,7 +346,7 @@ if r3 != null {{
 }}
 
 # Graceful shutdown via SUB HTTPS client
-let r4 = https_get_ca("https://127.0.0.1:{port}/quit", "{pki['ca_cert']}")
+let r4 = https_get_ca("https://127.0.0.1:{port}/quit", "{sb_p(pki['ca_cert'])}")
 if r4 == null || r4.status != 200 || r4.body != "bye" {{
     println("CLIENT_QUIT_FAIL")
     exit(1)
@@ -352,12 +357,12 @@ println("SUB_CLIENT_OK:" + r1.protocol + ":" + r1.body)
             if mode == "subi":
                 cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True, timeout=15)
             else:
-                cli_exe = os.path.join(td, "https_client_bin")
-                rc, out = compile_sub(cli_sb, cli_exe, mode)
+                cli_exe_base = os.path.join(td, "https_client_bin")
+                rc, out = compile_sub(cli_sb, cli_exe_base, mode)
                 if rc != 0:
                     fail(f"SUB HTTPS client compile ({mode})", out)
                     return
-                cr = subprocess.run([cli_exe], capture_output=True, text=True, timeout=15)
+                cr = subprocess.run([cli_exe_base + EXE_EXT], capture_output=True, text=True, timeout=15)
             if cr.returncode == 0 and "SUB_CLIENT_OK:" in cr.stdout and "subclient" in cr.stdout:
                 ok(f"SUB HTTPS client verified GET/POST + untrusted cert rejection ({mode})")
             else:
@@ -383,8 +388,8 @@ def run_hostname_and_mtls_suite(pki):
         with open(srv_sb, "w") as f:
             f.write(f'''
 import "tls"
-let s = tls_server_start("127.0.0.1", 0, "{pki['wrong_crt']}", "{pki['wrong_key']}")
-write_file("{port_file}", str(tls_port(s)))
+let s = tls_server_start("127.0.0.1", 0, "{sb_p(pki['wrong_crt'])}", "{sb_p(pki['wrong_key'])}")
+write_file("{sb_p(port_file)}", str(tls_port(s)))
 let c = tls_accept(s)
 if c >= 0 {{ tls_close(c) }}
 tls_close(s)
@@ -399,7 +404,7 @@ tls_close(s)
             with open(cli_sb, "w") as f:
                 f.write(f'''
 import "tls"
-let h = tls_client_connect_ca("127.0.0.1", {port}, "{pki['ca_cert']}")
+let h = tls_client_connect_ca("127.0.0.1", {port}, "{sb_p(pki['ca_cert'])}")
 println("CONNECT_RESULT:" + str(h))
 ''')
             cr = subprocess.run([SUBI, cli_sb], capture_output=True, text=True, timeout=10)
@@ -418,9 +423,9 @@ println("CONNECT_RESULT:" + str(h))
         with open(mtls_sb, "w") as f:
             f.write(f'''
 import "https"
-let s = https_listen_mtls("127.0.0.1", 0, "{pki['srv_crt']}", "{pki['srv_key']}", "{pki['ca_cert']}")
+let s = https_listen_mtls("127.0.0.1", 0, "{sb_p(pki['srv_crt'])}", "{sb_p(pki['srv_key'])}", "{sb_p(pki['ca_cert'])}")
 if s < 0 {{ println("MTLS_ERR:" + tls_last_error()); exit(1) }}
-write_file("{mtls_port_file}", str(https_port(s)))
+write_file("{sb_p(mtls_port_file)}", str(https_port(s)))
 let served = 0
 while served < 1 {{
     let c = https_accept(s)
@@ -479,11 +484,15 @@ def run_example_and_native_decline_check(pki):
     # 1. Verify subc --native declines TLS clearly (and auto falls back to C backend)
     with tempfile.TemporaryDirectory() as td:
         ex = os.path.join(ROOT, "examples", "https_server.sb")
-        rc_nat, out_nat = compile_sub(ex, os.path.join(td, "nat_out"), "native")
-        if rc_nat != 0 and "dynamic linking" in out_nat:
-            ok("subc --native clearly reports TLS requires dynamic linking (C backend)")
+        r_x64 = subprocess.run(
+            [SUBC, ex, "--target", "x86_64-linux", "-o", os.path.join(td, "nat_x64")],
+            capture_output=True, text=True, timeout=30
+        )
+        out_x64 = r_x64.stdout + r_x64.stderr
+        if r_x64.returncode != 0 and "dynamic linking" in out_x64:
+            ok("subc --target x86_64-linux clearly reports TLS requires dynamic linking (C backend)")
         else:
-            fail("subc --native decline", f"rc={rc_nat} out={out_nat}")
+            fail("subc --target x86_64-linux decline", f"rc={r_x64.returncode} out={out_x64}")
 
         r_a64 = subprocess.run(
             [SUBC, ex, "--target", "aarch64-linux", "-o", os.path.join(td, "nat_a64")],
@@ -496,8 +505,8 @@ def run_example_and_native_decline_check(pki):
             fail("subc --target aarch64-linux decline", f"rc={r_a64.returncode} out={out_a64}")
 
         # 2. Compile examples/https_server.sb with default `subc` (auto fallback to C) and run it!
-        exe = os.path.join(td, "https_example_bin")
-        rc_auto, out_auto = compile_sub(ex, exe, "auto")
+        exe_base = os.path.join(td, "https_example_bin")
+        rc_auto, out_auto = compile_sub(ex, exe_base, "auto")
         if rc_auto != 0:
             fail("subc auto compile examples/https_server.sb", out_auto)
             return
@@ -511,7 +520,7 @@ def run_example_and_native_decline_check(pki):
         env = os.environ.copy()
         env["API_TOKEN"] = "demo-token-xyz"
         proc = subprocess.Popen(
-            [exe, str(port), pki["srv_crt"], pki["srv_key"]],
+            [exe_base + EXE_EXT, str(port), pki["srv_crt"], pki["srv_key"]],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
         )
         try:

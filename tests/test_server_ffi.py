@@ -17,8 +17,13 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUBI = os.path.join(ROOT, "subi")
-SUBC = os.path.join(ROOT, "subc")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SUBI = os.path.join(ROOT, "subi" + EXE_EXT)
+SUBC = os.path.join(ROOT, "subc" + EXE_EXT)
+
+
+def sb_p(path):
+    return path.replace("\\", "/")
 
 failures = []
 
@@ -101,7 +106,7 @@ tcp_write(pc, "sub-client")
 let py_resp = tcp_read(pc, 1024)
 tcp_close(pc)
 
-write_file("{port_file}", str(port) + "\\n" + str(bad_c) + "\\n" + py_resp)
+write_file("{sb_p(port_file)}", str(port) + "\\n" + str(bad_c) + "\\n" + py_resp)
 
 # Accept 2 connections: 1) normal echo, 2) immediate disconnect (SIGPIPE safety)
 let cli1 = tcp_accept(srv)
@@ -129,7 +134,7 @@ println("TCP_DONE:" + str(w2) + ":" + str(w3))
                 py_stop.set()
                 fail(f"tcp compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         try:
             deadline = time.time() + 10
@@ -198,7 +203,7 @@ if srv < 0 {{
 }}
 let port = tcp_port(srv)
 let t0 = time_ms()
-write_file("{port_file}", str(port))
+write_file("{sb_p(port_file)}", str(port))
 
 let running = true
 while running {{
@@ -250,7 +255,7 @@ println("HTTP_EXIT:" + str(dt >= 0))
             if rc != 0:
                 fail(f"http compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         try:
             deadline = time.time() + 10
@@ -367,46 +372,65 @@ def run_ffi_suite():
     with tempfile.TemporaryDirectory() as td:
         c_src = os.path.join(td, "testffi.c")
         is_darwin = (sys.platform == "darwin")
-        so_path = os.path.join(td, "libtestffi.dylib" if is_darwin else "libtestffi.so")
+        is_win = (os.name == "nt")
+        if is_darwin:
+            so_path = os.path.join(td, "libtestffi.dylib")
+        elif is_win:
+            so_path = os.path.join(td, "testffi.dll")
+        else:
+            so_path = os.path.join(td, "libtestffi.so")
         open(c_src, "w").write(r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-int64_t add64(int64_t a, int64_t b) { return a + b; }
-double mix_calc(int64_t a, double b, int64_t c, double d) {
+#ifdef _WIN32
+#define FFI_EXPORT __declspec(dllexport)
+#else
+#define FFI_EXPORT
+#endif
+
+FFI_EXPORT int64_t add64(int64_t a, int64_t b) { return a + b; }
+FFI_EXPORT double mix_calc(int64_t a, double b, int64_t c, double d) {
     return (double)a * b + (double)c * d;
 }
-const char* greet_c(const char* name) {
+FFI_EXPORT const char* greet_c(const char* name) {
     static char buf[256];
     snprintf(buf, sizeof(buf), "hi,%s", name ? name : "");
     return buf;
 }
-void fill_buf(char* buf, int64_t val) {
+FFI_EXPORT void fill_buf(char* buf, int64_t val) {
     if (buf) snprintf(buf, 64, "v=%lld", (long long)val);
 }
-int64_t sum8(int64_t a, int64_t b, int64_t c, int64_t d,
+FFI_EXPORT int64_t sum8(int64_t a, int64_t b, int64_t c, int64_t d,
              int64_t e, int64_t f, int64_t g, int64_t h) {
     return a + b + c + d + e + f + g + h;
 }
-int64_t magic42(void) { return 42; }
-int64_t is_pos(int64_t a) { return a > 0 ? 5 : 0; }
-double add_d(double a, double b) { return a + b; }
+FFI_EXPORT int64_t magic42(void) { return 42; }
+FFI_EXPORT int64_t is_pos(int64_t a) { return a > 0 ? 5 : 0; }
+FFI_EXPORT double add_d(double a, double b) { return a + b; }
 ''')
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "gcc"
-        cc_flags = ["-dynamiclib", "-fPIC"] if is_darwin else ["-shared", "-fPIC"]
+        if is_darwin:
+            cc_flags = ["-dynamiclib", "-fPIC"]
+        elif is_win:
+            cc_flags = ["-shared"]
+        else:
+            cc_flags = ["-shared", "-fPIC"]
         r = subprocess.run([cc, *cc_flags, c_src, "-o", so_path],
                            capture_output=True, text=True)
         if r.returncode != 0:
             fail("compile testffi shared lib", r.stderr)
             return
 
+        so_sb = sb_p(so_path)
+
         # 1. Procedural FFI test
         proc_sb = os.path.join(td, "ffi_proc.sb")
         open(proc_sb, "w").write(f'''
 let bad = ffi_open("/definitely/missing/lib.so")
 let err = ffi_error()
-let lib = ffi_open("{so_path}")
+let lib = ffi_open("{so_sb}")
 let s_add = ffi_sym(lib, "add64")
 let s_mix = ffi_sym(lib, "mix_calc")
 let s_grt = ffi_sym(lib, "greet_c")
@@ -433,7 +457,7 @@ println(str(r1) + "|" + str(r2) + "|" + r3 + "|" + r4 + "|" + r5 + "|" + str(r6)
         # 2. Declarative FFI block test (both { } and end forms + libm)
         decl_sb = os.path.join(td, "ffi_decl.sb")
         open(decl_sb, "w").write(f'''
-ffi "{so_path}" {{
+ffi "{so_sb}" {{
     fn add64(a: int, b: int): int
     fn mix_calc(a: int, b: float, c: int, d: float): float
     fn greet_c(name: string): string
@@ -441,7 +465,7 @@ ffi "{so_path}" {{
 }}
 
 ffi
-    library: "{so_path}"
+    library: "{so_sb}"
     function sum8(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int): int
 end
 
@@ -470,7 +494,7 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
             if rc1 != 0:
                 fail(f"subc auto compile: {label}", out1)
             else:
-                rr1 = subprocess.run([exe1], capture_output=True, text=True, timeout=15)
+                rr1 = subprocess.run([exe1 + EXE_EXT], capture_output=True, text=True, timeout=15)
                 if rr1.returncode == 0 and rr1.stdout.strip().endswith(exp):
                     ok(f"subc auto: {label}")
                 else:
@@ -482,7 +506,7 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
             if rc2 != 0:
                 fail(f"subc via-c compile: {label}", out2)
             else:
-                rr2 = subprocess.run([exe2], capture_output=True, text=True, timeout=15)
+                rr2 = subprocess.run([exe2 + EXE_EXT], capture_output=True, text=True, timeout=15)
                 if rr2.returncode == 0 and rr2.stdout.strip().endswith(exp):
                     ok(f"subc via-c: {label}")
                 else:
@@ -501,11 +525,20 @@ println(str(add64(15, 27)) + "|" + str(mix_calc(3, 2.5, 2, 1.5)) + "|" + greet_c
             fail("subc --native FFI error", f"rc={rcn} out={outn!r}")
 
         # 3. FFI edge cases (0-arg, bool return, generic ffi_call, int->float coercion, libc collision, byte array, double close)
-        libc_name = "/usr/lib/libSystem.B.dylib" if is_darwin else "libc.so.6"
+        if is_darwin:
+            libc_name = "/usr/lib/libSystem.B.dylib"
+        elif is_win:
+            libc_name = "msvcrt.dll"
+        elif sys.platform.startswith("freebsd"):
+            libc_name = "libc.so.7"
+        elif sys.platform.startswith(("openbsd", "netbsd", "dragonfly")):
+            libc_name = "libc.so"
+        else:
+            libc_name = "libc.so.6"
         edge_sb = os.path.join(td, "ffi_edge.sb")
         open(edge_sb, "w").write(f'''
 ffi {{
-    library: "{so_path}"
+    library: "{so_sb}"
     fn add64(a: int, b: int): int
     fn magic42(): int
     fn add_d(a: float, b: float): float
@@ -516,7 +549,7 @@ ffi "{libc_name}" {{
 
 let h_self = ffi_open("")
 let h_null = ffi_open(null)
-let h_lib = ffi_open("{so_path}")
+let h_lib = ffi_open("{so_sb}")
 let s_add = ffi_sym(h_lib, "add64")
 let s_pos = ffi_sym(h_lib, "is_pos")
 let s_grt = ffi_sym(h_lib, "greet_c")
@@ -555,7 +588,7 @@ println(str(add64(3, 4)) + "|" + str(magic42()) + "|" + str(add_d(2, 3)) + "|" +
                 exe = os.path.join(td, f"ffi_edge_{mode}")
                 rc, out = compile_sub(edge_sb, exe, mode)
                 if rc == 0:
-                    r = subprocess.run([exe], capture_output=True, text=True, timeout=15)
+                    r = subprocess.run([exe + EXE_EXT], capture_output=True, text=True, timeout=15)
                     rc, out, stdout = r.returncode, r.stdout + r.stderr, r.stdout
                 else:
                     stdout = ""
@@ -615,7 +648,7 @@ if !rm1 || rm2 || st418 != "Error" || st299 != "OK" {{
     exit(1)
 }}
 
-write_file("{port_file}", str(port))
+write_file("{sb_p(port_file)}", str(port))
 
 # Conn 1: raw tcp_read 1-arg form
 let c1 = tcp_accept(srv)
@@ -661,7 +694,7 @@ println("EDGE_DONE")
             if rc != 0:
                 fail(f"edge compile ({mode})", out)
                 return
-            proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([exe + EXE_EXT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         try:
             deadline = time.time() + 10

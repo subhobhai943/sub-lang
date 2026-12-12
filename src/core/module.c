@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#if defined(__FreeBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__) || defined(__DragonFly__) || defined(__NetBSD__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #endif
@@ -64,6 +64,9 @@ static char *dir_of(const char *path) {
     if (!last) return strdup(".");
     size_t n = (size_t)(last - path);
     if (n == 0) n = 1;                          /* "/foo" -> "/" */
+#ifdef _WIN32
+    if (n == 2 && path[1] == ':') n = 3;        /* "C:\foo" -> "C:\" */
+#endif
     char *d = malloc(n + 1);
     if (!d) return NULL;
     memcpy(d, path, n);
@@ -142,6 +145,17 @@ static char *exe_path(void) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
     if (sysctl(mib, 4, buf, &n, NULL, 0) != 0) return NULL;
     return strdup(buf);
+#elif defined(__NetBSD__)
+    size_t n = sizeof buf;
+    int mib[4] = { CTL_KERN, KERN_PROC_ARGS, -1, KERN_PROC_PATHNAME };
+    if (sysctl(mib, 4, buf, &n, NULL, 0) == 0 && n > 0) return strdup(buf);
+    ssize_t rn = readlink("/proc/curproc/exe", buf, sizeof buf - 1);
+    if (rn > 0) { buf[rn] = '\0'; return strdup(buf); }
+    return NULL;
+#elif defined(__OpenBSD__)
+    /* OpenBSD intentionally omits /proc/self/exe; callers fall back to
+       SUB_STDLIB and standard install directories (/usr/local/lib/sub/stdlib). */
+    return NULL;
 #else
     ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) return NULL;

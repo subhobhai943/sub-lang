@@ -977,8 +977,10 @@ static int is_c_backend_only_fn(const char *name) {
            !strcmp(name, "https_respond") || !strcmp(name, "https_request") ||
            !strcmp(name, "https_download") ||
            !strcmp(name, "exec") || !strcmp(name, "exec_argv") ||
+           !strcmp(name, "sha256_file") || !strcmp(name, "cwd") ||
            !strcmp(name, "json_parse") || !strcmp(name, "json_parse_array") ||
-           !strcmp(name, "json_stringify") || !strcmp(name, "json_get_str") ||
+           !strcmp(name, "json_stringify") || !strcmp(name, "json_valid") ||
+           !strcmp(name, "json_get_str") ||
            !strcmp(name, "json_get_int") || !strcmp(name, "json_get_bool") ||
            !strcmp(name, "json_get_obj") || !strcmp(name, "json_get_arr") ||
            !strcmp(name, "db_sqlite_available") || !strcmp(name, "db_sqlite_version") ||

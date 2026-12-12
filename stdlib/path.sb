@@ -3,63 +3,127 @@
 #
 #   import "path"
 #
-# Path manipulation using only string operations. All functions work with
-# forward-slash paths ("/a/b/c"), which is what every backend's runtime
-# uses. No filesystem access -- pure string surgery.
+# Cross-platform path manipulation (POSIX, BSD, macOS, and Windows).
+# Handles both "/" and "\" separators as well as Windows drive prefixes
+# ("C:/...", "C:\..."). Pure string operations with no filesystem access.
 # ============================================================
 
 import "strings"
 
-# Join path segments with "/". Empty segments are skipped.
+fn _is_ascii_letter(ch: string): bool {
+    if len(ch) != 1 {
+        return false
+    }
+    let c = ord(ch)
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn _has_drive_prefix(p: string): bool {
+    return len(p) >= 2 && _is_ascii_letter(char_at(p, 0)) && char_at(p, 1) == ":"
+}
+
+# Join path segments with "/". Empty segments are skipped and backslashes are
+# normalized so paths compose consistently on POSIX, BSD, macOS, and Windows.
 fn path_join(parts) {
     let clean = []
     let i = 0
     while i < len(parts) {
-        let p = str(parts[i])
+        let p = replace(str(parts[i]), "\\", "/")
         if len(p) >= 1 {
-            push(clean, p)
+            if len(clean) == 0 {
+                while len(p) > 1 && char_at(p, len(p) - 1) == "/" {
+                    if len(p) == 3 && _has_drive_prefix(p) {
+                        break
+                    }
+                    p = substring(p, 0, len(p) - 1)
+                }
+                push(clean, p)
+            } else {
+                while len(p) > 0 && char_at(p, 0) == "/" {
+                    p = substring(p, 1, len(p))
+                }
+                while len(p) > 1 && char_at(p, len(p) - 1) == "/" {
+                    p = substring(p, 0, len(p) - 1)
+                }
+                if len(p) >= 1 {
+                    push(clean, p)
+                }
+            }
         }
         i = i + 1
     }
-    return join(clean, "/")
+    if len(clean) == 0 {
+        return ""
+    }
+    let out = clean[0]
+    let j = 1
+    while j < len(clean) {
+        if len(out) > 0 && char_at(out, len(out) - 1) == "/" {
+            out = out + clean[j]
+        } else {
+            out = out + "/" + clean[j]
+        }
+        j = j + 1
+    }
+    return out
 }
 
-# Everything before the last "/". dirname("/a/b/c") is "/a/b".
-# A path with no separator returns ".".
+# Everything before the last "/" or "\". dirname("/a/b/c") is "/a/b",
+# dirname("C:\a\b") is "C:/a", and a path with no separator returns ".".
 fn dirname(p: string): string {
+    let s = replace(p, "\\", "/")
+    while len(s) > 1 && char_at(s, len(s) - 1) == "/" {
+        if len(s) == 3 && _has_drive_prefix(s) {
+            return s
+        }
+        s = substring(s, 0, len(s) - 1)
+    }
     let last = 0 - 1
-    let i = len(p) - 1
+    let i = len(s) - 1
     while i >= 0 {
-        if char_at(p, i) == "/" {
+        if char_at(s, i) == "/" {
             last = i
             break
         }
         i = i - 1
     }
     if last < 0 {
+        if _has_drive_prefix(s) {
+            return substring(s, 0, 2)
+        }
         return "."
     }
     if last == 0 {
         return "/"
     }
-    return substring(p, 0, last)
+    if last == 2 && _has_drive_prefix(s) {
+        return substring(s, 0, 3)
+    }
+    return substring(s, 0, last)
 }
 
-# Everything after the last "/". basename("/a/b/c.sb") is "c.sb".
+# Everything after the last "/" or "\". basename("/a/b/c.sb") is "c.sb".
 fn basename(p: string): string {
+    let s = replace(p, "\\", "/")
+    while len(s) > 1 && char_at(s, len(s) - 1) == "/" {
+        if len(s) == 3 && _has_drive_prefix(s) {
+            return ""
+        }
+        s = substring(s, 0, len(s) - 1)
+    }
     let last = 0 - 1
-    let i = len(p) - 1
+    let i = len(s) - 1
     while i >= 0 {
-        if char_at(p, i) == "/" {
+        if char_at(s, i) == "/" {
             last = i
             break
         }
         i = i - 1
     }
-    return substring(p, last + 1, len(p))
+    return substring(s, last + 1, len(s))
 }
 
-# The file extension including the dot: "file.sb" → ".sb".
+# The file extension including the dot: "file.sb" -> ".sb".
 # No extension returns "".
 fn extension(p: string): string {
     let name = basename(p)
@@ -78,7 +142,7 @@ fn extension(p: string): string {
     return substring(name, dot, len(name))
 }
 
-# The file name without its extension: "file.sb" → "file".
+# The file name without its extension: "file.sb" -> "file".
 fn stem(p: string): string {
     let name = basename(p)
     let ext = extension(p)
@@ -88,34 +152,65 @@ fn stem(p: string): string {
     return substring(name, 0, len(name) - len(ext))
 }
 
-# True when `p` starts with "/".
+# True when `p` is an absolute POSIX ("/...") or Windows ("C:/...", "C:\...", "\...") path.
 fn is_absolute(p: string): bool {
-    return len(p) > 0 && char_at(p, 0) == "/"
+    if len(p) == 0 {
+        return false
+    }
+    if char_at(p, 0) == "/" || char_at(p, 0) == "\\" {
+        return true
+    }
+    if _has_drive_prefix(p) && len(p) >= 3 {
+        let sep = char_at(p, 2)
+        return sep == "/" || sep == "\\"
+    }
+    return false
 }
 
-# Remove trailing slashes (except for "/" itself) and collapse runs of "//".
+# Normalize separators to "/", collapse runs of "//", remove ".", and resolve "..".
 fn normalize(p: string): string {
     if len(p) == 0 {
         return "."
     }
-    let parts = split(p, "/")
-    let clean = []
+    let s = replace(p, "\\", "/")
+    let prefix = ""
+    let rest = s
+    if _has_drive_prefix(s) {
+        prefix = substring(s, 0, 2)
+        rest = substring(s, 2, len(s))
+        if len(rest) > 0 && char_at(rest, 0) == "/" {
+            prefix = prefix + "/"
+        }
+    } else if starts_with(s, "/") {
+        prefix = "/"
+    }
+    let abs = len(prefix) > 0 && char_at(prefix, len(prefix) - 1) == "/"
+    let parts = split(rest, "/")
+    let stack = []
     let i = 0
     while i < len(parts) {
-        if len(parts[i]) > 0 && parts[i] != "." {
-            push(clean, parts[i])
+        let seg = parts[i]
+        if len(seg) == 0 || seg == "." {
+            i = i + 1
+            continue
+        }
+        if seg == ".." {
+            if len(stack) > 0 && stack[len(stack) - 1] != ".." {
+                pop(stack)
+            } else if !abs {
+                push(stack, "..")
+            }
+        } else {
+            push(stack, seg)
         }
         i = i + 1
     }
-    if len(clean) == 0 {
-        if starts_with(p, "/") {
-            return "/"
+    if len(stack) == 0 {
+        if len(prefix) > 0 {
+            return prefix
         }
         return "."
     }
-    let out = path_join(clean)
-    if starts_with(p, "/") {
-        out = "/" + out
-    }
-    return out
+    let body = join(stack, "/")
+    return prefix + body
 }

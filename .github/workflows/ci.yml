@@ -141,6 +141,7 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-python
+            mingw-w64-x86_64-openssl
             make
 
       # Downloading a workflow log needs repository admin, so a failing step
@@ -166,8 +167,8 @@ jobs:
           SH
           chmod +x ci-run.sh
 
-      - name: Build
-        run: ./ci-run.sh make all
+      - name: Build (warning-free)
+        run: ./ci-run.sh make EXTRA_CFLAGS=-Werror all
 
       - name: Executables carry the .exe suffix
         # subc appends it itself; this is the behaviour that used to be
@@ -181,10 +182,48 @@ jobs:
       - name: Regression tests
         run: ./ci-run.sh python3 tests/run_tests.py
 
+      - name: HTTP server, TCP socket, and FFI tests
+        run: ./ci-run.sh python3 tests/test_server_ffi.py
+
+      - name: TLS 1.2/1.3 and HTTPS server/client tests
+        run: ./ci-run.sh python3 tests/test_tls_https.py
+
+      - name: Standalone subpkg readiness tests
+        run: ./ci-run.sh python3 tests/test_subpkg_ready.py
+
       - name: Conformance (targets available on this runner)
         # `native` skips itself here: the machine-code backend targets
         # x86-64 Linux, so on Windows subc goes through the C backend.
         run: ./ci-run.sh python3 tests/conformance.py native native-c c cpp python
+
+  build-freebsd:
+    name: freebsd x86_64 (clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          mem: 4096
+          prepare: |
+            pkg install -y gmake python3
+          run: |
+            set -e
+            gmake CC=cc EXTRA_CFLAGS=-Werror all
+            ./sub --version
+            ./subc --version
+            ./subi --version
+            # Verify subc uses the BSD default `cc` without requiring CC= in the environment
+            env -u CC ./subc examples/fibonacci.sb -o /tmp/fib_bsd
+            /tmp/fib_bsd
+            python3 tests/run_tests.py
+            python3 tests/test_server_ffi.py
+            python3 tests/test_tls_https.py
+            python3 tests/test_global_packages.py
+            python3 tests/test_subpkg_ready.py
+            python3 tests/conformance.py native native-c c cpp python
 
   conformance:
     name: conformance (all language targets)

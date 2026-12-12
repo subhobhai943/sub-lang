@@ -26,11 +26,17 @@ import tempfile
 import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUBI = os.path.join(ROOT, "subi")
-SUBC = os.path.join(ROOT, "subc")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SUBI = os.path.join(ROOT, "subi" + EXE_EXT)
+SUBC = os.path.join(ROOT, "subc" + EXE_EXT)
 
 PASSED = 0
 FAILED = 0
+
+
+def sb_str_path(path):
+    """Return a path safe to embed inside a double-quoted SUB string literal."""
+    return path.replace("\\", "/")
 
 
 def check(cond, name, detail=""):
@@ -53,10 +59,11 @@ def run_subi(code, workdir, extra_args=None, run_cwd=None):
 
 def compile_and_run_subc(code, workdir, bin_name="test_bin", extra_args=None, run_cwd=None):
     src = os.path.join(workdir, f"{bin_name}.sb")
-    out_bin = os.path.join(workdir, bin_name)
+    out_base = os.path.join(workdir, bin_name)
+    out_bin = out_base + EXE_EXT
     with open(src, "w", encoding="utf-8") as f:
         f.write(code)
-    comp = subprocess.run([SUBC, src, "-o", out_bin], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    comp = subprocess.run([SUBC, src, "-o", out_base], cwd=ROOT, capture_output=True, text=True, timeout=60)
     if comp.returncode != 0:
         return comp, None
     run = subprocess.run([out_bin] + (extra_args or []), cwd=run_cwd or ROOT, capture_output=True, text=True, timeout=30)
@@ -128,23 +135,25 @@ def make_pkg_tarball(pkg_name, version):
 
 def test_exec_and_exec_argv(workdir):
     print("\n[1] exec & safe exec_argv (subi + subc)")
-    code = r'''
+    py_exe = sb_str_path(sys.executable)
+    missing_bin = "C:/nonexistent/subpkg-missing-bin-xyz.exe" if os.name == "nt" else "/nonexistent/subpkg-missing-bin-xyz"
+    code = f'''
 let r1 = exec("echo hello-from-exec")
 println("exec_code=" + str(r1["code"]))
 println("exec_out=" + trim(r1["out"]))
 
-let r2 = exec_argv(["/bin/echo", "safe; echo PWNED $(id)"])
+let r2 = exec_argv(["{py_exe}", "-c", "import sys; print(sys.argv[1])", "safe; echo PWNED $(id) & whoami"])
 println("argv_ok=" + str(r2["ok"]))
 println("argv_code=" + str(r2["code"]))
 println("argv_out=" + trim(r2["out"]))
 
-let r3 = exec_argv(["/bin/sh", "-c", "echo stdout-line; echo stderr-line >&2; exit 7"])
+let r3 = exec_argv(["{py_exe}", "-c", "import sys; print('stdout-line'); print('stderr-line', file=sys.stderr); sys.exit(7)"])
 println("sh_ok=" + str(r3["ok"]))
 println("sh_code=" + str(r3["code"]))
 println("sh_out=" + trim(r3["out"]))
 println("sh_err=" + trim(r3["err"]))
 
-let r4 = exec_argv(["/nonexistent/subpkg-missing-bin-xyz"])
+let r4 = exec_argv(["{missing_bin}"])
 println("miss_ok=" + str(r4["ok"]))
 println("miss_code=" + str(r4["code"]))
 println("miss_has_err=" + str(len(r4["err"]) > 0))
@@ -154,7 +163,7 @@ println("miss_has_err=" + str(len(r4["err"]) > 0))
         "exec_out=hello-from-exec",
         "argv_ok=true",
         "argv_code=0",
-        "argv_out=safe; echo PWNED $(id)",
+        "argv_out=safe; echo PWNED $(id) & whoami",
         "sh_ok=false",
         "sh_code=7",
         "sh_out=stdout-line",
@@ -176,9 +185,15 @@ println("miss_has_err=" + str(len(r4["err"]) > 0))
 
 
 def test_json_stdlib(workdir):
-    print("\n[2] import \"json\" (subi + subc)")
+    print("\n[2] import \"json\" + json_valid (subi + subc)")
     code = r'''
 import "json"
+
+println("jv_obj=" + str(json_valid("{\"a\":1,\"b\":[true,null]}")))
+println("jv_arr=" + str(json_valid("[1, 2, \"three\"]")))
+println("jv_bad1=" + str(json_valid("{bad json")))
+println("jv_bad2=" + str(json_valid("{\"a\": 1} trailing")))
+println("jv_empty=" + str(json_valid("   ")))
 
 let raw = "{\"name\":\"http-kit\",\"version\":\"1.4.2\",\"port\":8080,\"private\":true,\"keywords\":[\"http\",\"tls\"],\"dependencies\":{\"url\":\"^1.0.0\",\"json\":\"~2.1.0\"}}"
 let m = json_parse(raw)
@@ -209,6 +224,11 @@ println("rt_n=" + str(json_get_int(reparsed, "n", 0)))
 println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\"sub\"")))
 '''
     expected = "\n".join([
+        "jv_obj=true",
+        "jv_arr=true",
+        "jv_bad1=false",
+        "jv_bad2=false",
+        "jv_empty=false",
         "name=http-kit",
         "version=1.4.2",
         "port=8080",
@@ -228,12 +248,12 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
 
     ri = run_subi(code, workdir)
     check(ri.returncode == 0 and ri.stdout.strip() == expected,
-          "json parse/stringify/accessors in subi",
+          "json parse/stringify/accessors/json_valid in subi",
           f"rc={ri.returncode} out={ri.stdout!r} err={ri.stderr!r}")
 
     comp, rc = compile_and_run_subc(code, workdir, "test_json")
     check(comp.returncode == 0 and rc is not None and rc.returncode == 0 and rc.stdout.strip() == expected,
-          "json parse/stringify/accessors in subc standalone binary",
+          "json parse/stringify/accessors/json_valid in subc standalone binary",
           f"comp={comp.returncode} cerr={comp.stderr!r} rc={rc.returncode if rc else None} out={rc.stdout if rc else None!r}")
 
     native_src = os.path.join(workdir, "test_json_native.sb")
@@ -267,26 +287,60 @@ println("rt_msg_has_quote=" + str(contains(json_get_str(reparsed, "msg", ""), "\
           f"rc={a64.returncode} out={a64.stdout!r} err={a64.stderr!r}")
 
 
-def test_semver_fs_cli(workdir):
-    print("\n[3] import \"semver\" + \"fs\" + \"path\" + \"cli\" (subi + subc)")
-    def make_code(sandbox_rel):
+def test_semver_fs_cli_and_platform_builtins(workdir):
+    print("\n[3] semver, fs, cross-platform path, cli, cwd(), sha256_file() (subi + subc)")
+    bin_blob = b"\x00\x01\x02SUB_BIN\x00\xff\xfe\x7f\x00DONE"
+    bin_sha = hashlib.sha256(bin_blob).hexdigest()
+    bin_src_path = os.path.join(workdir, "raw_sample.bin")
+    with open(bin_src_path, "wb") as f:
+        f.write(bin_blob)
+
+    def make_code(sandbox_rel, abs_sandbox_dir):
+        abs_sb = sb_str_path(abs_sandbox_dir)
+        bin_sb = sb_str_path(bin_src_path)
         return f'''
 import "semver"
 import "fs"
 import "path"
 import "cli"
 
-let v = semver_parse("2.4.1-beta.1")
+# cwd() & sha256_file()
+let cur_dir = cwd()
+println("cwd_nonempty=" + str(len(cur_dir) > 0))
+println("sha_match=" + str(sha256_file("{bin_sb}") == "{bin_sha}"))
+println("sha_missing=" + str(len(sha256_file("{abs_sb}/does-not-exist.bin")) == 0))
+
+# Upgraded semver: semver_valid, +build, ^0.x.y, ^0.0.x, >, <=, =, *, ||
+println("sv_valid1=" + str(semver_valid("1.2.3-alpha.1+build.42")))
+println("sv_valid2=" + str(semver_valid("01.2.3")))
+println("sv_valid3=" + str(semver_valid("not-a-ver")))
+let v = semver_parse("2.4.1-beta.1+sha.abc")
 println("sv=" + str(v["major"]) + "." + str(v["minor"]) + "." + str(v["patch"]) + "-" + str(v["pre"]))
 println("cmp1=" + str(semver_compare("1.0.0-alpha", "1.0.0")))
-println("cmp2=" + str(semver_compare("1.2.3", "1.2.3")))
+println("cmp2=" + str(semver_compare("1.2.3+a", "1.2.3+b")))
 println("cmp3=" + str(semver_compare("2.0.0", "1.9.9")))
 println("sat_caret_ok=" + str(semver_satisfies("1.5.0", "^1.2.3")))
 println("sat_caret_no=" + str(semver_satisfies("2.0.0", "^1.2.3")))
+println("sat_caret0_ok=" + str(semver_satisfies("0.2.9", "^0.2.3")))
+println("sat_caret0_no=" + str(semver_satisfies("0.3.0", "^0.2.3")))
+println("sat_caret00_ok=" + str(semver_satisfies("0.0.3", "^0.0.3")))
+println("sat_caret00_no=" + str(semver_satisfies("0.0.4", "^0.0.3")))
 println("sat_tilde_ok=" + str(semver_satisfies("1.2.9", "~1.2.3")))
 println("sat_tilde_no=" + str(semver_satisfies("1.3.0", "~1.2.3")))
 println("sat_range=" + str(semver_satisfies("1.8.0", ">=1.2.0, <2.0.0")))
+println("sat_or=" + str(semver_satisfies("2.1.0", "^1.0.0 || >2.0.0 <=2.5.0")))
+println("sat_star=" + str(semver_satisfies("9.9.9", "*")))
 
+# Cross-platform path.sb (POSIX + Windows drive letters & backslashes)
+println("p_abs_posix=" + str(is_absolute("/usr/local/bin")))
+println("p_abs_win=" + str(is_absolute("C:\\\\Users\\\\dev")))
+println("p_abs_rel=" + str(is_absolute("src/main.sb")))
+println("p_dir_win=" + dirname("C:\\\\Users\\\\dev\\\\pkg.sb"))
+println("p_base_win=" + basename("C:\\\\Users\\\\dev\\\\pkg.sb"))
+println("p_norm_win=" + normalize("C:\\\\Users\\\\dev\\\\..\\\\sub\\\\.\\\\pkg"))
+println("p_norm_posix=" + normalize("/var/tmp/../sub/./pkg"))
+
+# Relative sandbox fs ops + binary-safe copy_file
 let root = "{sandbox_rel}"
 if file_exists(root) {{ remove_tree(root) }}
 ensure_dir(path_join([root, "a", "b"]))
@@ -295,14 +349,21 @@ write_lines(f1, ["alpha", "beta", "gamma"])
 let got_lines = read_lines(f1)
 println("lines=" + str(len(got_lines)) + ":" + got_lines[1])
 
-let f2 = path_join([root, "a", "copy.txt"])
-copy_file(f1, f2)
-println("copied=" + str(file_exists(f2)))
+let f2 = path_join([root, "a", "copy.bin"])
+copy_file("{bin_sb}", f2)
+println("bin_copy_sha=" + str(sha256_file(f2) == "{bin_sha}"))
 
 let walked = walk(root)
 println("walk_count=" + str(len(walked)))
 remove_tree(root)
 println("removed=" + str(!file_exists(root)))
+
+# Safe absolute-path remove_tree (essential for ~/.sub_pkgs and C:/Users/.../temp)
+let abs_root = "{abs_sb}"
+ensure_dir(path_join([abs_root, "nested"]))
+write_file(path_join([abs_root, "nested", "x.txt"]), "ok")
+remove_tree(abs_root)
+println("abs_removed=" + str(!file_exists(abs_root)))
 
 let argv_demo = ["install", "http", "--dev", "--registry=https://example.test"]
 let pos = cli_positionals(argv_demo)
@@ -312,41 +373,77 @@ println("cli_dev=" + str(cli_has_flag(argv_demo, "--dev", "-d")))
 println("cli_reg=" + cli_get_option(argv_demo, "--registry", ""))
 '''
     expected = "\n".join([
+        "cwd_nonempty=true",
+        "sha_match=true",
+        "sha_missing=true",
+        "sv_valid1=true",
+        "sv_valid2=false",
+        "sv_valid3=false",
         "sv=2.4.1-beta.1",
         "cmp1=-1",
         "cmp2=0",
         "cmp3=1",
         "sat_caret_ok=true",
         "sat_caret_no=false",
+        "sat_caret0_ok=true",
+        "sat_caret0_no=false",
+        "sat_caret00_ok=true",
+        "sat_caret00_no=false",
         "sat_tilde_ok=true",
         "sat_tilde_no=false",
         "sat_range=true",
+        "sat_or=true",
+        "sat_star=true",
+        "p_abs_posix=true",
+        "p_abs_win=true",
+        "p_abs_rel=false",
+        "p_dir_win=C:/Users/dev",
+        "p_base_win=pkg.sb",
+        "p_norm_win=C:/Users/sub/pkg",
+        "p_norm_posix=/var/sub/pkg",
         "lines=3:beta",
-        "copied=true",
+        "bin_copy_sha=true",
         "walk_count=2",
         "removed=true",
+        "abs_removed=true",
         "cli_pos0=install",
         "cli_pos1=http",
         "cli_dev=true",
         "cli_reg=https://example.test",
     ])
 
-    ri = run_subi(make_code("fs_sandbox_subi"), workdir, run_cwd=workdir)
+    abs_subi = os.path.join(workdir, "abs_rm_subi")
+    abs_subc = os.path.join(workdir, "abs_rm_subc")
+
+    ri = run_subi(make_code("fs_sandbox_subi", abs_subi), workdir, run_cwd=workdir)
     check(ri.returncode == 0 and ri.stdout.strip() == expected,
-          "semver + fs + path + cli in subi",
+          "semver + fs + path + cli + cwd + sha256_file in subi",
           f"rc={ri.returncode} out={ri.stdout!r} err={ri.stderr!r}")
 
-    comp, rc = compile_and_run_subc(make_code("fs_sandbox_subc"), workdir, "test_semver_fs_cli", run_cwd=workdir)
+    comp, rc = compile_and_run_subc(make_code("fs_sandbox_subc", abs_subc), workdir, "test_semver_fs_cli", run_cwd=workdir)
     check(comp.returncode == 0 and rc is not None and rc.returncode == 0 and rc.stdout.strip() == expected,
-          "semver + fs + path + cli in subc standalone binary",
+          "semver + fs + path + cli + cwd + sha256_file in subc standalone binary",
           f"comp={comp.returncode} cerr={comp.stderr!r} rc={rc.returncode if rc else None} out={rc.stdout if rc else None!r}")
+
+    # Guardrail test: remove_tree must refuse dangerous roots on POSIX and Windows
+    for bad_target in ("/", "C:/Windows", "C:/"):
+        guard_code = f'import "fs"\nremove_tree("{bad_target}")\n'
+        gi = run_subi(guard_code, workdir)
+        check(gi.returncode == 70,
+              f"remove_tree refuses dangerous path {bad_target!r} in subi",
+              f"rc={gi.returncode} out={gi.stdout!r} err={gi.stderr!r}")
 
 
 def test_https_redirects_and_mini_subpkg(workdir):
     print("\n[4] HTTPS redirects, cross-origin credential stripping, binary https_download, & standalone mini-subpkg")
+    if not shutil.which("openssl"):
+        print("  SKIP: openssl CLI not installed")
+        return
+
     cert_dir = os.path.join(workdir, "certs")
     os.makedirs(cert_dir, exist_ok=True)
     ca_crt, srv_crt, srv_key = make_test_certs(cert_dir)
+    ca_crt_sb = sb_str_path(ca_crt)
 
     tarball = make_pkg_tarball("http-kit", "1.4.2")
     tarball_sha = hashlib.sha256(tarball).hexdigest()
@@ -447,23 +544,25 @@ def test_https_redirects_and_mini_subpkg(workdir):
         dl_subc = os.path.join(workdir, "dl_subc.tar.gz")
 
         def make_redirect_test_code(dl_path):
+            dl_sb = sb_str_path(dl_path)
             return f'''
 import "json"
 import "https"
 
 let hdrs = {{ "Authorization": "Bearer top-secret-token", "Cookie": "sid=secret123" }}
-let resp = https_request("GET", "https://127.0.0.1:{reg_port}/redirect-auth", hdrs, "", true, "{ca_crt}")
+let resp = https_request("GET", "https://127.0.0.1:{reg_port}/redirect-auth", hdrs, "", true, "{ca_crt_sb}")
 let parsed = json_parse(resp["body"])
 println("redir_status=" + str(resp["status"]))
 println("has_auth=" + str(json_get_bool(parsed, "has_auth", true)))
 println("has_cookie=" + str(json_get_bool(parsed, "has_cookie", true)))
 println("origin=" + json_get_str(parsed, "origin", ""))
 
-let dl = https_download("https://127.0.0.1:{reg_port}/download/http-kit-1.4.2.tar.gz", "{dl_path}", hdrs, true, "{ca_crt}")
+let dl = https_download("https://127.0.0.1:{reg_port}/download/http-kit-1.4.2.tar.gz", "{dl_sb}", hdrs, true, "{ca_crt_sb}")
 println("dl_ok=" + str(dl["ok"]))
 println("dl_status=" + str(dl["status"]))
 println("dl_bytes=" + str(dl["bytes"]))
 println("dl_sha_match=" + str(dl["sha256"] == "{tarball_sha}"))
+println("dl_file_sha_match=" + str(sha256_file("{dl_sb}") == "{tarball_sha}"))
 '''
 
         expected_redir = "\n".join([
@@ -475,6 +574,7 @@ println("dl_sha_match=" + str(dl["sha256"] == "{tarball_sha}"))
             "dl_status=200",
             f"dl_bytes={len(tarball)}",
             "dl_sha_match=true",
+            "dl_file_sha_match=true",
         ])
 
         ri = run_subi(make_redirect_test_code(dl_subi), workdir)
@@ -553,7 +653,7 @@ if !dl["ok"] {
     eprintln("download failed: " + str(dl["error"]))
     exit(1)
 }
-if dl["sha256"] != want_sha {
+if dl["sha256"] != want_sha || sha256_file(tgz_path) != want_sha {
     eprintln("sha256 mismatch!")
     exit(1)
 }
@@ -578,7 +678,8 @@ let lock = {
 write_file(path_join([out_dir, "sub-lock.json"]), json_stringify(lock))
 println("INSTALLED " + pkg + "@" + best + " (" + str(dl["bytes"]) + " bytes)")
 '''
-        install_dir = os.path.join(workdir, "mini_subpkg_install")
+        install_rel = "mini_subpkg_install"
+        install_dir = os.path.join(workdir, install_rel)
         comp, rc = compile_and_run_subc(
             mini_subpkg_code,
             workdir,
@@ -586,9 +687,10 @@ println("INSTALLED " + pkg + "@" + best + " (" + str(dl["bytes"]) + " bytes)")
             extra_args=[
                 "install", "http-kit", "^1.0.0",
                 f"--registry=https://127.0.0.1:{reg_port}",
-                f"--ca={ca_crt}",
-                f"--dir={install_dir}",
+                f"--ca={ca_crt_sb}",
+                f"--dir={install_rel}",
             ],
+            run_cwd=workdir,
         )
         lock_path = os.path.join(install_dir, "sub-lock.json")
         mod_path = os.path.join(install_dir, "packages", "http-kit", "src", "mod.sb")
@@ -630,7 +732,7 @@ def main():
     try:
         test_exec_and_exec_argv(workdir)
         test_json_stdlib(workdir)
-        test_semver_fs_cli(workdir)
+        test_semver_fs_cli_and_platform_builtins(workdir)
         test_https_redirects_and_mini_subpkg(workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

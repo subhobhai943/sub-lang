@@ -1,8 +1,11 @@
 # ============================================================
 # SUB Standard Library - fs
 #
-# Filesystem helpers built on the system builtins. remove_tree is deliberately
-# conservative: it rejects "/", "..", and any path containing a parent segment.
+# Cross-platform filesystem helpers built on the system builtins.
+# copy_file is binary-safe (read_bytes/write_bytes).
+# remove_tree allows safe relative and absolute paths (e.g. $SUB_HOME or
+# temp directories on POSIX, BSD, macOS, and Windows) while rejecting roots,
+# parent-traversal (".."), and top-level system directories.
 # ============================================================
 
 import "path"
@@ -20,7 +23,7 @@ fn write_lines(file_path: string, lines) {
 }
 
 fn copy_file(source: string, destination: string): int {
-    return write_file(destination, read_file(source))
+    return write_bytes(destination, read_bytes(source))
 }
 
 fn ensure_dir(directory: string): bool {
@@ -31,15 +34,48 @@ fn ensure_dir(directory: string): bool {
 }
 
 fn _safe_tree_path(p: string): bool {
-    if p == "/" || p == "\\" || p == "." || p == ".." {
+    if len(p) == 0 || p == "/" || p == "\\" || p == "." || p == ".." {
         return false
     }
-    if starts_with(p, "/") || starts_with(p, "\\") {
+    let s = replace(p, "\\", "/")
+    while len(s) > 1 && char_at(s, len(s) - 1) == "/" {
+        if len(s) == 3 && _has_drive_prefix(s) {
+            return false
+        }
+        s = substring(s, 0, len(s) - 1)
+    }
+    if len(s) == 0 || s == "/" || s == "." || s == ".." {
         return false
     }
-    let parts = split(replace(p, "\\", "/"), "/")
+    if _has_drive_prefix(s) && len(s) <= 3 {
+        return false
+    }
+    let parts = split(s, "/")
     for part in parts {
         if part == ".." {
+            return false
+        }
+    }
+    if is_absolute(s) {
+        let non_empty = []
+        let start_idx = _has_drive_prefix(s) ? 1 : 0
+        let i = start_idx
+        while i < len(parts) {
+            if len(parts[i]) > 0 && parts[i] != "." {
+                push(non_empty, parts[i])
+            }
+            i = i + 1
+        }
+        # Refuse root and single-segment top-level directories (/bin, /usr, /tmp, C:/Windows, C:/Users, etc.)
+        if len(non_empty) < 2 {
+            return false
+        }
+        let low = lower(s)
+        if low == "/usr/bin" || low == "/usr/lib" || low == "/usr/local" ||
+           low == "/usr/sbin" || low == "/etc/ssl" || low == "/var/lib" ||
+           low == "/system/library" || starts_with(low, "c:/windows/") ||
+           low == "c:/windows" || low == "c:/program files" ||
+           low == "c:/program files (x86)" {
             return false
         }
     }
