@@ -254,19 +254,30 @@
   var installCopyBtn = document.getElementById("installCopyBtn");
   var installNoteEl = document.getElementById("installNote");
 
+  function selectInstallOS(mode) {
+    var btns = document.querySelectorAll("[data-install-os]");
+    var activeBtn = null;
+    btns.forEach(function (b) {
+      var on = b.getAttribute("data-install-os") === mode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      if (on) activeBtn = b;
+    });
+    var fallback = QUICK_INSTALLS[mode];
+    var cmd = (activeBtn && activeBtn.getAttribute("data-cmd")) || (fallback && fallback.cmd);
+    var note = (activeBtn && activeBtn.getAttribute("data-note")) || (fallback && fallback.note);
+    if (!cmd) return;
+    if (installCmdEl) installCmdEl.textContent = cmd;
+    if (installCopyBtn) installCopyBtn.setAttribute("data-copy", cmd);
+    if (installNoteEl && note) installNoteEl.textContent = note;
+  }
+
+  window.SUBSelectInstallOS = selectInstallOS;
+
   document.querySelectorAll("[data-install-os]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var mode = btn.getAttribute("data-install-os");
-      var cfg = QUICK_INSTALLS[mode];
-      if (!cfg) return;
-      document.querySelectorAll("[data-install-os]").forEach(function (b) {
-        var on = b === btn;
-        b.classList.toggle("active", on);
-        b.setAttribute("aria-pressed", on ? "true" : "false");
-      });
-      if (installCmdEl) installCmdEl.textContent = cfg.cmd;
-      if (installCopyBtn) installCopyBtn.setAttribute("data-copy", cfg.copy || cfg.cmd);
-      if (installNoteEl) installNoteEl.textContent = cfg.note;
+      if (mode) selectInstallOS(mode);
     });
   });
 

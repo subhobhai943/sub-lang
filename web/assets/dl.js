@@ -6,10 +6,11 @@
   var REPO = "subhobhai943/sub-lang";
 
   function detectOS() {
+    var plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
     if (window.SUBSiteLogic) {
-      return window.SUBSiteLogic.detectOS(navigator.userAgent, navigator.platform);
+      return window.SUBSiteLogic.detectOS(navigator.userAgent, plat);
     }
-    var ua = navigator.userAgent + " " + (navigator.platform || "");
+    var ua = navigator.userAgent + " " + plat;
     if (/Win(dows|32|64)/i.test(ua) || /WinNT/i.test(ua)) return "windows";
     if (/Mac/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua)) return "macos";
     if (/FreeBSD|BSD/i.test(ua)) return "freebsd";
@@ -36,8 +37,12 @@
       targetTab.click();
     }
     if (detected === "windows") {
-      var winBtn = document.querySelector('[data-install-os="windows"]');
-      if (winBtn) winBtn.click();
+      if (typeof window.SUBSelectInstallOS === "function") {
+        window.SUBSelectInstallOS("windows");
+      } else {
+        var winBtn = document.querySelector('[data-install-os="windows"]');
+        if (winBtn) winBtn.click();
+      }
     }
   }
 
