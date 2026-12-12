@@ -483,10 +483,13 @@ def main():
             seed_repo = os.path.join(td, "git_demo_seed")
             run(["git", "init", "--bare", bare_repo], cwd=td, env=git_env)
             run(["git", "clone", bare_repo, seed_repo], cwd=td, env=git_env)
+            run(["git", "config", "user.name", "SUB Test"], cwd=seed_repo, env=git_env)
+            run(["git", "config", "user.email", "test@sub.local"], cwd=seed_repo, env=git_env)
+            run(["git", "config", "commit.gpgsign", "false"], cwd=seed_repo, env=git_env)
             with open(os.path.join(seed_repo, "mod.sb"), "w") as f:
                 f.write('fn git_ver() { return "git-v1" }\n')
             run(["git", "add", "mod.sb"], cwd=seed_repo, env=git_env)
-            run(["git", "commit", "-m", "v1"], cwd=seed_repo, env=git_env)
+            run(["git", "commit", "--no-gpg-sign", "-m", "v1"], cwd=seed_repo, env=git_env)
             run(["git", "push", "origin", "HEAD"], cwd=seed_repo, env=git_env)
 
             global_git_pkg = os.path.join(sub_home, "sb", "git_demo")
@@ -501,7 +504,7 @@ def main():
             with open(os.path.join(seed_repo, "mod.sb"), "w") as f:
                 f.write('fn git_ver() { return "git-v2" }\n')
             run(["git", "add", "mod.sb"], cwd=seed_repo, env=git_env)
-            run(["git", "commit", "-m", "v2"], cwd=seed_repo, env=git_env)
+            run(["git", "commit", "--no-gpg-sign", "-m", "v2"], cwd=seed_repo, env=git_env)
             run(["git", "push", "origin", "HEAD"], cwd=seed_repo, env=git_env)
 
             run([SUB, "update", "-g", "sb:git_demo"], cwd=work_b, env=git_env)

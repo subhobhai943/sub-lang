@@ -25,7 +25,6 @@ struct Frag {
 #[derive(Clone, Copy)]
 enum Patch {
     Next(usize),
-    Split1(usize),
     Split2(usize),
 }
 
@@ -62,11 +61,6 @@ impl<'a> Compiler<'a> {
                     | Inst::Jump(next) => *next = target,
                     _ => {}
                 },
-                Patch::Split1(idx) => {
-                    if let Inst::Split(a, _) = &mut self.insts[idx] {
-                        *a = target;
-                    }
-                }
                 Patch::Split2(idx) => {
                     if let Inst::Split(_, b) = &mut self.insts[idx] {
                         *b = target;

@@ -117,4 +117,6 @@ cal
 bun.lock
 dev-server.mjs
 *.mjs
+!tools/dev-server.mjs
+!tests/test_web_site.test.mjs
 
