@@ -1297,7 +1297,7 @@ static SubVal invoke_c_symbol(void *sym, ForeignCAbiType ret_t,
 static void *native_open_lib(const char *path, char *err_buf, size_t err_sz) {
 #ifdef _WIN32
     HMODULE h = LoadLibraryA(path);
-    if (!h && err_buf) snprintf(err_buf, err_sz, "LoadLibrary failed for '%s' (err %lu)", path, (unsigned long)GetLastError());
+    if (!h && err_buf) snprintf(err_buf, err_sz, "LoadLibrary failed for '%.200s' (err %lu)", path, (unsigned long)GetLastError());
     return (void *)h;
 #else
     void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
